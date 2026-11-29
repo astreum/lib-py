@@ -436,6 +436,7 @@ class TestClaimWorkerGate(unittest.TestCase):
             latest_block=None,
             storage_claim_band=1,
             storage_claim_hash_rate=5.0,
+            storage_claim_poll_seconds=0.05,
             logger=_silent_logger(),
         )
 

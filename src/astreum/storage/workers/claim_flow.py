@@ -11,6 +11,78 @@ class InFlight:
     sent_height: int
     entries: list[tuple]
     tx_bytes: int = 0
+    tx_hash: bytes = b""
+
+
+def confirm_inclusion(
+    node, in_flight: InFlight, head, *, counter_moved: bool = False
+) -> tuple[str, int | None]:
+    """Confirm a sent claim by scanning the chain and reading its receipt.
+
+    The account counter and the height rule only decide *when* to scan. The
+    scan is bounded to ``sent_height .. head`` and keyed by the stored claim
+    hash. A hit plus a receipt means the claim landed; its block gives the
+    inclusion height. A scan that finds nothing never resends a claim whose
+    counter already moved, or whose range is not reachable yet.
+
+    Args:
+        node: A Node instance with chain access.
+        in_flight: The claim transaction in flight.
+        head: The latest block.
+        counter_moved: True when the account counter triggered this scan.
+            An empty scan then stays pending, because another transaction
+            may have moved the counter.
+
+    Returns:
+        ``("included", height)`` when the claim landed, ``("lost", None)``
+        when the reachable range holds no matching transaction, or
+        ``("pending", None)`` when the answer is not available yet.
+    """
+    from astreum.crypto.bloom_search.block_search import find_block_by_height
+    from astreum.query import find_transactions, get_receipt
+
+    tx_hash = in_flight.tx_hash
+    if not tx_hash:
+        return "pending", None
+    try:
+        hits = list(
+            find_transactions(
+                node,
+                [tx_hash + b"\x00" * 128],
+                start_height=head.height,
+                end_height=in_flight.sent_height,
+                limit=1,
+            )
+        )
+    except Exception:
+        return "pending", None
+    if hits:
+        block_hash = hits[0][0].block_hash
+        try:
+            receipt = get_receipt(node, block_hash, tx_hash)
+        except Exception:
+            return "pending", None
+        if receipt is None:
+            return "pending", None
+        try:
+            from astreum.consensus.block.encoding.decode import get_block_from_storage
+
+            block = get_block_from_storage(astreum_node=node, block_hash=block_hash)
+            height = block.height
+        except Exception:
+            return "pending", None
+        return "included", height
+    if counter_moved or head.height < in_flight.sent_height + 2:
+        return "pending", None
+    try:
+        reached = find_block_by_height(
+            node, starting_block=head, target_height=in_flight.sent_height
+        )
+    except Exception:
+        return "pending", None
+    if reached is None:
+        return "pending", None
+    return "lost", None
 
 
 def in_flight_status(in_flight: InFlight, chain_counter: int, head_height: int) -> str:
@@ -21,8 +93,8 @@ def in_flight_status(in_flight: InFlight, chain_counter: int, head_height: int) 
     return "pending"
 
 
-def band_after_inclusion(band: int, delay: int) -> int:
-    return band + 1 if delay == 1 else band
+def band_after_inclusion(band: int, delay: int, learned: int) -> int:
+    return band + 1 if delay <= max(2, learned) else band
 
 
 def band_after_loss(band: int) -> int:

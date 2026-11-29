@@ -157,25 +157,67 @@ class TestStorageClaimKeys(_ConfigCase):
         result = self.build()
         self.assertEqual(result.storage_claim_fee_window, 65_536)
         self.assertEqual(result.storage_claim_fee_samples, 64)
-        self.assertEqual(result.storage_claim_min_profit, 10**9)
 
     def test_storage_claim_fee_keys_parsed(self):
         result = self.build(
             storage_claim_fee_window="1000",
             storage_claim_fee_samples="32",
-            storage_claim_min_profit=0,
         )
         self.assertEqual(result.storage_claim_fee_window, 1000)
         self.assertEqual(result.storage_claim_fee_samples, 32)
-        self.assertEqual(result.storage_claim_min_profit, 0)
 
     def test_storage_claim_fee_keys_rejected(self):
         with self.assertRaises(ValueError):
             self.build(storage_claim_fee_window=0)
         with self.assertRaises(ValueError):
             self.build(storage_claim_fee_samples=0)
+
+
+class TestStorageProfitKeys(_ConfigCase):
+    def test_defaults(self):
+        result = self.build()
+        self.assertAlmostEqual(
+            result.storage_target_return, (1.10 ** (1 / 365) - 1) * 100, places=9
+        )
+        self.assertIsInstance(result.storage_target_return, float)
+        self.assertEqual(result.storage_claim_poll_seconds, 2)
+        self.assertIs(result.storage_loan_autopay, False)
+        self.assertIsNone(result.storage_loan_runway_blocks)
+        self.assertEqual(result.storage_loan_close_horizon_blocks, 0)
+
+    def test_explicit_values_round_trip(self):
+        result = self.build(
+            storage_target_return="0.05",
+            storage_claim_poll_seconds="5",
+            storage_loan_autopay=True,
+            storage_loan_runway_blocks="100",
+            storage_loan_close_horizon_blocks="50",
+        )
+        self.assertEqual(result.storage_target_return, 0.05)
+        self.assertIsInstance(result.storage_target_return, float)
+        self.assertEqual(result.storage_claim_poll_seconds, 5)
+        self.assertIsInstance(result.storage_claim_poll_seconds, int)
+        self.assertIs(result.storage_loan_autopay, True)
+        self.assertEqual(result.storage_loan_runway_blocks, 100)
+        self.assertIsInstance(result.storage_loan_runway_blocks, int)
+        self.assertEqual(result.storage_loan_close_horizon_blocks, 50)
+        self.assertIsInstance(result.storage_loan_close_horizon_blocks, int)
+
+    def test_rejects_values_out_of_range(self):
         with self.assertRaises(ValueError):
-            self.build(storage_claim_min_profit=-1)
+            self.build(storage_claim_poll_seconds=0)
+        with self.assertRaises(ValueError):
+            self.build(storage_loan_runway_blocks=0)
+        with self.assertRaises(ValueError):
+            self.build(storage_loan_close_horizon_blocks=-1)
+
+    def test_old_settings_with_min_profit_still_load(self):
+        result = self.build(storage_claim_min_profit=10**9)
+        self.assertFalse(hasattr(result, "storage_claim_min_profit"))
+
+    def test_autopay_rejects_non_boolean(self):
+        with self.assertRaises(ValueError):
+            self.build(storage_loan_autopay="yes")
 
 
 class TestBoolKeys(_ConfigCase):

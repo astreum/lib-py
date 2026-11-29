@@ -135,6 +135,13 @@ def setup_storage(node: Any, config: NodeConfig) -> None:
     node.storage_claim_bid = 1
     node.storage_claim_hash_rate = config.storage_claim_hash_rate
     node.storage_claim_inclusion_delay = config.storage_claim_inclusion_delay or 1
+    node.storage_claim_poll_seconds = config.storage_claim_poll_seconds
+    node.storage_profit_records = {}
+    node.storage_profitability = None
+    node.storage_blocks_per_day = None
+    node.storage_lane_losses = 0
+    node.storage_lane_blocks_held = 0
+    node.storage_claim_bytes_per_claim = 0
     node.new_record_ids = deque() if node.is_storage_provider else None
 
     node.logger.info(

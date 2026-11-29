@@ -1,5 +1,6 @@
 """Claim schedule: lane plan, due heights and the due-height queue."""
 
+import math
 import sys
 import unittest
 
@@ -13,9 +14,10 @@ from astreum.storage.workers.claim_schedule import (
     affordable_bits,
     claim_cost,
     holder_due,
-    min_elapsed,
     plan_record,
+    payout_due,
     pow_budget,
+    profit_floor,
     queue_add,
     queue_pop_due,
     queue_push,
@@ -38,9 +40,9 @@ def _record(winner0, height0, winner1, height1):
     )
 
 
-def _plan(record, head, difficulty, fair=None, delay=2, affordable=15, elapsed=0):
+def _plan(record, head, difficulty, fair=None, delay=2, affordable=15):
     return plan_record(
-        record, ME, ID, head, difficulty, fair, delay, affordable, elapsed
+        record, ME, ID, head, difficulty, fair, delay, affordable
     )
 
 
@@ -60,9 +62,25 @@ class TestScheduleMath(unittest.TestCase):
     def test_claim_cost_adds_the_bid_to_the_overhead(self):
         self.assertEqual(claim_cost(5, 100, 2), 200 + 733)
 
-    def test_min_elapsed(self):
-        self.assertEqual(min_elapsed(100, 921, 1000, 2), 15)
-        self.assertEqual(min_elapsed(100, 0, 0, 1), 0)
+    def test_profit_floor(self):
+        self.assertEqual(profit_floor(13_000, 1), 1)
+        self.assertEqual(profit_floor(100, 250), 3)
+        self.assertEqual(profit_floor(1, 0), 1)
+
+    def test_payout_due(self):
+        self.assertEqual(
+            payout_due(100, 13_000, 1.75e-7),
+            100 + math.ceil(1 / (1.75e-7 * 13_000)),
+        )
+        self.assertEqual(payout_due(100, 13_000, 1.75e-7), 540)
+
+    def test_payout_due_scales_with_record_size(self):
+        elapsed = payout_due(100, 1_000, 1.75e-7) - 100
+        self.assertGreater(elapsed, 5_700)
+        self.assertLess(elapsed, 5_720)
+
+    def test_payout_due_without_a_rate_waits_one_block(self):
+        self.assertEqual(payout_due(100, 13_000, 0.0), 101)
 
     def test_holder_due(self):
         self.assertEqual(holder_due(100, 50, 2), 148)
@@ -83,13 +101,17 @@ class TestPlanRecord(unittest.TestCase):
         record = _record(ME, 100, ZERO32, 0)
         self.assertEqual(_plan(record, 148, 0, fair=50), (LaneChoice(0, 0), 148))
 
-    def test_plan_holder_waits_for_profit(self):
+    def test_plan_holder_due_ignores_cash_profit(self):
         record = _record(ME, 100, ZERO32, 0)
-        self.assertEqual(_plan(record, 148, 0, fair=50, elapsed=60), (None, 160))
+        self.assertEqual(_plan(record, 148, 0, fair=50), (LaneChoice(0, 0), 148))
 
-    def test_plan_holder_profit_due_without_interval(self):
+    def test_plan_holder_due_without_interval(self):
         record = _record(ME, 100, ZERO32, 0)
-        self.assertEqual(_plan(record, 120, 0, elapsed=10), (LaneChoice(0, 0), 110))
+        self.assertEqual(_plan(record, 120, 0), (LaneChoice(0, 0), 100))
+
+    def test_plan_holder_due_floors_at_the_earliest_legal_height(self):
+        record = _record(ME, 100, ZERO32, 0)
+        self.assertEqual(_plan(record, 300, 0, fair=50, delay=200), (LaneChoice(0, 0), 101))
 
     def test_plan_holder_never_takes_other_lane(self):
         record = _record(ME, 100, FAR, 0)
@@ -105,15 +127,16 @@ class TestPlanRecord(unittest.TestCase):
         record = _record(NEAR, 0, FAR, 0)
         self.assertEqual(_plan(record, 15, 40), (None, 131072))
 
-    def test_plan_takeover_waits_for_profit(self):
+    def test_plan_takeover_ignores_cash_profit(self):
         record = _record(NEAR, 0, FAR, 0)
-        self.assertEqual(_plan(record, 15, 20, elapsed=100), (None, 100))
+        self.assertEqual(_plan(record, 15, 20), (LaneChoice(1, 8), 1))
 
-    def test_plan_takeover_profit_boundary(self):
+    def test_plan_takeover_due_is_the_protocol_height(self):
         record = _record(NEAR, 0, FAR, 0)
-        self.assertEqual(_plan(record, 14, 20, elapsed=15), (None, 15))
-        choice, _ = _plan(record, 15, 20, elapsed=15)
-        self.assertEqual(choice, LaneChoice(1, 8))
+        self.assertEqual(_plan(record, 0, 20), (None, 1))
+        choice, due = _plan(record, 1, 20)
+        self.assertEqual(choice, LaneChoice(1, 11))
+        self.assertEqual(due, 1)
 
     def test_plan_takeover_tie_most_elapsed(self):
         record = _record(FAR, 1, FAR[:-1] + b"\x01", 0)

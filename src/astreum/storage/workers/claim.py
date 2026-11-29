@@ -6,9 +6,18 @@ from typing import TYPE_CHECKING, Callable
 
 from blake3 import blake3
 
-from astreum.consensus.block.rate import calculate_discount_rate, storage_fee
+from astreum.consensus.block.rate import (
+    calculate_discount_rate,
+    calculate_quote_rate,
+    storage_fee,
+)
 from astreum.consensus.block.base_fee import estimate_transaction_base_fee
-from astreum.consensus.constants import STORAGE_ADDRESS
+from astreum.consensus.constants import (
+    PROVIDERS_PER_RECORD,
+    STORAGE_ADDRESS,
+    TREASURY_ADDRESS,
+)
+from astreum.consensus.transaction.treasury.loans import load_user_loans
 from astreum.consensus.transaction import create_transaction
 from astreum.consensus.transaction.code import TransactionCode
 from astreum.consensus.transaction.storage.model import StorageRecord, storage_record_from_storage
@@ -26,7 +35,6 @@ from astreum.expression.encoding import encode_expr_to_bytes
 from astreum.expression.expr import _encode_int
 from astreum.storage.cold import get_exprs_from_cold_storage
 from astreum.storage.exprs.hot import get_expr_from_hot_storage
-from astreum.consensus.validation.validator import SLOT_DURATION_SECONDS
 from astreum.storage.records import get_records_from_cold_storage, iter_records_in_cold_storage
 from astreum.storage.radix import get_from_radix_tree
 from astreum.storage.workers.claim_flow import (
@@ -36,6 +44,7 @@ from astreum.storage.workers.claim_flow import (
     band_after_loss,
     capacity_min,
     capacity_record,
+    confirm_inclusion,
     in_flight_status,
     lane_value,
     lanes_to_release,
@@ -43,16 +52,24 @@ from astreum.storage.workers.claim_flow import (
 )
 from astreum.storage.workers.claim_schedule import (
     _RECEIPT_OVERHEAD_BYTES,
+    DEFAULT_BLOCKS_PER_DAY,
     ClaimQueue,
     LaneChoice,
     affordable_bits,
     claim_cost,
-    min_elapsed,
+    claim_service,
+    payout_due,
     plan_record,
     pow_budget,
     queue_add,
     queue_pop_due,
     queue_push,
+    r_you_per_block,
+    DEFAULT_BLOCKS_PER_DAY,
+)
+from astreum.storage.workers.profitability import (
+    profitability_snapshot,
+    update_blocks_per_day,
 )
 
 if TYPE_CHECKING:
@@ -353,10 +370,11 @@ def _send_batch(
 ) -> tuple[InFlight | None, int]:
     """Build one claim transaction and send it when it pays.
 
-    The batch goes out only when its payouts, less the flat storage cost,
-    reach ``node.config.storage_claim_min_profit``. The send height, and the
-    counter when ``counter`` is None, come from ``node.latest_block`` at the
-    send, not from ``head``, because the PoW can take many blocks.
+    The batch goes out as soon as it has entries: the per-lane gate in
+    ``_claim_step`` already dropped lanes whose rent cannot service their
+    loan. The send height, and the counter when ``counter`` is None, come
+    from ``node.latest_block`` at the send, not from ``head``, because the
+    PoW can take many blocks.
 
     Args:
         node: A Node instance for sending transactions.
@@ -389,26 +407,41 @@ def _send_batch(
             + storage_fee(_RECEIPT_OVERHEAD_BYTES)
         )
         total_payout = sum(entry[5] for entry in entries)
-        if total_payout - cost < node.config.storage_claim_min_profit:
-            node.logger.info(
-                "Claim worker: batch unprofitable (%d payouts, %d cost); dropped",
-                total_payout,
-                cost,
-            )
-            return None, tx_bytes
         from astreum.consensus.transaction.send import send_transaction
+        tx_hash = tx.hash or tx.expr().hash()
         send_transaction(node, tx)
         node.logger.info(
             "Claim worker: submitted %d claim(s) in tx %s (payout %d, cost %d)",
             len(entries),
-            tx.hash.hex() if tx.hash else "unknown",
+            tx_hash.hex(),
             total_payout,
             cost,
         )
-        return InFlight(counter, sent.height, entries, tx_bytes=tx_bytes), tx_bytes
+        return InFlight(
+            counter, sent.height, entries, tx_bytes=tx_bytes, tx_hash=tx_hash
+        ), tx_bytes
     except Exception as exc:
         node.logger.exception("Claim worker: failed to submit claims: %s", exc)
         return None, tx_bytes
+
+
+def _lane_base_height(record, me: bytes) -> int:
+    """Return the lane height the claim's payout accrues from.
+
+    The winning lane's height when this node holds a lane, else the earliest
+    lane height in the record.
+
+    Args:
+        record: The storage record.
+        me: This node's 32-byte storage key.
+
+    Returns:
+        The base height for the net estimate.
+    """
+    for lane in record.lanes:
+        if lane.winner == me:
+            return lane.height
+    return min((lane.height for lane in record.lanes), default=0)
 
 
 def _claim_step(
@@ -445,8 +478,11 @@ def _claim_step(
     band = node.storage_claim_band
     interval = fair_interval(head)
     retry = head.height + (interval or 1)
+    quote = calculate_quote_rate(head)
     cost = claim_cost(node.storage_claim_bid, bytes_per_claim, band)
+    service = claim_service(cost, quote)
     records: list[tuple[bytes, StorageRecord]] = []
+    lost: set[bytes] = set()
     for storage_id in ids:
         record = None
         try:
@@ -457,19 +493,45 @@ def _claim_step(
             node.logger.exception("Claim worker: failed to read record %s: %s", storage_id.hex(), exc)
         if record is None:
             held.pop(storage_id, None)
+            node.storage_profit_records.pop(storage_id, None)
             queue_push(queue, storage_id, retry)
             continue
         if record.new_size <= 0:
+            held.pop(storage_id, None)
+            node.storage_profit_records.pop(storage_id, None)
             queue_push(queue, storage_id, retry)
             continue
         if any(lane.winner == me for lane in record.lanes):
             held[storage_id] = (record.new_size, shared_prefix_bits(me, storage_id))
         else:
-            held.pop(storage_id, None)
+            was_holding = held.pop(storage_id, None) is not None
+            previous = node.storage_profit_records.get(storage_id)
+            if was_holding or (previous is not None and previous[3]):
+                node.logger.info(
+                    "Claim worker: lane lost for %s", storage_id.hex()
+                )
+                node.storage_lane_losses = (
+                    getattr(node, "storage_lane_losses", 0) + 1
+                )
+                lost.add(storage_id)
+                node.storage_profit_records.pop(storage_id, None)
         records.append((storage_id, record))
+
+    # Scarce proofs go to the lane that contributes the most net: rent per
+    # block times the blocks it has accrued. The sort is stable on ties.
+    records.sort(
+        key=lambda item: item[1].new_size * (head.height - _lane_base_height(item[1], me)),
+        reverse=True,
+    )
 
     budget = pow_budget(node.storage_claim_hash_rate, interval, len(held))
     affordable = affordable_bits(budget)
+    blocks_per_day = (
+        getattr(node, "storage_blocks_per_day", None) or DEFAULT_BLOCKS_PER_DAY
+    )
+    r_you = r_you_per_block(node.config.storage_target_return, blocks_per_day)
+    margin = max(1, node.storage_claim_inclusion_delay)
+    urgent = False
     plans: list[tuple[bytes, StorageRecord, LaneChoice]] = []
     for storage_id, record in records:
         choice, due = plan_record(
@@ -481,15 +543,57 @@ def _claim_step(
             interval,
             node.storage_claim_inclusion_delay,
             affordable,
-            min_elapsed(record.new_size, cost, node.config.storage_claim_min_profit, band),
         )
+        if interval is None:
+            # Bootstrap: no claim rhythm on chain yet. Wait until the lane's
+            # accrued payout covers its service tail at the wanted rate.
+            due = max(
+                due,
+                payout_due(
+                    _lane_base_height(record, me), record.new_size, r_you
+                ),
+            )
+            if choice is not None and due > head.height:
+                choice = None
+        holding = any(lane.winner == me for lane in record.lanes)
+        lane_height = (
+            next(lane.height for lane in record.lanes if lane.winner == me)
+            if holding
+            else min(lane.height for lane in record.lanes)
+        )
+        if storage_id not in lost:
+            node.storage_profit_records[storage_id] = (
+                record.new_size,
+                lane_height,
+                due,
+                holding,
+            )
         if choice is None:
             queue_push(queue, storage_id, due)
+        elif record.new_size <= service:
+            node.logger.debug(
+                "Claim worker: %s rent %d does not cover loan service %d; waiting",
+                storage_id.hex(),
+                record.new_size,
+                service,
+            )
+            queue_push(queue, storage_id, retry)
         else:
             plans.append((storage_id, record, choice))
+            urgent = urgent or due - head.height <= margin
 
     if not plans:
         return []
+    try:
+        node.storage_claim_bid = estimate_transaction_base_fee(node, head) * (
+            2 if urgent else 1
+        )
+    except Exception:
+        node.logger.debug(
+            "Claim worker: base fee estimate failed; keeping bid %d",
+            node.storage_claim_bid,
+            exc_info=True,
+        )
     entries = _build_claims(node, head, plans, budget, should_stop)
     built = {entry[0] for entry in entries}
     for storage_id, _, _ in plans:
@@ -527,8 +631,12 @@ def claim_storage(node: Node) -> None:
     capacity = CapacityLog()
     scan = iter_records_in_cold_storage(node, batch=node.storage_claim_band)
     bytes_per_claim = 0
+    node.storage_claim_bytes_per_claim = 0
     tree_head = None
     storage_tree = None
+    balance = 0
+    loans: list = []
+    last_head_time: float | None = None
 
     while not stop.is_set():
         head = node.latest_block
@@ -536,9 +644,23 @@ def claim_storage(node: Node) -> None:
         fair = None
         try:
             if head is None:
-                stop.wait(SLOT_DURATION_SECONDS)
+                stop.wait(node.storage_claim_poll_seconds)
                 continue
             if head is not tree_head:
+                now = time.monotonic()
+                if tree_head is not None and last_head_time is not None:
+                    node.storage_blocks_per_day = update_blocks_per_day(
+                        node.storage_blocks_per_day, now - last_head_time
+                    )
+                    held_count = sum(
+                        1
+                        for record in node.storage_profit_records.values()
+                        if record[3]
+                    )
+                    node.storage_lane_blocks_held += (
+                        max(0, head.height - tree_head.height) * held_count
+                    )
+                last_head_time = now
                 account = head.accounts.get_account(STORAGE_ADDRESS, node)
                 try:
                     node.storage_claim_bid = estimate_transaction_base_fee(node, head)
@@ -550,6 +672,62 @@ def claim_storage(node: Node) -> None:
                     node.storage_claim_bid = 1
                 storage_tree = account.data if account is not None else None
                 tree_head = head
+                try:
+                    treasury = head.accounts.get_account(TREASURY_ADDRESS, node)
+                    if treasury is not None:
+                        loans = load_user_loans(
+                            node=node,
+                            treasury_account=treasury,
+                            borrower=node.storage_public_key_bytes,
+                        )
+                except Exception:
+                    node.logger.debug(
+                        "Claim worker: loan book read failed", exc_info=True
+                    )
+                try:
+                    own = head.accounts.get_account(
+                        node.storage_public_key_bytes, node
+                    )
+                    balance = own.balance if own is not None else 0
+                except Exception:
+                    node.logger.debug(
+                        "Claim worker: balance read failed", exc_info=True
+                    )
+
+            try:
+                publish_fair = fair_interval(head)
+                if publish_fair is not None:
+                    publish_fair = max(1, publish_fair)
+                ranks: dict[bytes, int] = {}
+                route = getattr(node, "peer_route", None)
+                if route is not None:
+                    for storage_id, record in node.storage_profit_records.items():
+                        if record[3]:
+                            ranks[storage_id] = route.count_nearer(
+                                storage_id,
+                                node.storage_public_key_bytes,
+                                PROVIDERS_PER_RECORD,
+                            )
+                node.storage_profitability = profitability_snapshot(
+                    records=node.storage_profit_records,
+                    ranks=ranks,
+                    losses=(node.storage_lane_losses, node.storage_lane_blocks_held),
+                    loans=loans,
+                    balance=balance,
+                    head=head,
+                    quote=calculate_quote_rate(head),
+                    target_return=node.config.storage_target_return,
+                    blocks_per_day=(
+                        node.storage_blocks_per_day or DEFAULT_BLOCKS_PER_DAY
+                    ),
+                    proofs_budget=pow_budget(
+                        node.storage_claim_hash_rate, publish_fair, max(1, len(held))
+                    ),
+                )
+            except Exception:
+                node.logger.debug(
+                    "Claim worker: profitability snapshot failed", exc_info=True
+                )
 
             band = node.storage_claim_band
             while node.new_record_ids:
@@ -569,13 +747,21 @@ def claim_storage(node: Node) -> None:
             if in_flight is not None:
                 status = in_flight_status(in_flight, _chain_counter(node), head.height)
                 if status == "pending":
-                    stop.wait(SLOT_DURATION_SECONDS)
+                    stop.wait(node.storage_claim_poll_seconds)
                     continue
-                if status == "included":
-                    delay = max(1, head.height - in_flight.sent_height)
-                    node.storage_claim_inclusion_delay = delay
+                verdict, included_height = confirm_inclusion(
+                    node, in_flight, head, counter_moved=(status == "included")
+                )
+                if verdict == "pending":
+                    stop.wait(node.storage_claim_poll_seconds)
+                    continue
+                if verdict == "included":
+                    delay = max(1, included_height - in_flight.sent_height)
                     capacity_record(capacity, head.height, band / delay)
-                    band = band_after_inclusion(band, delay)
+                    band = band_after_inclusion(
+                        band, delay, node.storage_claim_inclusion_delay
+                    )
+                    node.storage_claim_inclusion_delay = delay
                     node.storage_claim_band = band
                     for entry in in_flight.entries:
                         queue_push(queue, entry[0], head.height)
@@ -589,6 +775,7 @@ def claim_storage(node: Node) -> None:
                     )
                     if tx_bytes:
                         bytes_per_claim = tx_bytes // len(lost.entries)
+                        node.storage_claim_bytes_per_claim = bytes_per_claim
                     if in_flight is None:
                         for entry in lost.entries:
                             queue_push(queue, entry[0], head.height + (fair or 1))
@@ -624,7 +811,7 @@ def claim_storage(node: Node) -> None:
                 stop.is_set,
             )
             if not entries:
-                stop.wait(SLOT_DURATION_SECONDS)
+                stop.wait(node.storage_claim_poll_seconds)
                 continue
             groups = _split_claims(entries)
             pending = [entry for group in groups[1:] for entry in group]
@@ -633,6 +820,7 @@ def claim_storage(node: Node) -> None:
             )
             if tx_bytes:
                 bytes_per_claim = tx_bytes // len(groups[0])
+                node.storage_claim_bytes_per_claim = bytes_per_claim
             if in_flight is None:
                 for entry in groups[0]:
                     queue_push(queue, entry[0], head.height + (fair or 1))
@@ -647,4 +835,4 @@ def claim_storage(node: Node) -> None:
                 for storage_id in popped:
                     if storage_id not in kept:
                         queue_push(queue, storage_id, head.height + (fair or 1))
-            stop.wait(SLOT_DURATION_SECONDS)
+            stop.wait(node.storage_claim_poll_seconds)

@@ -1,5 +1,6 @@
 import sys
 import unittest
+from fractions import Fraction
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -125,7 +126,7 @@ class TestBuildMultiClaimTx(unittest.TestCase):
 
 
 class TestSendBatch(unittest.TestCase):
-    """Send gate: send only if sum(payouts) - cost reaches the minimum profit."""
+    """Send path: a batch goes out as soon as it has entries."""
 
     def setUp(self):
         self.secret, self.public = _make_keys()
@@ -137,8 +138,7 @@ class TestSendBatch(unittest.TestCase):
     def _entries(self, payout, count=1):
         return [(*_claim(i, seed=i), payout) for i in range(count)]
 
-    def _send(self, entries, min_profit=0, fee=10):
-        self.node.config.storage_claim_min_profit = min_profit
+    def _send(self, entries, fee=10):
         with patch.object(claim_mod, "storage_fee", return_value=fee), patch(
             "astreum.consensus.transaction.send.send_transaction"
         ) as mock_send:
@@ -148,7 +148,10 @@ class TestSendBatch(unittest.TestCase):
     def test_send_batch_profitable(self):
         entries = self._entries(payout=1000)
         result, mock_send = self._send(entries)
-        self.assertEqual(result, InFlight(5, 40, entries, tx_bytes=result.tx_bytes))
+        self.assertIsInstance(result, InFlight)
+        self.assertEqual((result.counter, result.sent_height), (5, 40))
+        self.assertEqual(result.entries, entries)
+        self.assertEqual(len(result.tx_hash), 32)
         self.assertGreater(result.tx_bytes, 0)
         self.assertEqual(self.tx_bytes, result.tx_bytes)
         mock_send.assert_called_once()
@@ -164,7 +167,6 @@ class TestSendBatch(unittest.TestCase):
 
     def test_send_batch_reads_the_counter_at_the_send_block(self):
         self.node.latest_block.accounts = _AccountsStub(account=SimpleNamespace(counter=7))
-        self.node.config.storage_claim_min_profit = 0
         with patch.object(claim_mod, "storage_fee", return_value=10), patch(
             "astreum.consensus.transaction.send.send_transaction"
         ) as mock_send:
@@ -172,28 +174,16 @@ class TestSendBatch(unittest.TestCase):
         self.assertEqual(result.counter, 7)
         self.assertEqual(mock_send.call_args.args[1].counter, 7)
 
-    def test_send_batch_unprofitable(self):
+    def test_send_batch_low_payout_still_sends(self):
         result, mock_send = self._send(self._entries(payout=1))
-        self.assertIsNone(result)
-        mock_send.assert_not_called()
-
-    def test_an_unprofitable_batch_still_gives_its_size(self):
-        self._send(self._entries(payout=1000))
-        sent_bytes = self.tx_bytes
-        result, _ = self._send(self._entries(payout=1))
-        self.assertIsNone(result)
-        self.assertGreater(sent_bytes, 0)
-        self.assertEqual(self.tx_bytes, sent_bytes)
-
-    def test_send_batch_below_min_profit(self):
-        cost = 1 + 10 + 10
-        entries = self._entries(payout=cost + 5)
-        result, mock_send = self._send(entries, min_profit=10)
-        self.assertIsNone(result)
-        mock_send.assert_not_called()
-        result, mock_send = self._send(entries, min_profit=5)
         self.assertIsInstance(result, InFlight)
         mock_send.assert_called_once()
+
+    def test_send_batch_reports_its_size(self):
+        result, _ = self._send(self._entries(payout=1000))
+        self.assertIsInstance(result, InFlight)
+        self.assertGreater(self.tx_bytes, 0)
+        self.assertEqual(self.tx_bytes, result.tx_bytes)
 
     def test_send_batch_aggregates_payouts(self):
         result, mock_send = self._send(self._entries(payout=100, count=3))
@@ -201,7 +191,6 @@ class TestSendBatch(unittest.TestCase):
         mock_send.assert_called_once()
 
     def test_send_batch_send_failure(self):
-        self.node.config.storage_claim_min_profit = 0
         with patch.object(claim_mod, "storage_fee", return_value=10), patch(
             "astreum.consensus.transaction.send.send_transaction", side_effect=RuntimeError("down")
         ):
@@ -421,13 +410,18 @@ class TestClaimStep(unittest.TestCase):
         self.other_b = b"\x03" * 32
         self.storage_id = b"\x0c" * 32
         self.node = SimpleNamespace(
-            config=NodeConfig(chain_id=1, storage_claim_min_profit=0),
+            config=NodeConfig(chain_id=1),
             storage_public_key_bytes=self.pk,
             storage_claim_band=1,
             storage_claim_hash_rate=1000.0,
             storage_claim_inclusion_delay=1,
             storage_claim_bid=1,
-            logger=SimpleNamespace(info=lambda *a, **k: None, exception=lambda *a, **k: None),
+            storage_profit_records={},
+            logger=SimpleNamespace(
+                info=lambda *a, **k: None,
+                debug=lambda *a, **k: None,
+                exception=lambda *a, **k: None,
+            ),
         )
         self.head = SimpleNamespace(height=60, storage_difficulty=0)
         self.queue = ClaimQueue()
@@ -446,9 +440,13 @@ class TestClaimStep(unittest.TestCase):
     def _step(self, record, build=None, interval=50, radix=True):
         head_expr = SimpleNamespace(hash=lambda: b"\x0e" * 32) if radix else None
         build = build or MagicMock(return_value=[])
+        from fractions import Fraction
+
         with patch.object(claim_mod, "get_from_radix_tree", return_value=head_expr), patch.object(
             claim_mod, "storage_record_from_storage", return_value=record
         ), patch.object(claim_mod, "fair_interval", return_value=interval), patch.object(
+            claim_mod, "calculate_quote_rate", return_value=Fraction(0)
+        ), patch.object(
             claim_mod, "_build_claims", build
         ), patch(
             "astreum.storage.workers.claim_schedule.storage_fee",
@@ -483,12 +481,12 @@ class TestClaimStep(unittest.TestCase):
         plans = build.call_args.args[2]
         self.assertEqual(plans, [(self.storage_id, record, LaneChoice(0, 0))])
 
-    def test_step_waits_for_profit(self):
-        self.node.config.storage_claim_min_profit = 10_000
+    def test_step_claims_a_due_lane_without_a_cash_floor(self):
         record = self._record(self.pk, self.other_a)
-        entries, _ = self._step(record)
+        entries, build = self._step(record)
         self.assertEqual(entries, [])
-        self.assertEqual(self.queue.heap, [(101, self.storage_id)])
+        build.assert_called_once()
+        self.assertEqual(self.queue.heap, [(110, self.storage_id)])
 
     def test_step_drops_held_when_lane_lost(self):
         self.held[self.storage_id] = (100, 3)
@@ -526,6 +524,8 @@ class TestClaimStep(unittest.TestCase):
         with patch.object(claim_mod, "get_from_radix_tree", side_effect=radix), patch.object(
             claim_mod, "storage_record_from_storage", return_value=record
         ), patch.object(claim_mod, "fair_interval", return_value=50), patch.object(
+            claim_mod, "calculate_quote_rate", return_value=Fraction(0)
+        ), patch.object(
             claim_mod, "_build_claims", MagicMock(return_value=[])
         ), patch(
             "astreum.storage.workers.claim_schedule.storage_fee",
@@ -556,7 +556,7 @@ class TestClaimStep(unittest.TestCase):
             claim_mod, "get_from_radix_tree", return_value=SimpleNamespace(hash=lambda: b"\x0e" * 32)
         ), patch.object(claim_mod, "storage_record_from_storage", return_value=record), patch.object(
             claim_mod, "fair_interval", return_value=50
-        ), patch.object(claim_mod, "_build_claims", build), patch(
+        ), patch.object(claim_mod, "calculate_quote_rate", return_value=Fraction(0)), patch.object(claim_mod, "_build_claims", build), patch(
             "astreum.storage.workers.claim_schedule.storage_fee",
             return_value=0,
         ):
@@ -588,7 +588,7 @@ class TestClaimBid(unittest.TestCase):
     def test_the_claim_tx_carries_the_head_bid(self):
         node = _make_node(b"\x01" * 32, _AccountsStub())
         node.storage_claim_bid = 7
-        node.config = NodeConfig(chain_id=1, storage_claim_min_profit=0)
+        node.config = NodeConfig(chain_id=1)
         head = SimpleNamespace(height=40)
         built = {}
 

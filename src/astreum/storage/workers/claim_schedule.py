@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import heapq
+import math
 from dataclasses import dataclass, field
 
 from astreum.consensus.block.rate import storage_fee
@@ -11,6 +12,46 @@ from astreum.consensus.validation.validator import SLOT_DURATION_SECONDS
 # storage_fee=70_000, data_fee=500: 725 bytes, rounded up to the next multiple
 # of 10 so the claim cost estimate is not low for real claims.
 _RECEIPT_OVERHEAD_BYTES = 730
+
+SECONDS_PER_DAY = 86_400
+# Last measured block interval on 2026-11-28. The worker replaces it with
+# the measured cadence once the head moves.
+DEFAULT_BLOCK_SECONDS = 55.0
+DEFAULT_BLOCKS_PER_DAY = SECONDS_PER_DAY / DEFAULT_BLOCK_SECONDS
+
+
+def r_you_per_block(target_return: float, blocks_per_day: float) -> float:
+    """Return the wanted account growth per block as a fraction.
+
+    Args:
+        target_return: The wanted growth, percent per day.
+        blocks_per_day: The measured blocks in a day.
+
+    Returns:
+        The fraction of the balance wanted per block.
+    """
+    return (target_return / 100) / max(1.0, blocks_per_day)
+
+
+def payout_due(lane_height: int, new_size: int, r_you_per_block: float) -> int:
+    """Return the height at which a lane's accrued payout covers its tail.
+
+    A financed claim's cost is its per-block service tail. At the wanted
+    rate that tail is worth ``1 / r_you``, so the lane waits until its rent
+    has accrued that much.
+
+    Args:
+        lane_height: The height the lane's payout accrues from.
+        new_size: The record's bytes, its rent per block.
+        r_you_per_block: The wanted growth per block as a fraction.
+
+    Returns:
+        The due height, at least one block after ``lane_height``.
+    """
+    rate = r_you_per_block * new_size
+    if rate <= 0:
+        return lane_height + 1
+    return lane_height + max(1, math.ceil(1 / rate))
 
 
 def pow_budget(hash_rate: float, fair_interval: int | None, held: int) -> int:
@@ -28,8 +69,37 @@ def claim_cost(base_fee: int, bytes_per_claim: int, band: int) -> int:
     return storage_fee(bytes_per_claim) + -(-overhead // band)
 
 
-def min_elapsed(new_size: int, cost: int, min_profit: int, band: int) -> int:
-    return -(-(cost + -(-min_profit // band)) // new_size)
+def profit_floor(new_size: int, service: int) -> int:
+    """Return the blocks a lane must accrue to cover its loan service.
+
+    Args:
+        new_size: The record's bytes, its rent per block.
+        service: The per-block service of the new loan.
+
+    Returns:
+        The first whole block count at which the rent covers the service,
+        never less than one.
+    """
+    return max(1, -(-service // new_size))
+
+
+def claim_service(cost: int, quote) -> int:
+    """Return the per-block service a claim loan pays for a claim cost.
+
+    This is ``ceil(cost * r_q)``, the same ceiling ``apply.py`` writes when
+    it originates a ``CLAIM_COST`` loan. The quote is an exact `Fraction`,
+    so the ceiling is integer arithmetic.
+
+    Args:
+        cost: The claim's cash cost ``C``.
+        quote: The block's quote ``r_q``.
+
+    Returns:
+        The per-block service. Zero when either input is not positive.
+    """
+    if cost <= 0 or quote <= 0:
+        return 0
+    return (cost * quote.numerator + quote.denominator - 1) // quote.denominator
 
 
 def holder_due(lane_height: int, fair_interval: int | None, inclusion_delay: int) -> int:
@@ -57,14 +127,12 @@ def plan_record(
     fair_interval: int | None,
     inclusion_delay: int,
     affordable: int,
-    min_elapsed: int,
 ) -> tuple[LaneChoice | None, int]:
     for index, lane in enumerate(record.lanes):
         if lane.winner == me:
-            due = max(
-                holder_due(lane.height, fair_interval, inclusion_delay),
-                lane.height + min_elapsed,
-            )
+            due = holder_due(lane.height, fair_interval, inclusion_delay)
+            if fair_interval is not None:
+                due = max(due, lane.height + 1)
             return (LaneChoice(index, 0) if due <= head_height else None), due
 
     best: tuple[int, int, int] | None = None
@@ -78,15 +146,12 @@ def plan_record(
             elapsed=elapsed,
             storage_difficulty=storage_difficulty,
         )
-        if bits <= affordable and head_height - lane.height >= min_elapsed:
+        delta = distance_delta(sender=me, winner=lane.winner, storage_id=storage_id)
+        lane_due = takeover_due(lane.height, storage_difficulty, delta, affordable)
+        if bits <= affordable and lane_due <= head_height:
             key = (bits, -elapsed, index)
             if best is None or key < best:
                 best = key
-        delta = distance_delta(sender=me, winner=lane.winner, storage_id=storage_id)
-        lane_due = max(
-            takeover_due(lane.height, storage_difficulty, delta, affordable),
-            lane.height + min_elapsed,
-        )
         due = lane_due if due is None else min(due, lane_due)
     choice = None if best is None else LaneChoice(best[2], best[0])
     return choice, due

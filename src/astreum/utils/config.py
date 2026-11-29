@@ -71,7 +71,12 @@ DEFAULT_STORAGE_FOUND_MAX_PAGES = 64
 DEFAULT_STORAGE_FOUND_MAX_BYTES = SAFE_UDP_DATAGRAM_BYTES
 DEFAULT_STORAGE_CLAIM_FEE_WINDOW = 65_536  # blocks
 DEFAULT_STORAGE_CLAIM_FEE_SAMPLES = 64
-DEFAULT_STORAGE_CLAIM_MIN_PROFIT = 10**9  # astre
+# Wanted account growth, percent per day. The default is the per-day
+# equivalent of 10% per year, the long-run return on capital.
+DEFAULT_STORAGE_TARGET_RETURN = (1.10 ** (1 / 365) - 1) * 100
+DEFAULT_STORAGE_CLAIM_POLL_SECONDS = 2
+DEFAULT_STORAGE_LOAN_RUNWAY_BLOCKS = None
+DEFAULT_STORAGE_LOAN_CLOSE_HORIZON_BLOCKS = 0
 
 
 class NodeConfig:
@@ -128,7 +133,11 @@ class NodeConfig:
         storage_claim_inclusion_delay: Optional[int] = None,
         storage_claim_fee_window: int = DEFAULT_STORAGE_CLAIM_FEE_WINDOW,
         storage_claim_fee_samples: int = DEFAULT_STORAGE_CLAIM_FEE_SAMPLES,
-        storage_claim_min_profit: int = DEFAULT_STORAGE_CLAIM_MIN_PROFIT,
+        storage_target_return: float = DEFAULT_STORAGE_TARGET_RETURN,
+        storage_claim_poll_seconds: int = DEFAULT_STORAGE_CLAIM_POLL_SECONDS,
+        storage_loan_autopay: bool = False,
+        storage_loan_runway_blocks: Optional[int] = DEFAULT_STORAGE_LOAN_RUNWAY_BLOCKS,
+        storage_loan_close_horizon_blocks: int = DEFAULT_STORAGE_LOAN_CLOSE_HORIZON_BLOCKS,
         fair_use_limit: int = DEFAULT_FAIR_USE_LIMIT_BYTES,
         fair_use_ratio: float = DEFAULT_FAIR_USE_RATIO,
         verification_max_stale_seconds: int = DEFAULT_VERIFICATION_MAX_STALE_SECONDS,
@@ -202,7 +211,11 @@ class NodeConfig:
         self.storage_claim_inclusion_delay = storage_claim_inclusion_delay
         self.storage_claim_fee_window = storage_claim_fee_window
         self.storage_claim_fee_samples = storage_claim_fee_samples
-        self.storage_claim_min_profit = storage_claim_min_profit
+        self.storage_target_return = storage_target_return
+        self.storage_claim_poll_seconds = storage_claim_poll_seconds
+        self.storage_loan_autopay = storage_loan_autopay
+        self.storage_loan_runway_blocks = storage_loan_runway_blocks
+        self.storage_loan_close_horizon_blocks = storage_loan_close_horizon_blocks
         self.fair_use_limit = fair_use_limit
         self.fair_use_ratio = fair_use_ratio
         self.verification_max_stale_seconds = verification_max_stale_seconds
@@ -667,9 +680,28 @@ def _setup_storage_claim(config: Dict) -> None:
         config.get("storage_claim_fee_samples", DEFAULT_STORAGE_CLAIM_FEE_SAMPLES),
         1,
     )
-    config["storage_claim_min_profit"] = _parse_int(
-        "storage_claim_min_profit",
-        config.get("storage_claim_min_profit", DEFAULT_STORAGE_CLAIM_MIN_PROFIT),
+    config["storage_target_return"] = _parse_float(
+        "storage_target_return",
+        config.get("storage_target_return", DEFAULT_STORAGE_TARGET_RETURN),
+        False,
+    )
+    config["storage_claim_poll_seconds"] = _parse_int(
+        "storage_claim_poll_seconds",
+        config.get("storage_claim_poll_seconds", DEFAULT_STORAGE_CLAIM_POLL_SECONDS),
+        1,
+    )
+    config["storage_loan_autopay"] = _parse_bool(
+        "storage_loan_autopay", config.get("storage_loan_autopay", False)
+    )
+    if config.get("storage_loan_runway_blocks") is None:
+        config["storage_loan_runway_blocks"] = None
+    else:
+        config["storage_loan_runway_blocks"] = _parse_int(
+            "storage_loan_runway_blocks", config["storage_loan_runway_blocks"], 1
+        )
+    config["storage_loan_close_horizon_blocks"] = _parse_int(
+        "storage_loan_close_horizon_blocks",
+        config.get("storage_loan_close_horizon_blocks", DEFAULT_STORAGE_LOAN_CLOSE_HORIZON_BLOCKS),
         0,
     )
 
