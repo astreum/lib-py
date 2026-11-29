@@ -78,6 +78,25 @@ class SnapshotTests(unittest.TestCase):
         )
         self.assertEqual(result["verdict"], "hitting")
 
+    def test_money_values_are_integers(self):
+        result = _snapshot()
+        for key in (
+            "income_block",
+            "service_block",
+            "income_day",
+            "service_day",
+            "stable_income_day",
+            "at_risk_income_day",
+            "balance",
+            "bytes_needed",
+            "principal",
+            "arrears",
+            "buyout",
+            "proofs_budget",
+        ):
+            with self.subTest(key=key):
+                self.assertIsInstance(result[key], int)
+
     def test_zero_balance_has_no_growth_or_verdict(self):
         result = _snapshot(balance=0)
         self.assertEqual(result["growth"], 0.0)

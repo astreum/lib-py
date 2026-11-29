@@ -580,7 +580,8 @@ def _claim_step(
             queue_push(queue, storage_id, retry)
         else:
             plans.append((storage_id, record, choice))
-            urgent = urgent or due - head.height <= margin
+            if interval is not None:
+                urgent = urgent or due - head.height <= margin
 
     if not plans:
         return []
@@ -796,6 +797,7 @@ def claim_storage(node: Node) -> None:
                 for storage_id in lanes_to_release(items, fair, capacity_min(capacity, head.height, fair)):
                     queue.released.add(storage_id)
                     held.pop(storage_id)
+                    node.storage_profit_records.pop(storage_id, None)
 
             pending = [entry for entry in pending if entry[0] not in queue.released]
             if not pending:

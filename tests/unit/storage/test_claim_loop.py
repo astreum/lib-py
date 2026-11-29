@@ -224,9 +224,9 @@ class TestClaimLoop(unittest.TestCase):
     def test_slack_claim_bids_the_estimate(self):
         from astreum.storage.workers.claim_schedule import LaneChoice
 
-        record = self._record((A, 5), new_size=13_000)
+        record = self._record((A, 5), new_size=1_000_000_000)
         with patch.object(claim_mod, "estimate_transaction_base_fee", lambda n, h: 100):
-            self._step_once(record, due=50, choice=LaneChoice(0, 0))
+            self._step_once(record, due=10, choice=LaneChoice(0, 0), fair=None)
         self.assertEqual(self.node.storage_claim_bid, 100)
 
     def test_bootstrap_due_follows_the_target_return(self):
@@ -260,6 +260,23 @@ class TestClaimLoop(unittest.TestCase):
             )
         self.assertEqual(queue.heap, [(expected, A)])
         build.assert_not_called()
+
+    def test_released_lane_leaves_the_snapshot(self):
+        self.fair = 10
+        self.capacity_min = 0.05
+        self.records = []
+        calls = []
+
+        def step(node, head, tree, ids, queue, held, bytes_per_claim, should_stop):
+            calls.append(1)
+            if len(calls) == 1:
+                held[A] = (100, 0)
+                node.storage_profit_records[A] = (100, 0, 0, True)
+            return []
+
+        self.step.side_effect = step
+        self._run([self._at(10), self._at(10)])
+        self.assertNotIn(A, self.node.storage_profit_records)
 
     def test_bytes_per_claim_from_last_send(self):
         entries = [_entry(A), _entry(B), _entry(C)]
