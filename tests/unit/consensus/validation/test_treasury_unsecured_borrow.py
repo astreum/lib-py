@@ -6,7 +6,8 @@ it, and the per-interval insurance premium is the whole cost. ``L`` is
 credited to the borrower and the treasury is not debited, so the supply
 level grows by the mint. The premium is recorded at origination as
 ``insurance_interval_fee`` and collected with the service, never deducted
-from the principal. The locked payment is ``ceil(L * r_bar)``.
+from the principal. The locked payment is ``ceil(L * r_q)`` at the discount
+rate of the origination block.
 """
 
 import inspect
@@ -23,6 +24,7 @@ HELPERS_DIR = Path(__file__).resolve().parent
 if str(HELPERS_DIR) not in sys.path:
     sys.path.insert(0, str(HELPERS_DIR))
 
+from astreum.consensus.block.rate import calculate_quote_rate
 from astreum.consensus.models.statistics import BlockStatistics
 from astreum.consensus.constants import TREASURY_ADDRESS
 from astreum.consensus.models.receipt import STATUS_FAILED, STATUS_SUCCESS
@@ -46,14 +48,16 @@ from _helpers import (
     store_tx,
 )
 
-# r_bar = 250_000 / 1_000_000 = 1/4, so payment = ceil(L / 4).
+# The return rate is r = 250_000 / 1_000_000 = 1/4; the discount rate is
+# lower than that, so expected values must come from the block itself.
 STAKE = 1_000_000
 CTF = 250_000
 
 
-def expected_payment(principal: int, fee: int = CTF, stake: int = STAKE) -> int:
-    """Return the plan's per-block payment for *principal* at this rate."""
-    return (principal * fee + stake - 1) // stake
+def expected_payment(principal: int, block) -> int:
+    """Return the per-block payment for *principal* at *block*'s discount rate."""
+    quote = calculate_quote_rate(block)
+    return (principal * quote.numerator + quote.denominator - 1) // quote.denominator
 
 
 def expected_insurance_interval_fee(
@@ -135,7 +139,7 @@ class TestTreasuryUnsecuredBorrow(unittest.TestCase):
         self.assertEqual(borrower.loaned, principal)
         self.assertEqual(loan.loan_type, LoanType.UNSECURED)
         self.assertEqual(loan.discounted_amount, principal)
-        self.assertEqual(loan.payment_amount, expected_payment(principal))
+        self.assertEqual(loan.payment_amount, expected_payment(principal, self.block))
         self.assertEqual(loan.paid_until_block, self.block.height)
         self.assertEqual(loan.insurance_interval_fee, 0)  # first-ever unsecured loan
         self.assertEqual(loan.missed_count, 0)

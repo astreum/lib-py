@@ -1,20 +1,20 @@
 """Validation tests for the TREASURY_BUY (0x25) transaction code.
 
-A buyout transfers a loan's ownership for its all-time price. The plan's
-formula for an open loan at the current all-time rate ``r(h) = fee / stake`` is
+A buyout transfers a loan's ownership for its price at the discount rate of
+the buying block:
 
-    price = (payment_amount * stake + fee - 1) // fee
+    price = ceil(payment_amount / r_q)
 
-where ``fee`` and ``stake`` are the previous block's ``cumulative_total_fee``
-and ``cumulative_total_balance``. The buyer pays the price and the
-``tx.amount - price`` excess never leaves the buyer's account, so the buyer
-needs only ``price`` in balance. The price goes to the current owner (or the
-treasury when it owns the loan). The pointer does not move.
+The buyer pays the price and the ``tx.amount - price`` excess never leaves the
+buyer's account, so the buyer needs only ``price`` in balance. The price goes
+to the current owner (or the treasury when it owns the loan). The pointer does
+not move.
 """
 
 import os
 import sys
 import unittest
+from fractions import Fraction
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[4]
@@ -26,6 +26,7 @@ if str(HELPERS_DIR) not in sys.path:
     sys.path.insert(0, str(HELPERS_DIR))
 
 from astreum.consensus.account import create_account
+from astreum.consensus.block.rate import calculate_quote_rate
 from astreum.consensus.transaction import apply_transaction, create_transaction
 from astreum.consensus.transaction.code import TransactionCode
 from astreum.consensus.transaction.treasury.record import (
@@ -76,9 +77,12 @@ class TestTreasuryBuy(unittest.TestCase):
         seed_storage_account(block)
         return block
 
-    def _price(self, payment_amount=PAYMENT, *, fee=1000, stake=100_000):
-        """The plan's all-time price: ceil(payment_amount * stake / fee)."""
-        return (payment_amount * stake + fee - 1) // fee
+    def _price(self, block, payment_amount=PAYMENT):
+        """The discount-rate price at *block*: ceil(payment_amount / r_q)."""
+        quote = calculate_quote_rate(block)
+        return (
+            payment_amount * quote.denominator + quote.numerator - 1
+        ) // quote.numerator
 
     def _seed_loan_tx(self, borrower_pk):
         """Store a real borrow transaction; the loan is keyed by its hash.
@@ -159,13 +163,13 @@ class TestTreasuryBuy(unittest.TestCase):
 
     # --- price and payment ---
 
-    def test_buy_pays_the_all_time_price_and_transfers_ownership(self):
+    def test_buy_pays_the_discount_rate_price_and_transfers_ownership(self):
         block = self._make_block(height=5)
         buyer_pk, buyer_key = seed_sender_account(block, balance=1_000_000)
         owner = os.urandom(32)
         block.accounts.set_account(owner, create_account(balance=7))
         _, loan_tx_id, _ = self._seed_loan(block, buyer_pk, owner=owner)
-        price = self._price()
+        price = self._price(block)
         buyer_before = block.accounts.get_account(buyer_pk, self.node).balance
 
         receipt = self._buy(block, buyer_pk, buyer_key, loan_tx_id, price)
@@ -180,21 +184,27 @@ class TestTreasuryBuy(unittest.TestCase):
         buyer = block.accounts.get_account(buyer_pk, self.node)
         self.assertEqual(buyer.balance, buyer_before - price - receipt.total_fee)
 
-    def test_buy_price_rounds_up_by_the_plan_formula(self):
+    def test_buy_price_rounds_up_at_the_discount_rate(self):
         block = self._make_block(height=5, fee=3, stake=1000)
-        buyer_pk, buyer_key = seed_sender_account(block, balance=1_000_000)
+        price = self._price(block)
+        buyer_pk, buyer_key = seed_sender_account(block, balance=price + 100_000)
         owner = os.urandom(32)
         block.accounts.set_account(owner, create_account(balance=0))
         _, loan_tx_id, _ = self._seed_loan(block, buyer_pk, owner=owner)
 
-        receipt = self._buy(
-            block, buyer_pk, buyer_key, loan_tx_id, self._price(fee=3, stake=1000),
-        )
+        receipt = self._buy(block, buyer_pk, buyer_key, loan_tx_id, price)
 
         self.assertEqual(receipt.status, STATUS_SUCCESS)
-        # ceil(100 * 1000 / 3) = 33334, not the floor 33333.
         self.assertEqual(
-            block.accounts.get_account(owner, self.node).balance, 33334,
+            block.accounts.get_account(owner, self.node).balance, price,
+        )
+
+    def test_buyout_price_rounds_the_quote_division_up(self):
+        self.assertEqual(
+            _buyout_price(payment_amount=100, quote=Fraction(3, 7)), 234,
+        )
+        self.assertEqual(
+            _buyout_price(payment_amount=100, quote=Fraction(1, 7)), 700,
         )
 
     def test_buy_refunds_the_excess_to_the_buyer(self):
@@ -203,7 +213,7 @@ class TestTreasuryBuy(unittest.TestCase):
         owner = os.urandom(32)
         block.accounts.set_account(owner, create_account(balance=0))
         _, loan_tx_id, _ = self._seed_loan(block, buyer_pk, owner=owner)
-        price = self._price()
+        price = self._price(block)
         buyer_before = block.accounts.get_account(buyer_pk, self.node).balance
 
         receipt = self._buy(
@@ -222,7 +232,7 @@ class TestTreasuryBuy(unittest.TestCase):
         block = self._make_block(height=5)
         buyer_pk, buyer_key = seed_sender_account(block, balance=1_000_000)
         _, loan_tx_id, _ = self._seed_loan(block, buyer_pk)  # treasury owner
-        price = self._price()
+        price = self._price(block)
 
         receipt = self._buy(block, buyer_pk, buyer_key, loan_tx_id, price)
 
@@ -243,7 +253,7 @@ class TestTreasuryBuy(unittest.TestCase):
         _, loan_tx_id, _ = self._seed_loan(block, buyer_pk, owner=owner)
 
         receipt = self._buy(
-            block, buyer_pk, buyer_key, loan_tx_id, self._price() - 1,
+            block, buyer_pk, buyer_key, loan_tx_id, self._price(block) - 1,
         )
 
         self.assertEqual(receipt.status, STATUS_FAILED)
@@ -257,7 +267,7 @@ class TestTreasuryBuy(unittest.TestCase):
             block, buyer_pk, owner=buyer_pk,
         )
 
-        receipt = self._buy(block, buyer_pk, buyer_key, loan_tx_id, self._price())
+        receipt = self._buy(block, buyer_pk, buyer_key, loan_tx_id, self._price(block))
 
         self.assertEqual(receipt.status, STATUS_FAILED)
 
@@ -270,7 +280,7 @@ class TestTreasuryBuy(unittest.TestCase):
             block, buyer_pk, paid_until=0, owner=owner,
         )
 
-        receipt = self._buy(block, buyer_pk, buyer_key, loan_tx_id, self._price())
+        receipt = self._buy(block, buyer_pk, buyer_key, loan_tx_id, self._price(block))
 
         self.assertEqual(receipt.status, STATUS_FAILED)
 
@@ -278,7 +288,7 @@ class TestTreasuryBuy(unittest.TestCase):
         # Ruled semantics: the buyer needs only ``price`` in balance. Nothing
         # is escrowed, so a balance below ``transaction.amount`` is enough.
         block = self._make_block(height=5)
-        price = self._price()
+        price = self._price(block)
         buyer_pk, buyer_key = seed_sender_account(block, balance=price + 100_000)
         owner = os.urandom(32)
         block.accounts.set_account(owner, create_account(balance=0))
@@ -299,7 +309,7 @@ class TestTreasuryBuy(unittest.TestCase):
 
     def test_buy_fails_with_one_unit_less_than_the_price(self):
         block = self._make_block(height=5)
-        price = self._price()
+        price = self._price(block)
         buyer_pk, buyer_key = seed_sender_account(block, balance=price - 1)
         owner = os.urandom(32)
         block.accounts.set_account(owner, create_account(balance=0))
@@ -317,7 +327,7 @@ class TestTreasuryBuy(unittest.TestCase):
         _, loan_tx_id, _ = self._seed_loan(block, buyer_pk, owner=owner)
         buyer_before = block.accounts.get_account(buyer_pk, self.node).balance
 
-        receipt = self._buy(block, buyer_pk, buyer_key, loan_tx_id, self._price())
+        receipt = self._buy(block, buyer_pk, buyer_key, loan_tx_id, self._price(block))
 
         self.assertEqual(receipt.status, STATUS_FAILED)
         # A failed tx keeps its fee but must not charge the price.
@@ -335,7 +345,7 @@ class TestTreasuryBuy(unittest.TestCase):
         buyer_before = block.accounts.get_account(buyer_pk, self.node).balance
 
         status = self._apply_buy_handler_only(
-            block, buyer_pk, loan_tx_id, self._price(),
+            block, buyer_pk, loan_tx_id, self._price(block),
         )
 
         self.assertEqual(status, STATUS_FAILED)
@@ -343,15 +353,12 @@ class TestTreasuryBuy(unittest.TestCase):
             block.accounts.get_account(buyer_pk, self.node).balance, buyer_before,
         )
 
-    def test_buyout_price_is_undefined_at_a_zero_fee(self):
-        # ``all_time_rate_fraction`` returns ``(0, stake)`` for a zero-fee
-        # previous block, so the handler reaches the division and the guard is
-        # load-bearing. A full apply cannot observe the handler's failure
-        # because the same block's storage-fee quote raises first, so pin the
-        # guard directly.
-        self.assertIsNone(_buyout_price(payment_amount=PAYMENT, rate_fraction=(0, 100_000)))
-        self.assertIsNone(_buyout_price(payment_amount=PAYMENT, rate_fraction=(1000, 0)))
-        self.assertIsNone(_buyout_price(payment_amount=0, rate_fraction=(1000, 100_000)))
+    def test_buyout_price_is_undefined_without_a_positive_quote(self):
+        # ``calculate_quote_rate`` returns ``Fraction(0)`` when the previous
+        # block has no fee income, so the handler reaches the division and the
+        # guard is load-bearing.
+        self.assertIsNone(_buyout_price(payment_amount=PAYMENT, quote=Fraction(0)))
+        self.assertIsNone(_buyout_price(payment_amount=0, quote=Fraction(1, 100)))
 
     def test_buy_recipient_not_treasury_fails(self):
         block = self._make_block(height=5)
@@ -359,7 +366,7 @@ class TestTreasuryBuy(unittest.TestCase):
         _, loan_tx_id, _ = self._seed_loan(block, buyer_pk)
 
         receipt = self._buy(
-            block, buyer_pk, buyer_key, loan_tx_id, self._price(),
+            block, buyer_pk, buyer_key, loan_tx_id, self._price(block),
             recipient=os.urandom(32),
         )
 

@@ -1,10 +1,9 @@
 """Validation tests for the secured TREASURY_BORROW (0x21) transaction code.
 
 A perpetual borrow lends the principal ``L = transaction.amount`` and locks a
-per-block payment at the all-time rate ``r_bar = total_fees /
-cumulative_total_balance`` read from the previous block:
+per-block payment at the discount rate of its origination block:
 
-    payment_amount = (L * fee + stake - 1) // stake = ceil(L * r_bar)
+    payment_amount = ceil(L * r_q)
 
 There is no interval and no payment count. ``paid_until_block`` starts at the
 borrow's own block height.
@@ -13,6 +12,7 @@ borrow's own block height.
 import os
 import sys
 import unittest
+from fractions import Fraction
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[4]
@@ -23,6 +23,7 @@ HELPERS_DIR = Path(__file__).resolve().parent
 if str(HELPERS_DIR) not in sys.path:
     sys.path.insert(0, str(HELPERS_DIR))
 
+from astreum.consensus.block.rate import calculate_quote_rate
 from astreum.consensus.transaction import apply_transaction, create_transaction
 from astreum.consensus.transaction.code import TransactionCode
 from astreum.consensus.transaction.treasury.borrow import (
@@ -52,14 +53,16 @@ from _helpers import (
     store_tx,
 )
 
-# r_bar = 250_000 / 1_000_000 = 1/4, so payment = ceil(L / 4).
+# The return rate is r = 250_000 / 1_000_000 = 1/4; the discount rate is
+# lower than that, so expected values must come from the block itself.
 STAKE = 1_000_000
 CTF = 250_000
 
 
-def expected_payment(principal: int, fee: int = CTF, stake: int = STAKE) -> int:
-    """Return the plan's per-block payment for *principal* at this rate."""
-    return (principal * fee + stake - 1) // stake
+def expected_payment(principal: int, block) -> int:
+    """Return the per-block payment for *principal* at *block*'s discount rate."""
+    quote = calculate_quote_rate(block)
+    return (principal * quote.numerator + quote.denominator - 1) // quote.denominator
 
 
 class TestTreasuryBorrow(unittest.TestCase):
@@ -91,10 +94,9 @@ class TestTreasuryBorrow(unittest.TestCase):
 
     # --- success ---
 
-    def test_borrow_locks_the_per_block_payment_at_the_all_time_rate(self):
+    def test_borrow_locks_the_per_block_payment_at_the_discount_rate(self):
         sender_pk, sender_key = seed_sender_account(self.block, balance=10_000_000)
         principal = 101
-        self.assertEqual(expected_payment(principal), 26)  # ceil(25.25)
 
         record = TreasuryUserRecord(
             balance=principal + 1000,
@@ -131,7 +133,7 @@ class TestTreasuryBorrow(unittest.TestCase):
         self.assertIsNotNone(loan)
         self.assertEqual(loan.loan_type, LoanType.SECURED)
         self.assertEqual(loan.discounted_amount, principal)
-        self.assertEqual(loan.payment_amount, expected_payment(principal))
+        self.assertEqual(loan.payment_amount, expected_payment(principal, self.block))
         self.assertEqual(loan.owner, TREASURY_ADDRESS)
 
     def test_borrow_payment_rounds_up(self):
@@ -155,7 +157,8 @@ class TestTreasuryBorrow(unittest.TestCase):
 
         self.assertEqual(self.block.receipts[-1].status, STATUS_SUCCESS)
         _, loan = self._read_loan(sender_pk, tx_hash)
-        # r_bar = 1/4, so ceil(1/4) rounds up to 1, not down to 0.
+        # The discount rate is below one, so a one-unit principal still rounds
+        # up to one unit of service.
         self.assertEqual(loan.payment_amount, 1)
 
     def test_paid_until_block_is_the_origination_height(self):
@@ -296,13 +299,22 @@ class TestTreasuryBorrow(unittest.TestCase):
 
     # --- rate guards ---
 
-    def test_per_block_payment_rejects_non_positive_rate_inputs(self):
-        self.assertIsNone(_per_block_payment(principal=100, rate_fraction=(1, 0)))
-        self.assertIsNone(_per_block_payment(principal=100, rate_fraction=(0, 1000)))
+    def test_per_block_payment_rejects_non_positive_inputs(self):
+        self.assertIsNone(_per_block_payment(principal=100, quote=Fraction(0)))
+        self.assertIsNone(_per_block_payment(principal=0, quote=Fraction(1, 20)))
         self.assertEqual(
-            _per_block_payment(principal=100, rate_fraction=(1, 1000)),
-            1,
+            _per_block_payment(principal=100, quote=Fraction(1, 20)),
+            5,
         )
+
+    def test_per_block_payment_reads_the_discount_rate_not_the_return_rate(self):
+        principal = 100
+        quote = calculate_quote_rate(self.block)
+        payment = _per_block_payment(principal=principal, quote=quote)
+        self.assertEqual(payment, expected_payment(principal, self.block))
+        # The return rate here is 1/4. The discount rate is lower, so the
+        # return-rate payment would be larger than the one the loan locks.
+        self.assertNotEqual(payment, (principal * CTF + STAKE - 1) // STAKE)
 
     # --- create / wire shape ---
 

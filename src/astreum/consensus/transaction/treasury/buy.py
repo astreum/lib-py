@@ -1,16 +1,17 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from fractions import Fraction
 from typing import Any
 
 from astreum.expression import resolve_inner_exprs
 from astreum.expression import ZERO32
 from astreum.storage.radix import RadixTree, put_in_radix_tree
+from astreum.consensus.block.rate import calculate_quote_rate
 from astreum.consensus.constants import TREASURY_ADDRESS
 from astreum.consensus.models.receipt import STATUS_FAILED, STATUS_SUCCESS
 from astreum.consensus.transaction.model import Transaction
 from astreum.consensus.transaction.from_storage import get_transaction_from_storage
-from astreum.consensus.models.statistics import all_time_rate_fraction
 from astreum.consensus.transaction.treasury.record import (
     load_loan_record,
     load_user_record,
@@ -25,24 +26,24 @@ LOAN_TRANSACTION_ID_SIZE = 32
 def _buyout_price(
     *,
     payment_amount: int,
-    rate_fraction: tuple[int, int],
+    quote: Fraction,
 ) -> int | None:
-    """Price a perpetual loan's remaining stream at the all-time rate.
+    """Price a perpetual loan at the discount rate.
 
-    The plan's formula is ``(payment_amount * stake + fee - 1) // fee``,
-    which is ``ceil(payment_amount / r(h))`` with ``r(h) = fee / stake``.
+    The formula is ``ceil(payment_amount / r_q)`` with ``r_q`` the exact
+    discount-rate fraction from ``calculate_quote_rate``.
 
     Args:
         payment_amount: The loan's per-block payment.
-        rate_fraction: ``(fee, stake)`` from the previous block's statistics.
+        quote: The discount rate ``r_q`` of the buying block.
 
     Returns:
-        The buyout price, or ``None`` when an input cannot be priced.
+        The buyout price, or ``None`` when the payment or the quote is not
+        positive.
     """
-    fee, stake = rate_fraction
-    if payment_amount <= 0 or fee <= 0 or stake <= 0:
+    if payment_amount <= 0 or quote <= 0:
         return None
-    return (payment_amount * stake + fee - 1) // fee
+    return (payment_amount * quote.denominator + quote.numerator - 1) // quote.numerator
 
 
 def handle_treasury_buy(
@@ -93,13 +94,9 @@ def handle_treasury_buy(
     if loan.owner == transaction.sender:
         return STATUS_FAILED
 
-    rate_fraction = all_time_rate_fraction(block)
-    if rate_fraction is None:
-        return STATUS_FAILED
-
     price = _buyout_price(
         payment_amount=loan.payment_amount,
-        rate_fraction=rate_fraction,
+        quote=calculate_quote_rate(block),
     )
     if price is None or price <= 0 or transaction.amount < price:
         return STATUS_FAILED

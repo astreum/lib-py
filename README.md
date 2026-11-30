@@ -151,11 +151,13 @@ A loan is perpetual: it has no term and no payment count. `TreasuryLoanRecord` h
 
 ### Borrowing (`TREASURY_BORROW`)
 
-`transaction.amount` is the principal `L`. A borrow locks the per-block payment at the all-time rate, read from the previous block's `cumulative_total_fee` (`fee`) and `cumulative_total_balance` (`stake`):
+`transaction.amount` is the principal `L`. A borrow locks the per-block payment at the discount rate of its origination block, `r_q = calculate_quote_rate(block)`:
 
 ```
-payment_amount = (L * fee + stake - 1) // stake     # ceil(L * fee / stake)
+payment_amount = ceil(L * r_q)
 ```
+
+The discount rate is `r_q = r * (1 - (1 + r)^(-h))`, where the return rate `r` is the previous block's `cumulative_total_fee / cumulative_total_balance` and `h` is the block height. At genesis `r` is zero, so `r_q` is zero and no borrow is priced until the first fee is paid.
 
 The new loan records `paid_until_block = current_height`. A **secured** borrow (`loan_type=SECURED`) posts the borrower's staked balance as collateral: the handler requires `balance - sum of open secured principal >= L`, and the treasury must hold `L`, which is paid to the borrower. An **unsecured** borrow (`loan_type=UNSECURED`) is **uncapped**: it needs no collateral and no guarantor. The treasury **mints** the principal, so `L` is credited to the borrower and the treasury is not debited; the chain's total balance grows by `L`.
 
@@ -202,10 +204,10 @@ A close references the loan with `loan_transaction_id`, requires `transaction.am
 
 ### `TREASURY_BUY`
 
-A buyout references the loan with `loan_transaction_id`, requires `loan.owner != sender`, and prices the remaining stream at the current all-time rate, with `fee` and `stake` from the previous block's statistics:
+A buyout references the loan with `loan_transaction_id`, requires `loan.owner != sender`, and prices the service stream at the discount rate of the buying block:
 
 ```
-price = (payment_amount * stake + fee - 1) // fee   # ceil(payment_amount * stake / fee)
+price = ceil(payment_amount / r_q)     # r_q = calculate_quote_rate(block)
 ```
 
 The buyer pays `price`; the excess of `transaction.amount` over `price` stays with the buyer. The price goes to the current `loan.owner` (or to the treasury), and `loan.owner` becomes the sender.

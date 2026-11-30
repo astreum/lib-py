@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from fractions import Fraction
 from typing import Any
 
 from astreum.expression import Expr, resolve_inner_exprs, get_expr_builtin_tag
@@ -11,13 +12,11 @@ from astreum.storage.radix import (
     get_all_from_radix_tree_with_blocks,
     put_in_radix_tree,
 )
+from astreum.consensus.block.rate import calculate_quote_rate
 from astreum.consensus.constants import TREASURY_ADDRESS
 from astreum.consensus.models.receipt import STATUS_FAILED, STATUS_SUCCESS
 from astreum.consensus.transaction.model import Transaction
-from astreum.consensus.models.statistics import (
-    BlockStatistics,
-    all_time_rate_fraction,
-)
+from astreum.consensus.models.statistics import BlockStatistics
 from astreum.consensus.transaction.treasury.record import (
     load_user_record,
     LoanType,
@@ -86,24 +85,23 @@ def secured_loan_remaining_total(
     return remaining_total
 
 
-def _per_block_payment(*, principal: int, rate_fraction: tuple[int, int]) -> int | None:
-    """Lock the per-block payment at the all-time rate.
+def _per_block_payment(*, principal: int, quote: Fraction) -> int | None:
+    """Lock the per-block payment at the discount rate.
 
-    The plan's formula is ``(L * fee + stake - 1) // stake``, which is
-    ``ceil(L * r_bar)`` with ``r_bar = fee / stake``.
+    The formula is ``ceil(L * r_q)`` with ``r_q`` the exact discount-rate
+    fraction from ``calculate_quote_rate``.
 
     Args:
         principal: The principal ``L``.
-        rate_fraction: ``(fee, stake)`` from the previous block's statistics.
+        quote: The discount rate ``r_q`` of the origination block.
 
     Returns:
-        The per-block payment, or ``None`` when the principal or either rate
-        input is not positive.
+        The per-block payment, or ``None`` when the principal or the quote is
+        not positive.
     """
-    fee, stake = rate_fraction
-    if principal <= 0 or fee <= 0 or stake <= 0:
+    if principal <= 0 or quote <= 0:
         return None
-    return (principal * fee + stake - 1) // stake
+    return (principal * quote.numerator + quote.denominator - 1) // quote.denominator
 
 
 def _handle_secured_borrow(
@@ -116,12 +114,10 @@ def _handle_secured_borrow(
     treasury_account: Any,
     request: TreasuryBorrowRequest,
 ) -> int:
-    rate_fraction = all_time_rate_fraction(block)
-    if rate_fraction is None:
-        return STATUS_FAILED
+    quote = calculate_quote_rate(block)
 
     principal = transaction.amount
-    payment_amount = _per_block_payment(principal=principal, rate_fraction=rate_fraction)
+    payment_amount = _per_block_payment(principal=principal, quote=quote)
     if payment_amount is None:
         return STATUS_FAILED
 
@@ -223,12 +219,10 @@ def _handle_unsecured_borrow(
         credited, or ``STATUS_FAILED`` when the rate, the principal, or the
         premium cannot price the loan.
     """
-    rate_fraction = all_time_rate_fraction(block)
-    if rate_fraction is None:
-        return STATUS_FAILED
+    quote = calculate_quote_rate(block)
 
     principal = transaction.amount
-    payment_amount = _per_block_payment(principal=principal, rate_fraction=rate_fraction)
+    payment_amount = _per_block_payment(principal=principal, quote=quote)
     if payment_amount is None:
         return STATUS_FAILED
 
