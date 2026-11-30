@@ -181,7 +181,9 @@ def get_expr_tag(expr: Expr, node=None, contact=None, block_hash=None, local: bo
                     if expr.tail.base == "symbol":
                         return expr.tail.value
                     return "link"
-            raise ValueError("tag unresolved: pass node to resolve custom tail_hash")
+            raise ValueError(
+                f"tail hash {expr.tail_hash.hex()} could not be resolved"
+            )
         return "link"
     return expr.base
 

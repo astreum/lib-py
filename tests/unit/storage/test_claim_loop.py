@@ -248,8 +248,8 @@ class TestClaimLoop(unittest.TestCase):
         queue = ClaimQueue()
         with patch.object(
             claim_mod,
-            "get_from_radix_tree",
-            MagicMock(return_value=_record_head()),
+            "get_from_radix_tree_with_block",
+            MagicMock(return_value=(_record_head(), None)),
         ), patch.object(
             claim_mod, "storage_record_from_storage", MagicMock(return_value=record)
         ), patch.object(claim_mod, "fair_interval", lambda h: None), patch.object(
@@ -426,7 +426,17 @@ class TestClaimLoop(unittest.TestCase):
             ),
         )
 
-    def _step_once(self, record, due=60, choice=None, quote=None, build=None, fair=50):
+    def _step_once(
+        self,
+        record,
+        due=60,
+        choice=None,
+        quote=None,
+        build=None,
+        fair=50,
+        block=None,
+        read=None,
+    ):
         from astreum.storage.workers.claim_schedule import ClaimQueue
 
         build = build or MagicMock(return_value=[])
@@ -449,8 +459,15 @@ class TestClaimLoop(unittest.TestCase):
             ),
             patch.object(
                 claim_mod,
+                "get_from_radix_tree_with_block",
+                MagicMock(return_value=(_record_head(), block)),
+            ),
+            patch.object(
+                claim_mod,
                 "storage_record_from_storage",
-                MagicMock(return_value=record),
+                MagicMock(side_effect=read)
+                if read is not None
+                else MagicMock(return_value=record),
             ),
             patch.object(claim_mod, "fair_interval", lambda h: fair),
             patch.object(
@@ -476,6 +493,29 @@ class TestClaimLoop(unittest.TestCase):
             self.node, head, object(), [A], queue, held, 0, lambda: False
         )
         return entries, queue, held
+
+    def test_record_read_uses_the_block_that_holds_it(self):
+        from astreum.storage.workers.claim_schedule import LaneChoice
+
+        record = self._record((A, 5), new_size=13_000)
+        block = b"\x11" * 32
+        entry = _entry()
+
+        def read(node, expr_id, **kwargs):
+            if kwargs.get("block_hash") != block:
+                raise ValueError("record cells need their block")
+            return record
+
+        entries, _, _ = self._step_once(
+            record,
+            due=0,
+            choice=LaneChoice(0, 0),
+            fair=50,
+            build=MagicMock(return_value=[entry]),
+            block=block,
+            read=read,
+        )
+        self.assertEqual(entries, [entry])
 
     def test_due_lane_whose_rent_cannot_service_its_loan_is_not_claimed(self):
         from astreum.storage.workers.claim_schedule import LaneChoice
@@ -533,12 +573,48 @@ class TestClaimLoop(unittest.TestCase):
         self.node.storage_profit_records = {A: (1, 1, 1, True)}
         self.node.storage_public_key_bytes = A
         self.node.storage_claim_bid = 1
-        with patch.object(claim_mod, "get_from_radix_tree", MagicMock(return_value=None)), \
+        with patch.object(claim_mod, "get_from_radix_tree_with_block", MagicMock(return_value=(None, None))), \
              patch.object(claim_mod, "calculate_quote_rate", lambda h: Fraction(0)), \
              patch.object(claim_mod, "fair_interval", lambda h: None):
             claim_mod._claim_step(
                 self.node, self._head(10), object(), [A], _queue(), {}, 0, lambda: False
             )
+        self.assertNotIn(A, self.node.storage_profit_records)
+
+    def test_unreadable_record_logs_one_warning_not_an_error(self):
+        self.node.storage_profit_records = {A: (1, 1, 1, True)}
+        self.node.storage_public_key_bytes = A
+        self.node.storage_claim_bid = 1
+
+        def read(node, storage_id, **kwargs):
+            raise ValueError("cells not fetchable")
+
+        with patch.object(
+            claim_mod,
+            "get_from_radix_tree_with_block",
+            MagicMock(return_value=(_record_head(), None)),
+        ), patch.object(
+            claim_mod, "storage_record_from_storage", side_effect=read
+        ), patch.object(
+            claim_mod, "calculate_quote_rate", lambda h: Fraction(0)
+        ), patch.object(claim_mod, "fair_interval", lambda h: None):
+            with self.assertLogs("test_claim_loop", level="DEBUG") as logs:
+                claim_mod._claim_step(
+                    self.node,
+                    self._head(10),
+                    object(),
+                    [A],
+                    _queue(),
+                    {},
+                    0,
+                    lambda: False,
+                )
+        warnings = [r for r in logs.records if r.levelname == "WARNING"]
+        errors = [r for r in logs.records if r.levelname == "ERROR"]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("cells not fetchable", warnings[0].getMessage())
+        self.assertIn(A.hex(), warnings[0].getMessage())
+        self.assertEqual(errors, [])
         self.assertNotIn(A, self.node.storage_profit_records)
 
     def test_empty_record_drops_its_snapshot_entry(self):
@@ -556,7 +632,7 @@ class TestClaimLoop(unittest.TestCase):
         self.node.storage_claim_bid = 1
         head = self._head(10)
         head.storage_difficulty = 0
-        with patch.object(claim_mod, "get_from_radix_tree", MagicMock(return_value=_record_head())), \
+        with patch.object(claim_mod, "get_from_radix_tree_with_block", MagicMock(return_value=(_record_head(), None))), \
              patch.object(claim_mod, "storage_record_from_storage", MagicMock(return_value=record)), \
              patch.object(claim_mod, "calculate_quote_rate", lambda h: Fraction(0)), \
              patch.object(claim_mod, "fair_interval", lambda h: None), \
@@ -589,12 +665,15 @@ class TestClaimLoop(unittest.TestCase):
         queue = ClaimQueue()
         with patch.object(
             claim_mod,
-            "get_from_radix_tree",
-            lambda tree, node, storage_id: SimpleNamespace(hash=lambda sid=storage_id: sid),
+            "get_from_radix_tree_with_block",
+            lambda tree, node, storage_id: (
+                SimpleNamespace(hash=lambda sid=storage_id: sid),
+                None,
+            ),
         ), patch.object(
             claim_mod,
             "storage_record_from_storage",
-            lambda node, storage_id: records[storage_id],
+            lambda node, storage_id, **kwargs: records[storage_id],
         ), patch.object(claim_mod, "fair_interval", lambda h: 50), patch.object(
             claim_mod, "calculate_quote_rate", lambda h: Fraction(0)
         ), patch.object(

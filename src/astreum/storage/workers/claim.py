@@ -36,7 +36,7 @@ from astreum.expression.expr import _encode_int
 from astreum.storage.cold import get_exprs_from_cold_storage
 from astreum.storage.exprs.hot import get_expr_from_hot_storage
 from astreum.storage.records import get_records_from_cold_storage, iter_records_in_cold_storage
-from astreum.storage.radix import get_from_radix_tree
+from astreum.storage.radix import get_from_radix_tree, get_from_radix_tree_with_block
 from astreum.storage.workers.claim_flow import (
     CapacityLog,
     InFlight,
@@ -65,7 +65,6 @@ from astreum.storage.workers.claim_schedule import (
     queue_pop_due,
     queue_push,
     r_you_per_block,
-    DEFAULT_BLOCKS_PER_DAY,
 )
 from astreum.storage.workers.profitability import (
     profitability_snapshot,
@@ -486,11 +485,19 @@ def _claim_step(
     for storage_id in ids:
         record = None
         try:
-            record_head = get_from_radix_tree(storage_tree, node, storage_id)
+            record_head, record_block = get_from_radix_tree_with_block(
+                storage_tree, node, storage_id
+            )
             if record_head is not None:
-                record = storage_record_from_storage(node, record_head.hash())
+                record = storage_record_from_storage(
+                    node, record_head.hash(), block_hash=record_block
+                )
         except Exception as exc:
-            node.logger.exception("Claim worker: failed to read record %s: %s", storage_id.hex(), exc)
+            node.logger.warning(
+                "Claim worker: could not read record %s: %s",
+                storage_id.hex(),
+                exc,
+            )
         if record is None:
             held.pop(storage_id, None)
             node.storage_profit_records.pop(storage_id, None)

@@ -18,6 +18,7 @@ from astreum.expression import (  # noqa: E402
     bytes_,
     fp64_,
     get_expr_builtin_tag,
+    get_expr_tag,
     int_,
     link,
     str_,
@@ -67,6 +68,14 @@ class TestGetExprBuiltinTag(unittest.TestCase):
             get_expr_builtin_tag(Expr("link", head_hash=ZERO32, tail_hash=HASH_SYMBOL_SYMBOL)),
             "link",
         )
+
+
+class TestGetExprTag(unittest.TestCase):
+    def test_unresolved_custom_tail_names_the_hash(self) -> None:
+        tail = b"\x07" * 32
+        with self.assertRaises(ValueError) as caught:
+            get_expr_tag(Expr("link", head_hash=ZERO32, tail_hash=tail))
+        self.assertIn(tail.hex(), str(caught.exception))
 
 
 if __name__ == "__main__":

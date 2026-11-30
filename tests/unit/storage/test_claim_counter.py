@@ -55,7 +55,11 @@ def _make_node(storage_public_key_bytes, accounts, chain_id=1):
         storage_secret_key=None,
         storage_claim_bid=1,
         latest_block=SimpleNamespace(accounts=accounts, height=40),
-        logger=SimpleNamespace(info=lambda *a, **k: None, exception=lambda *a, **k: None),
+        logger=SimpleNamespace(
+            info=lambda *a, **k: None,
+            warning=lambda *a, **k: None,
+            exception=lambda *a, **k: None,
+        ),
     )
     return node
 
@@ -420,6 +424,7 @@ class TestClaimStep(unittest.TestCase):
             logger=SimpleNamespace(
                 info=lambda *a, **k: None,
                 debug=lambda *a, **k: None,
+                warning=lambda *a, **k: None,
                 exception=lambda *a, **k: None,
             ),
         )
@@ -442,7 +447,11 @@ class TestClaimStep(unittest.TestCase):
         build = build or MagicMock(return_value=[])
         from fractions import Fraction
 
-        with patch.object(claim_mod, "get_from_radix_tree", return_value=head_expr), patch.object(
+        with patch.object(
+            claim_mod,
+            "get_from_radix_tree_with_block",
+            return_value=(head_expr, None),
+        ), patch.object(
             claim_mod, "storage_record_from_storage", return_value=record
         ), patch.object(claim_mod, "fair_interval", return_value=interval), patch.object(
             claim_mod, "calculate_quote_rate", return_value=Fraction(0)
@@ -519,9 +528,9 @@ class TestClaimStep(unittest.TestCase):
         def radix(tree, node, storage_id):
             if storage_id == failing:
                 raise RuntimeError("read failed")
-            return SimpleNamespace(hash=lambda: b"\x0e" * 32)
+            return SimpleNamespace(hash=lambda: b"\x0e" * 32), None
 
-        with patch.object(claim_mod, "get_from_radix_tree", side_effect=radix), patch.object(
+        with patch.object(claim_mod, "get_from_radix_tree_with_block", side_effect=radix), patch.object(
             claim_mod, "storage_record_from_storage", return_value=record
         ), patch.object(claim_mod, "fair_interval", return_value=50), patch.object(
             claim_mod, "calculate_quote_rate", return_value=Fraction(0)
@@ -553,7 +562,9 @@ class TestClaimStep(unittest.TestCase):
         entry_b = (other_id, b"s", [b"p"], 4, 0, 6000)
         build = MagicMock(return_value=[entry_a, entry_b])
         with patch.object(
-            claim_mod, "get_from_radix_tree", return_value=SimpleNamespace(hash=lambda: b"\x0e" * 32)
+            claim_mod,
+            "get_from_radix_tree_with_block",
+            return_value=(SimpleNamespace(hash=lambda: b"\x0e" * 32), None),
         ), patch.object(claim_mod, "storage_record_from_storage", return_value=record), patch.object(
             claim_mod, "fair_interval", return_value=50
         ), patch.object(claim_mod, "calculate_quote_rate", return_value=Fraction(0)), patch.object(claim_mod, "_build_claims", build), patch(
