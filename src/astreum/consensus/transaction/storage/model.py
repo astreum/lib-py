@@ -66,7 +66,8 @@ class StorageRecord:
 def storage_lane_to_expr(lane: StorageLane) -> Expr:
     """Convert a lane to an expression.
 
-    Layout: ``(block_hash height winner)``.
+    Layout: ``(block_hash height winner)``. The winner is NIL when no provider
+    has won the lane.
 
     Args:
         lane: The lane.
@@ -74,7 +75,10 @@ def storage_lane_to_expr(lane: StorageLane) -> Expr:
     Returns:
         The expression representation.
     """
-    tail: Expr = link(bytes_(lane.winner), NIL)
+    winner: Expr = (
+        NIL if not lane.winner or lane.winner == ZERO32 else bytes_(lane.winner)
+    )
+    tail: Expr = link(winner, NIL)
     tail = link(int_(lane.height), tail)
     return link(Expr("link", head_hash=lane.block_hash), tail)
 
@@ -103,12 +107,15 @@ def storage_lane_from_expr(
         return None
     if get_expr_tag(height_item, node, contact, block_hash) != "int":
         return None
-    if get_expr_tag(winner_item, node, contact, block_hash) != "bytes":
-        return None
+    winner = ZERO32
+    if winner_item is not NIL:
+        if get_expr_tag(winner_item, node, contact, block_hash) != "bytes":
+            return None
+        winner = get_expr_value(winner_item, node, contact, block_hash)
     return StorageLane(
         block_hash=_extract_hash(hash_item),
         height=get_expr_value(height_item, node, contact, block_hash),
-        winner=get_expr_value(winner_item, node, contact, block_hash),
+        winner=winner,
     )
 
 
