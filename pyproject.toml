@@ -1,6 +1,6 @@
 [project]
 name = "astreum"
-version = "0.66.9"
+version = "0.66.10"
 authors = [
   { name="Roy R. O. Okello", email="roy@stelar.xyz" },
 ]

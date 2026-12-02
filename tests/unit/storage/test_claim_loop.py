@@ -133,6 +133,14 @@ class TestClaimLoop(unittest.TestCase):
         self.assertEqual(self.node.storage_claim_band, 2)
         self.assertEqual(self.node.storage_claim_inclusion_delay, 1)
 
+    def test_included_record_is_read_again_before_the_backlog(self):
+        self._run([self._at(10), self._at(11, counter=1)])
+        self.assertEqual(len(self.step.call_args_list), 2)
+        self.assertEqual(self.step.call_args_list[0].args[3], [A])
+        second_ids = self.step.call_args_list[1].args[3]
+        self.assertEqual(second_ids[0], A)
+        self.assertIn(B, second_ids)
+
     def test_lost_tx_resent_with_same_counter(self):
         self.node.storage_claim_band = 4
         entries = [_entry()]

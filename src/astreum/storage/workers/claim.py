@@ -617,7 +617,9 @@ def claim_storage(node: Node) -> None:
     loops until ``communication_stop_event`` is set. Each pass reads the head,
     queues new and stored records, resolves the transaction in flight, releases
     lanes the node cannot serve, then builds and sends the next batch. One
-    transaction is in flight at a time.
+    transaction is in flight at a time. The records of a transaction that
+    landed are read again before the queued backlog, so the snapshot counts a
+    lane as soon as the claim wins it.
 
     Args:
         node: A Node instance with ``communication_stop_event``.
@@ -638,6 +640,7 @@ def claim_storage(node: Node) -> None:
     pending: list[Entry] = []
     capacity = CapacityLog()
     scan = iter_records_in_cold_storage(node, batch=node.storage_claim_band)
+    refresh: list[bytes] = []
     bytes_per_claim = 0
     node.storage_claim_bytes_per_claim = 0
     tree_head = None
@@ -772,7 +775,7 @@ def claim_storage(node: Node) -> None:
                     node.storage_claim_inclusion_delay = delay
                     node.storage_claim_band = band
                     for entry in in_flight.entries:
-                        queue_push(queue, entry[0], head.height)
+                        refresh.append(entry[0])
                     in_flight = None
                 else:
                     band = band_after_loss(band)
@@ -809,6 +812,13 @@ def claim_storage(node: Node) -> None:
             pending = [entry for entry in pending if entry[0] not in queue.released]
             if not pending:
                 popped = queue_pop_due(queue, head.height, band)
+                if refresh:
+                    popped = [
+                        storage_id
+                        for storage_id in refresh
+                        if storage_id not in queue.released
+                    ] + popped
+                    refresh = []
             entries = pending or _claim_step(
                 node,
                 head,
