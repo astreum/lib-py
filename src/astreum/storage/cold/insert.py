@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
@@ -83,18 +84,32 @@ def put_expr_in_cold_storage(
     """
     # Descend into Link children first so they're stored before the parent
     if expr.base == "link":
-        if expr.head is not None:
-            put_expr_in_cold_storage(node, expr.head, table=table, size_attr=size_attr, key=key)
-        if expr.tail is not None:
-            put_expr_in_cold_storage(node, expr.tail, table=table, size_attr=size_attr, key=key)
+        if expr.head is not None and not put_expr_in_cold_storage(
+            node, expr.head, table=table, size_attr=size_attr, key=key
+        ):
+            return False
+        if expr.tail is not None and not put_expr_in_cold_storage(
+            node, expr.tail, table=table, size_attr=size_attr, key=key
+        ):
+            return False
         # A builtin composite (int, str, float) needs its encoded value stored
         # as a separate bytes expr so head_hash can be resolved later.
         payload = builtin_composite_payload(expr)
-        if payload is not None:
-            put_expr_in_cold_storage(node, payload, table=table, size_attr=size_attr, key=key)
+        if payload is not None and not put_expr_in_cold_storage(
+            node, payload, table=table, size_attr=size_attr, key=key
+        ):
+            return False
 
     expr_id = key if key is not None else expr.hash()
     expr_bytes = encode_expr_to_bytes(expr)
+    if not expr_bytes:
+        node.logger.error(
+            "Cold store refused an empty cell %s (table=%s, expr=%r)",
+            expr_id.hex(),
+            table,
+            expr,
+        )
+        return False
 
     from astreum.storage.cold.paths import table_dir
 
@@ -105,9 +120,15 @@ def put_expr_in_cold_storage(
 
     with node.cold_storage_lock:
         expr_path = level_0_path / f"{expr_id.hex().upper()}.bin"
+        tmp_path = expr_path.with_name(expr_path.name + ".tmp")
         try:
-            expr_path.write_bytes(expr_bytes)
+            tmp_path.write_bytes(expr_bytes)
+            os.replace(tmp_path, expr_path)
         except OSError:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
             return False
 
         node.cold_storage_size += len(expr_bytes)
@@ -117,7 +138,7 @@ def put_expr_in_cold_storage(
         setattr(node, size_attr, size)
 
         if size > node.config.cold_storage_base_size:
-            if not collate_exprs(store_dir):
+            if not collate_exprs(store_dir, node.logger):
                 return False
             setattr(node, size_attr, 0)
 

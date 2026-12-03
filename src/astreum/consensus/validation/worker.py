@@ -43,7 +43,7 @@ from astreum.consensus.validation.ads import flush_ads, queue_ads
 from astreum.consensus.validation.peers import validator_peers
 from astreum.consensus.block.holders import block_holder, get_ping_holder
 from astreum.consensus.block.message import encode_block_message
-from astreum.expression import ZERO32
+from astreum.expression import Expr, ZERO32
 from astreum.communication.models.message import Message, MessageTopic
 from astreum.communication.models.ping import Ping
 from astreum.communication.difficulty import message_difficulty
@@ -53,6 +53,30 @@ from astreum.crypto.bloom_tree import BloomTree
 from astreum.consensus.models.accounts import extract_accounts_exprs
 from astreum.crypto.bloom_search import make_search_variants, ERA_SIZE
 
+
+
+def _store_block_cells(
+    node: Any, block_expr: Expr, pending_exprs: list[Expr]
+) -> int:
+    """Persist a new block's cells and return how many writes failed.
+
+    Args:
+        node: The node whose cold store receives the cells.
+        block_expr: The encoded block expression.
+        pending_exprs: The expressions the block includes.
+
+    Returns:
+        The number of cells that were not stored.
+    """
+    if not node.config.cold_storage_path:
+        return 0
+    failed = 0
+    if not put_expr_in_cold_storage(node, block_expr):
+        failed += 1
+    for pending_expr in pending_exprs:
+        if not put_expr_in_cold_storage(node, pending_expr):
+            failed += 1
+    return failed
 
 
 def _next_signed_transaction(node: Any) -> Transaction:
@@ -692,18 +716,23 @@ def make_validation_worker(
                     hot_store_failures,
                 )
 
-            put_expr_in_cold_storage(node, get_block_expr(new_block))
+            cold_failures = _store_block_cells(
+                node, get_block_expr(new_block), pending_exprs
+            )
+            if cold_failures:
+                node.logger.error(
+                    "Block #%s dropped: %d cells did not persist; "
+                    "cells already written stay on disk",
+                    new_block.height,
+                    cold_failures,
+                )
+                continue
 
             node.logger.info(
                 "Created block #%s with hash %s",
                 new_block.height,
                 new_block_hash.hex(),
             )
-
-            put_expr_in_cold_storage(node, get_block_expr(new_block))
-
-            for pending_expr in pending_exprs:
-                put_expr_in_cold_storage(node, pending_expr)
 
             # Another block may have become the head while this one was built.
             # This block extends the old head, so it is dropped then and not

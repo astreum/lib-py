@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import Any
 
 
 def _cleanup_temp(*paths: Path) -> None:
@@ -67,18 +68,23 @@ def _next_collated_number(l1_path: Path) -> int:
     return max_number + 1
 
 
-def collate_exprs(store_dir: str | Path) -> bool:
+def collate_exprs(
+    store_dir: str | Path, logger: Any | None = None
+) -> bool:
     """Collate all ``level_0`` files into a new ``level_1`` segment.
 
     Reads every ``level_0/*.bin`` file, sorts entries by content hash, and
     packs them into a new ``level_N``-style segment (``<n>_index`` +
     ``<n>_data``) under ``level_1``, fsyncing each before replacing. Source
-    ``level_0`` files are deleted on success.
+    ``level_0`` files are deleted on success. A zero-byte file names a cell
+    whose bytes never landed; it is moved to ``level_0/quarantine`` so it is
+    never packed and never blocks later collations.
 
     Args:
         store_dir: The table directory holding the ``level_0``/``level_N``
             layout (e.g. ``<cold_storage_path>/exprs`` or
             ``<cold_storage_path>/records``).
+        logger: Optional logger that records each quarantined cell.
 
     Returns:
         ``True`` on success (or when ``level_0`` is empty), ``False`` if the
@@ -108,6 +114,19 @@ def collate_exprs(store_dir: str | Path) -> bool:
             expr_size = expr_path.stat().st_size
         except OSError:
             return False
+        if expr_size == 0:
+            quarantine_path = level_0_path / "quarantine"
+            try:
+                quarantine_path.mkdir(parents=True, exist_ok=True)
+                os.replace(expr_path, quarantine_path / expr_path.name)
+            except OSError:
+                return False
+            if logger is not None:
+                logger.error(
+                    "Cold store quarantined an empty cell %s",
+                    expr_path.stem,
+                )
+            continue
         entries.append((expr_id, expr_path, expr_size))
 
     if not entries:
