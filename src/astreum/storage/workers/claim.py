@@ -369,35 +369,92 @@ def _target_runway(node: Node) -> int | None:
     return gap + max(0, delay)
 
 
-def _prepay_blocks(node: Node, block) -> int:
-    """Return the prepayment depth for a new claim header.
+# Policy: the first financed claim prepays half its storage fee before the
+# claim gap is measured. The chain's fee guard is authoritative.
+FIRST_PREPAY_FEE_SHARE = Fraction(1, 2)
 
-    The depth is the target runway clamped to ``floor(1 / (2 * rate))``.
-    The clamp keeps ``prepaid_service <= C`` for a fully financed claim.
-    Before the first gap is measured, or when the rate is zero, the depth
-    is 0.
+
+def _first_prepay_blocks(claim_fee: int, rate: Fraction) -> int:
+    """Return the half-fee prepayment depth for the first financed claim.
+
+    Before the first claim gap is measured, the first loan prepays half
+    the claim's storage fee. The depth is the largest whole block count
+    whose prepaid service is at most that share of the fee, below the
+    chain's convergence wall. The continuous solution is
+    ``fee_share / ((1 + fee_share) * rate)``; the integer payment ceiling
+    can push the service over the share, so the code steps down from that
+    point and checks the exact fixed point.
 
     Args:
-        node: A Node instance with the measured target runway.
-        block: The block whose rate prices the clamp.
+        claim_fee: The claim's storage fee ``C``.
+        rate: The block's settlement rate.
 
     Returns:
         The non-negative prepayment in blocks.
     """
-    target = _target_runway(node)
-    if not target or target <= 0:
+    if claim_fee <= 0 or rate <= 0 or rate >= 1:
         return 0
+    share_numerator = FIRST_PREPAY_FEE_SHARE.numerator
+    share_denominator = FIRST_PREPAY_FEE_SHARE.denominator
+    target_service = (
+        claim_fee * share_numerator // share_denominator
+    )
+    if target_service <= 0:
+        return 0
+    # The continuous half-fee point: share / ((1 + share) * rate).
+    blocks = (
+        rate.denominator * share_numerator
+        // ((share_numerator + share_denominator) * rate.numerator)
+        - 1
+    )
+    wall = rate.denominator // (2 * rate.numerator) - 1
+    blocks = min(max(0, blocks), max(0, wall))
+    while blocks > 0:
+        terms = _claim_loan_terms(
+            financed_total=claim_fee,
+            rate=rate,
+            prepay_blocks=blocks,
+            claim_fee=claim_fee,
+        )
+        if terms is not None and blocks * terms[1] <= target_service:
+            return blocks
+        blocks -= 1
+    return 0
+
+
+def _prepay_blocks(node: Node, block, claim_fee: int) -> int:
+    """Return the prepayment depth for a new claim header.
+
+    The depth is the measured target runway when the claim gap is known.
+    Before the first gap, it is the half-fee default, with the measured
+    inclusion delay as a floor. The depth is clamped to
+    ``floor(1 / (2 * rate)) - 1``. The chain's ``prepaid_service <= C``
+    guard is authoritative.
+
+    Args:
+        node: A Node instance with the measured target runway.
+        block: The block whose rate prices the clamp.
+        claim_fee: The claim's storage fee, the cash cost of the batch.
+
+    Returns:
+        The non-negative prepayment in blocks.
+    """
     try:
         rate = calculate_rate_fraction(block)
     except Exception:
         return 0
     if rate <= 0:
         return 0
-    # One block below the half-wall boundary: the integer ceiling can push
-    # the prepaid service past the fee at the boundary itself. This is a
-    # conservative heuristic; the chain's ``prepaid_service <= C`` guard is
-    # authoritative.
     limit = max(0, rate.denominator // (2 * rate.numerator) - 1)
+    target = _target_runway(node)
+    if target is None:
+        delay = getattr(node, "storage_claim_inclusion_delay", 0) or 0
+        target = max(
+            _first_prepay_blocks(claim_fee, rate),
+            min(delay, limit),
+        )
+    if target <= 0:
+        return 0
     return max(0, min(target, limit))
 
 
@@ -578,7 +635,7 @@ def _loan_is_cheaper(node: Node, block, claim_fee: int) -> bool:
     projected_rate = estimate["projected_rate"]
     if projected_rate <= 0:
         return False
-    prepay_blocks = _prepay_blocks(node, block)
+    prepay_blocks = _prepay_blocks(node, block, claim_fee)
     terms = _claim_loan_terms(
         financed_total=claim_fee,
         rate=rate,
@@ -1053,7 +1110,7 @@ def _send_batch(
                 node.storage_secret_key,
                 counter,
                 node.storage_claim_bid,
-                prepay_blocks=_prepay_blocks(node, sent),
+                prepay_blocks=_prepay_blocks(node, sent, cash_share),
             )
             tx_bytes = _tree_bytes(tx.expr())
         else:

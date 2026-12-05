@@ -476,6 +476,7 @@ class TestClaimLoop(unittest.TestCase):
         losses=0,
         held=0,
         projected_rate=Fraction(1, 100),
+        fee=10,
     ):
         self.node.storage_secret_key = object()
         self.node.storage_claim_bid = 1
@@ -494,7 +495,7 @@ class TestClaimLoop(unittest.TestCase):
         entry = (*entry[:5], mode, entry[6])
         with patch.object(claim_mod, "_build_multi_claim_tx", build), patch.object(
             claim_mod, "_tree_bytes", lambda expr: 100
-        ), patch.object(claim_mod, "storage_fee", lambda n: 10), patch.object(
+        ), patch.object(claim_mod, "storage_fee", lambda n: fee), patch.object(
             claim_mod, "calculate_rate_fraction", lambda b: rate
         ), patch.object(
             claim_mod,
@@ -537,8 +538,34 @@ class TestClaimLoop(unittest.TestCase):
         self.assertEqual([claim[5] for claim in build.call_args.args[1]], [1])
         self.assertEqual(build.call_args.kwargs["prepay_blocks"], 0)
 
-    def test_prepay_is_zero_before_the_first_gap(self):
-        self.assertEqual(self._built_prepay(gap=None), 0)
+    def test_prepay_is_half_the_fee_before_the_first_gap(self):
+        # The batch fee is 20, so the half-fee default is 10 blocks.
+        self.assertEqual(self._built_prepay(gap=None), 10)
+
+    def test_first_prepay_steps_down_to_the_half_fee(self):
+        self.assertEqual(
+            claim_mod._first_prepay_blocks(20, Fraction(1, 100)), 10
+        )
+
+    def test_first_prepay_is_zero_when_the_fee_cannot_fund_a_block(self):
+        self.assertEqual(
+            claim_mod._first_prepay_blocks(1, Fraction(1, 100)), 0
+        )
+
+    def test_first_prepay_is_zero_at_a_zero_rate(self):
+        self.assertEqual(
+            claim_mod._first_prepay_blocks(20, Fraction(0)), 0
+        )
+
+    def test_first_prepay_uses_the_measured_delay_as_a_floor(self):
+        self.assertEqual(
+            self._built_prepay(gap=None, delay=40, fee=1000), 40
+        )
+
+    def test_first_prepay_stops_at_the_wall(self):
+        self.assertEqual(
+            self._built_prepay(gap=None, delay=100, fee=1000), 49
+        )
 
     def test_prepay_is_the_measured_target_for_a_financed_batch(self):
         self.assertEqual(self._built_prepay(gap=10), 13)
@@ -561,6 +588,17 @@ class TestClaimLoop(unittest.TestCase):
         )
         self.assertEqual([claim[5] for claim in build.call_args.args[1]], [0])
         self.assertEqual(build.call_args.kwargs["prepay_blocks"], 13)
+
+    def test_a_loan_before_the_first_gap_uses_the_half_fee_prepay(self):
+        build = self._built(
+            gap=None,
+            balance=10**9,
+            losses=1,
+            held=1,
+            projected_rate=Fraction(11, 100),
+        )
+        self.assertEqual([claim[5] for claim in build.call_args.args[1]], [0])
+        self.assertEqual(build.call_args.kwargs["prepay_blocks"], 10)
 
     def test_a_loan_stays_cash_when_the_estimated_rate_is_flat(self):
         build = self._built(
