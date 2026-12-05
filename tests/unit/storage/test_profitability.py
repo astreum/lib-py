@@ -100,6 +100,14 @@ class SnapshotTests(unittest.TestCase):
             with self.subTest(key=key):
                 self.assertIsInstance(result[key], int)
 
+    def test_snapshot_carries_the_discount_rate(self):
+        result = _snapshot(rate=Fraction(1, 1000))
+        self.assertEqual(result["discount_rate"], 0.001)
+
+    def test_zero_discount_rate_stays_a_number(self):
+        result = _snapshot(rate=Fraction(0))
+        self.assertEqual(result["discount_rate"], 0.0)
+
     def test_zero_balance_has_no_growth_or_verdict(self):
         result = _snapshot(balance=0)
         self.assertEqual(result["growth"], 0.0)

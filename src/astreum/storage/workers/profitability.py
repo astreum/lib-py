@@ -229,6 +229,7 @@ def profitability_snapshot(
         "avg_lane_lifetime_seconds": avg_lane_lifetime_seconds,
         "balance": balance,
         "growth": growth,
+        "discount_rate": float(rate),
         "target_return": target_return,
         "verdict": verdict,
         "target_gap": target_gap,
