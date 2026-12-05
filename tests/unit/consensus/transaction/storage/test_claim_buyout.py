@@ -1,10 +1,14 @@
-"""A `CLAIM_COST` loan buys out at the quote and ends.
+"""A `CLAIM_COST` loan buys out at the settlement rate and ends.
 
 The rules under test (Plan B, Task 5, Spec 3):
 
-- A buyout pays ``ceil(principal / r_q)``, the Plan A quote, to the loan's
-  ``owner``. The treasury is paid when it owns the loan, the buyer when the
-  loan was sold.
+- A buyout pays ``ceil(payment_amount / r)``, the loan's payment stream
+  discounted at the closing rate, to the loan's ``owner``. The treasury is
+  paid when it owns the loan, the buyer when the loan was sold. The price
+  never re-derives the payment from the principal: a loan opened at one
+  rate pays the same stream at a later one.
+- The price does not depend on the block height. At one rate it is the
+  same at every height.
 - The loan ends with the closed sentinel ``paid_until_block = 0``. Nothing
   of it is owed after that: a later settlement nets no service, and a second
   buyout is rejected.
@@ -16,16 +20,15 @@ The rules under test (Plan B, Task 5, Spec 3):
   stranger's transaction finds no loan.
 - A borrower who owns the loan pays himself. The price and the refund land
   on the same account object, so the buyout costs the cash fees only.
-- A zero quote has no price, and the buyout fails closed: no money moves and
+- A zero rate has no price, and the buyout fails closed: no money moves and
   the loan stays open.
 - The buyout writes no arrears off: ``missed_count``, ``defaulted``, and the
   global write-off total stay flat, and ``total_interest_paid`` does not
   change. The price is a purchase, not interest.
 
-Quote fixtures are hand-checkable. With ``r_bar = 1/4`` (``total_fees = 1``,
-``cumulative_total_balance = 4``) at height 1, the quote is
-``r_bar * (1 - 1/(1 + r_bar)) = 1/4 * 1/5 = 1/20``. At height 2 it is
-``1/4 * (1 - (4/5)^2) = 9/100``.
+Rate fixture is hand-checkable. The previous block stores
+``weighted_fees = 1`` and ``weighted_balance = 4``, so the rate is ``1/4``
+at every height. A stored payment of 100 prices at ``100 * 4 = 400``.
 """
 
 import os
@@ -72,11 +75,9 @@ from _helpers import (
 PRINCIPAL = 2_000
 PAYMENT = 100
 TREASURY_BALANCE = 100_000
-# The quote at height 1 is 1/20, so the buyout is ceil(2000 * 20) = 40_000.
-PRICE_AT_ONE = 40_000
-# The quote at height 2 is 9/100, so the buyout is ceil(2000 * 100 / 9)
-# = 22_223. The ceiling matters: 22_222 * 9 = 199_998.
-PRICE_AT_TWO = 22_223
+# The rate is 1/4 at every height, so the price is ceil(100 * 4) = 400.
+PRICE_AT_ONE = 400
+PRICE_AT_TWO = 400
 
 
 class TestClaimBuyout(unittest.TestCase):
@@ -103,6 +104,7 @@ class TestClaimBuyout(unittest.TestCase):
         paid_until_block: int | None = None,
         owner: bytes = TREASURY_ADDRESS,
         principal: int = PRINCIPAL,
+        payment: int = PAYMENT,
     ) -> bytes:
         """Seed one open `CLAIM_COST` loan and return its trie key."""
         loan_id = os.urandom(32)
@@ -110,7 +112,7 @@ class TestClaimBuyout(unittest.TestCase):
             creation_block_number=height,
             loan_type=LoanType.CLAIM_COST,
             discounted_amount=principal,
-            payment_amount=PAYMENT,
+            payment_amount=payment,
             paid_until_block=(
                 height if paid_until_block is None else paid_until_block
             ),
@@ -179,7 +181,7 @@ class TestClaimBuyout(unittest.TestCase):
     # price and payee
     # ------------------------------------------------------------------
 
-    def test_buyout_pays_the_quote_to_the_treasury_and_closes_the_loan(self):
+    def test_buyout_pays_the_price_to_the_treasury_and_closes_the_loan(self):
         sender, key = seed_sender_account(self.block, balance=1_000_000)
         loan_id = self._seed_loan(sender)
         sender_before = self._balance(sender)
@@ -201,7 +203,7 @@ class TestClaimBuyout(unittest.TestCase):
             self._balance(sender), sender_before - PRICE_AT_ONE - receipt.total_fee
         )
 
-    def test_the_price_follows_the_quote_with_integer_ceil(self):
+    def test_the_price_follows_the_rate_at_two_heights(self):
         self.block = make_block(self.node, self.prev_block, height=2)
         seed_storage_account(self.block)
         sender, key = seed_sender_account(self.block, balance=1_000_000)
@@ -212,9 +214,25 @@ class TestClaimBuyout(unittest.TestCase):
 
         self.assertEqual(receipt.status, STATUS_SUCCESS)
         self.assertEqual(self._loan(sender, loan_id).paid_until_block, 0)
+        # The rate is 1/4 at height 1 and at height 2: the height does not
+        # price the loan.
+        self.assertEqual(PRICE_AT_ONE, PRICE_AT_TWO)
         self.assertEqual(
             self._balance(TREASURY_ADDRESS), treasury_before + PRICE_AT_TWO
         )
+
+    def test_a_small_principal_is_priced_from_its_one_unit_payment(self):
+        # A principal times the rate is below one unit, so the loan pays 1
+        # per block. The price is that payment over the rate: 1 * 4 = 4.
+        sender, key = seed_sender_account(self.block, balance=1_000_000)
+        loan_id = self._seed_loan(sender, principal=1, payment=1)
+        treasury_before = self._balance(TREASURY_ADDRESS)
+
+        receipt = self._close(sender, key, loan_id, 4)
+
+        self.assertEqual(receipt.status, STATUS_SUCCESS)
+        self.assertEqual(self._loan(sender, loan_id).paid_until_block, 0)
+        self.assertEqual(self._balance(TREASURY_ADDRESS), treasury_before + 4)
 
     def test_a_buyout_pays_a_bought_loans_owner_not_the_treasury(self):
         sender, key = seed_sender_account(self.block, balance=1_000_000)
@@ -265,7 +283,7 @@ class TestClaimBuyout(unittest.TestCase):
     # rejections
     # ------------------------------------------------------------------
 
-    def test_a_buyout_below_the_quote_fails(self):
+    def test_a_buyout_below_the_price_fails(self):
         sender, key = seed_sender_account(self.block, balance=1_000_000)
         loan_id = self._seed_loan(sender)
         sender_before = self._balance(sender)
@@ -316,15 +334,17 @@ class TestClaimBuyout(unittest.TestCase):
             self._balance(stranger), stranger_before - receipt.total_fee
         )
 
-    def test_a_zero_quote_fails_closed_without_moving_money(self):
+    def test_a_zero_rate_fails_closed_without_moving_money(self):
         sender, key = seed_sender_account(self.block, balance=1_000_000)
         loan_id = self._seed_loan(sender)
         sender_before = self._balance(sender)
         treasury_before = self._balance(TREASURY_ADDRESS)
-        # The quote is zero at height 0, so the loan has no price. The apply
-        # path cannot price a zero-quote block (storage pricing raises), so
-        # this calls the handler directly to pin its fail-closed rule.
-        self.block.height = 0
+        # A previous block with no weighted fees gives a zero rate, so the
+        # loan has no price. This calls the handler directly to pin its
+        # fail-closed rule.
+        self.block.previous_block = make_previous_block(
+            cumulative_fee=0, cumulative_total_balance=4,
+        )
         tx = create_transaction(
             chain_id=1,
             counter=0,

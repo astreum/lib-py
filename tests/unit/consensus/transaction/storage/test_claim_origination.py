@@ -1,17 +1,22 @@
-"""Claim origination: the amount field elects who pays the claim storage fee.
+"""Claim origination: the claim items elect who pays the storage fee.
 
 A claim's storage fee ``C`` is the storage fee the receipt books
-(``receipt.storage_fee``). At apply:
+(``receipt.storage_fee``). Each claim item carries a ``mode``: ``0`` finances
+its share of ``C``, ``1`` pays it in cash. The transaction header carries
+``prepay_blocks``.
 
-- ``amount == 0`` writes a `CLAIM_COST` loan for ``C`` in the sender's
-  treasury record loans trie. The storage fee moves no cash; the base fee
-  is paid in cash like every transaction's base fee.
-- ``amount >= C`` pays the storage fee in full from the amount; the
-  remainder transfers to the storage account. No loan is written.
-- ``0 < amount < C`` fails the receipt. There are no partial payments.
+At apply, once ``C`` is fixed:
 
-The base fee never enters a loan and is covered by the sender's balance,
-which includes the claim's own credited payout.
+- The shares split ``C`` by encoded item weight. The cash shares are paid by
+  the sender and credited to the storage account.
+- The financed shares write one `CLAIM_COST` loan per transaction. The loan's
+  principal is ``financed_total + prepay_blocks * payment_per_block`` and its
+  pointer starts ``prepay_blocks`` ahead of the claim height.
+- A nonzero ``amount`` fails the transaction. The amount field elects nothing.
+
+Claim-cost origination mints no principal, so it never moves the loan
+statistics: ``total_loan_count`` and ``total_loaned`` count the unsecured
+borrow only.
 """
 
 import os
@@ -30,7 +35,7 @@ if str(HELPERS_DIR) not in sys.path:
     sys.path.insert(0, str(HELPERS_DIR))
 
 from astreum.consensus.constants import STORAGE_ADDRESS, TREASURY_ADDRESS
-from astreum.consensus.block.rate import calculate_quote_rate
+from astreum.consensus.block.rate import calculate_rate_fraction
 from astreum.consensus.block.reward import fee_income, validator_reward
 from astreum.consensus.models.receipt import STATUS_FAILED, STATUS_SUCCESS
 from astreum.consensus.models.statistics import BlockStatistics
@@ -44,6 +49,7 @@ from astreum.consensus.transaction.storage.model import (
     storage_record_from_storage,
     storage_record_to_expr,
 )
+from astreum.consensus.transaction.storage.initial import storage_walk_size
 from astreum.consensus.transaction.treasury.loans import load_user_loan
 from astreum.consensus.transaction.treasury.record import (
     LoanType,
@@ -77,25 +83,25 @@ from astreum.consensus.transaction.storage.payment import challenge_index
 
 def _build_claim_expr(claim) -> Expr:
     """Encode one claim tuple as its `Expr` link list."""
-    storage_id, slot_bytes, proof, nonce, lane = claim
+    storage_id, slot_bytes, proof, nonce, lane, mode = claim
     return link(
         bytes_(storage_id),
         link(
             bytes_(slot_bytes),
             link(
                 bytes_list_to_expr(proof),
-                link(int_(nonce), link(int_(lane), NIL)),
+                link(int_(nonce), link(int_(lane), link(int_(mode), NIL))),
             ),
         ),
     )
 
 
-def _build_claim_payload(claims) -> Expr:
-    """Encode a list of claim tuples as the transaction data link list."""
-    payload = NIL
+def _build_claim_payload(claims, prepay_blocks: int = 0) -> Expr:
+    """Encode the transaction data: the prepayment, then the claims list."""
+    claims_expr = NIL
     for claim in reversed(claims):
-        payload = link(_build_claim_expr(claim), payload)
-    return payload
+        claims_expr = link(_build_claim_expr(claim), claims_expr)
+    return link(int_(prepay_blocks), link(claims_expr, NIL))
 
 
 def _slots(n: int = 5) -> list[Expr]:
@@ -103,7 +109,9 @@ def _slots(n: int = 5) -> list[Expr]:
     return [bytes_(os.urandom(24)) for _ in range(n)]
 
 
-def _claim_for(storage_id: bytes, slots: list[Expr], index: int) -> tuple:
+def _claim_for(
+    storage_id: bytes, slots: list[Expr], index: int, *, mode: int = 0
+) -> tuple:
     """A claim on slot *index* of *slots*, with its Merkle proof, lane 0."""
     tree = create_merkle_tree([s.hash() for s in slots])
     return (
@@ -112,6 +120,7 @@ def _claim_for(storage_id: bytes, slots: list[Expr], index: int) -> tuple:
         generate_merkle_tree_proof(tree, index),
         0,
         0,
+        mode,
     )
 
 
@@ -121,12 +130,12 @@ def _ceil_fraction(value: Fraction) -> int:
 
 
 def _claim_service(claim_fee: int, block: object) -> int:
-    """``ceil(claim_fee * r_q)`` for *block*, from the plan's formula."""
-    return _ceil_fraction(claim_fee * calculate_quote_rate(block))
+    """``ceil(claim_fee * r)`` for *block*, from the plan's formula."""
+    return _ceil_fraction(claim_fee * calculate_rate_fraction(block))
 
 
 class TestClaimOrigination(unittest.TestCase):
-    """The amount field elects the claim storage fee payer."""
+    """The claim items and the header elect the claim storage fee payer."""
 
     BASE_FEE = 7
 
@@ -170,12 +179,19 @@ class TestClaimOrigination(unittest.TestCase):
         storage_account.data_hash = storage_account.data.root_hash or ZERO32
         return record, slots
 
-    def _claim(self, record: StorageRecord, slots: list[Expr], storage_id: bytes):
+    def _claim(
+        self,
+        record: StorageRecord,
+        slots: list[Expr],
+        storage_id: bytes,
+        *,
+        mode: int = 0,
+    ):
         """A valid claim on the record's incumbent lane."""
         index = challenge_index(
             record.lanes[0].block_hash, storage_id, record.new_count, 0
         )
-        return _claim_for(storage_id, slots, index)
+        return _claim_for(storage_id, slots, index, mode=mode)
 
     def _build_tx(self, sender_pk: bytes, payload: Expr, amount: int) -> Transaction:
         """Build the claim transaction without applying it."""
@@ -198,22 +214,25 @@ class TestClaimOrigination(unittest.TestCase):
         claims,
         *,
         amount: int = 0,
+        prepay_blocks: int = 0,
     ) -> bytes:
         """Build, store, and apply one STORAGE_PAYMENT transaction."""
-        payload = _build_claim_payload(claims)
+        payload = _build_claim_payload(claims, prepay_blocks=prepay_blocks)
         store_expr_tree(self.node, payload)
         tx = self._build_tx(sender_pk, payload, amount)
         tx_hash = store_tx(self.node, tx)
         apply_transaction(self.node, self.block, tx_hash)
         return tx_hash
 
-    def _seed_record_and_claim(self, sender: bytes, *, new_size: int = 100):
+    def _seed_record_and_claim(
+        self, sender: bytes, *, new_size: int = 100, mode: int = 0
+    ):
         """Seed a storage record and return ``(storage_id, claim)``."""
         storage_id = os.urandom(32)
         record, slots = self._seed_storage_record(
             storage_id, winner=sender, new_size=new_size
         )
-        return storage_id, self._claim(record, slots, storage_id)
+        return storage_id, self._claim(record, slots, storage_id, mode=mode)
 
     def _loan(self, sender: bytes, tx_hash: bytes):
         """Load one loan after flushing the block's pending expressions."""
@@ -263,60 +282,267 @@ class TestClaimOrigination(unittest.TestCase):
         after = before.updated(total_balance=self.block.total_balance, fee_income=fee_income(self.block.receipts), claims=self.block.storage_claim_count)
         self.assertEqual(after.total_fees - before.total_fees, booked)
 
-    # ------------------------------------------------------------------
-    # amount == 0: the loan finances the storage fee
-    # ------------------------------------------------------------------
-
-    def test_zero_amount_claim_finances_the_storage_fee_only(self):
-        sender, _ = seed_sender_account(self.block, balance=1_000_000)
-        seed_treasury_account(
-            self.node,
-            self.block,
-            treasury_balance=50_000,
-            user_records={sender: TreasuryUserRecord(balance=10_000)},
+    def _at_quarter_rate(self):
+        """A block whose previous rate is 1/4."""
+        prev_block = make_previous_block(
+            cumulative_fee=1, cumulative_total_balance=4,
         )
-        storage_id, claim = self._seed_record_and_claim(sender)
+        self.block = make_block(self.node, prev_block, height=1)
+        seed_storage_account(self.block)
 
-        sender_before, treasury_before, storage_before = self._balances(sender)
-        tx_hash = self._submit_claim(sender, [claim])
+    def _apply_with_storage_fee(
+        self,
+        sender: bytes,
+        claims,
+        *,
+        storage_fee: int,
+        amount: int = 0,
+        prepay_blocks: int = 0,
+    ):
+        """Apply a claim with a pinned receipt storage fee."""
+        payload = _build_claim_payload(claims, prepay_blocks=prepay_blocks)
+        store_expr_tree(self.node, payload)
+        tx = self._build_tx(sender, payload, amount)
+        tx_hash = store_tx(self.node, tx)
+
+        def fixed_point(node, block, build, base_storage_fee, named):
+            """Build a receipt whose storage fee is *storage_fee*."""
+            return build(storage_fee)
+
+        with patch.object(
+            apply_module, "receipt_at_fixed_point", side_effect=fixed_point
+        ):
+            apply_transaction(self.node, self.block, tx_hash)
+        return tx_hash
+
+    # ------------------------------------------------------------------
+    # all cash: mode 1 pays C and writes no loan
+    # ------------------------------------------------------------------
+
+    def test_all_cash_claim_pays_the_fee_and_writes_no_loan(self):
+        self._at_quarter_rate()
+        sender, _ = seed_sender_account(self.block, balance=1_000_000)
+        seed_treasury_account(self.node, self.block, treasury_balance=0)
+        self.block.statistics = BlockStatistics(total_loan_count=4, total_loaned=123)
+        _, claim = self._seed_record_and_claim(sender, mode=1)
+
+        sender_before, _, storage_before = self._balances(sender)
+        tx_hash = self._apply_with_storage_fee(
+            sender, [claim], storage_fee=10
+        )
 
         receipt = self.block.receipts[-1]
         self.assertEqual(receipt.status, STATUS_SUCCESS)
-        self.assertGreater(receipt.storage_fee, receipt.base_fee)
+        self.assertEqual(receipt.storage_fee, 10)
+        # The sender pays the whole fee in cash; the storage account keeps it.
+        self.assertEqual(self._balances(sender)[2], storage_before + 10)
+        self.assertEqual(
+            self._balances(sender)[0],
+            sender_before + receipt.mint - receipt.base_fee - 10,
+        )
+        self.assertIsNone(self._loan(sender, tx_hash))
+        # Claim-cost origination never moves the minted-principal statistics.
+        self.assertEqual(self.block.statistics.total_loan_count, 4)
+        self.assertEqual(self.block.statistics.total_loaned, 123)
+        self._assert_fee_booked(receipt)
 
+    # ------------------------------------------------------------------
+    # all financed: mode 0 writes one loan for C
+    # ------------------------------------------------------------------
+
+    def test_all_financed_claim_writes_one_loan(self):
+        self._at_quarter_rate()
+        sender, _ = seed_sender_account(self.block, balance=1_000_000)
+        seed_treasury_account(self.node, self.block, treasury_balance=0)
+        self.block.statistics = BlockStatistics(total_loan_count=4, total_loaned=123)
+        _, claim = self._seed_record_and_claim(sender)
+
+        sender_before, _, storage_before = self._balances(sender)
+        tx_hash = self._apply_with_storage_fee(
+            sender, [claim], storage_fee=10
+        )
+
+        receipt = self.block.receipts[-1]
+        self.assertEqual(receipt.status, STATUS_SUCCESS)
         loan = self._loan(sender, tx_hash)
         self.assertIsNotNone(loan)
         self.assertEqual(loan.loan_type, LoanType.CLAIM_COST)
-        # The principal is the storage fee only: the base fee is never
-        # part of a claim loan.
-        self.assertEqual(loan.discounted_amount, receipt.storage_fee)
-        self.assertEqual(
-            loan.payment_amount, _claim_service(receipt.storage_fee, self.block)
-        )
+        self.assertEqual(loan.discounted_amount, 10)
+        self.assertEqual(loan.payment_amount, 3)
         self.assertEqual(loan.paid_until_block, self.block.height)
         self.assertEqual(loan.creation_block_number, self.block.height)
         self.assertEqual(loan.owner, TREASURY_ADDRESS)
-        self.assertEqual(loan.missed_count, 0)
-        # No loan history and no global loans: the measured premium is zero.
-        self.assertEqual(loan.insurance_interval_fee, 0)
-
-        # The storage fee moves no cash. The only cash is the base fee.
-        sender_after, treasury_after, storage_after = self._balances(sender)
+        # No cash moved for C; only the base fee is paid.
+        self.assertEqual(self._balances(sender)[2], storage_before)
         self.assertEqual(
-            sender_after, sender_before + receipt.mint - receipt.base_fee
+            self._balances(sender)[0],
+            sender_before + receipt.mint - receipt.base_fee,
         )
-        self.assertEqual(treasury_after, treasury_before)
-        self.assertEqual(storage_after, storage_before)
-
-        user_record = self._record(sender)
-        self.assertEqual(user_record.balance, 10_000)
-
+        self.assertEqual(self.block.statistics.total_loan_count, 4)
+        self.assertEqual(self.block.statistics.total_loaned, 123)
         self._assert_fee_booked(receipt)
+
+    def test_prepaid_financed_claim_prices_the_fixed_point(self):
+        self._at_quarter_rate()
+        sender, _ = seed_sender_account(self.block, balance=1_000_000)
+        seed_treasury_account(self.node, self.block, treasury_balance=0)
+        self.block.statistics = BlockStatistics(total_loan_count=4, total_loaned=123)
+        _, claim = self._seed_record_and_claim(sender)
+
+        tx_hash = self._apply_with_storage_fee(
+            sender, [claim], storage_fee=10, prepay_blocks=2
+        )
+
+        receipt = self.block.receipts[-1]
+        self.assertEqual(receipt.status, STATUS_SUCCESS)
+        loan = self._loan(sender, tx_hash)
+        self.assertIsNotNone(loan)
+        # The fixed point is 3, 4, 5, 5: payment 5, principal 10 + 2 * 5.
+        self.assertEqual(loan.payment_amount, 5)
+        self.assertEqual(loan.discounted_amount, 20)
+        self.assertEqual(loan.paid_until_block, self.block.height + 2)
+        self.assertEqual(self.block.statistics.total_loan_count, 4)
+        self.assertEqual(self.block.statistics.total_loaned, 123)
+
+    def test_prepay_above_the_claim_fee_is_rejected(self):
+        self._at_quarter_rate()
+        sender, _ = seed_sender_account(self.block, balance=1_000_000)
+        seed_treasury_account(self.node, self.block, treasury_balance=0)
+        _, claim = self._seed_record_and_claim(sender)
+
+        tx_hash = self._apply_with_storage_fee(
+            sender, [claim], storage_fee=10, prepay_blocks=3
+        )
+
+        # The fixed point settles at payment 10, and 3 * 10 > 10.
+        self.assertEqual(self.block.receipts[-1].status, STATUS_FAILED)
+        self.assertIsNone(self._loan(sender, tx_hash))
+
+    def test_prepay_at_the_wall_is_rejected(self):
+        self._at_quarter_rate()
+        sender, _ = seed_sender_account(self.block, balance=1_000_000)
+        seed_treasury_account(self.node, self.block, treasury_balance=0)
+        _, claim = self._seed_record_and_claim(sender)
+
+        tx_hash = self._apply_with_storage_fee(
+            sender, [claim], storage_fee=10, prepay_blocks=4
+        )
+
+        # 4 * 1/4 == 1, so the fixed point cannot converge.
+        self.assertEqual(self.block.receipts[-1].status, STATUS_FAILED)
+        self.assertIsNone(self._loan(sender, tx_hash))
+
+    def test_cash_claim_with_a_prepay_fails(self):
+        # A prepayment is service bought on the loan. An all-cash claim has
+        # no loan to prepay, so the transaction fails.
+        self._at_quarter_rate()
+        sender, _ = seed_sender_account(self.block, balance=1_000_000)
+        seed_treasury_account(self.node, self.block, treasury_balance=0)
+        _, claim = self._seed_record_and_claim(sender, mode=1)
+
+        tx_hash = self._apply_with_storage_fee(
+            sender, [claim], storage_fee=10, prepay_blocks=2
+        )
+
+        self.assertEqual(self.block.receipts[-1].status, STATUS_FAILED)
+        self.assertIsNone(self._loan(sender, tx_hash))
+
+    def test_zero_rate_fails_the_claim_origination(self):
+        prev_block = make_previous_block(
+            cumulative_fee=0, cumulative_total_balance=4,
+        )
+        self.block = make_block(self.node, prev_block, height=1)
+        seed_storage_account(self.block)
+        sender, _ = seed_sender_account(self.block, balance=1_000_000)
+        seed_treasury_account(self.node, self.block, treasury_balance=0)
+        _, claim = self._seed_record_and_claim(sender)
+
+        tx_hash = self._apply_with_storage_fee(
+            sender, [claim], storage_fee=2_000
+        )
+
+        # A zero rate cannot price the loan, so no loan is written.
+        receipt = self.block.receipts[-1]
+        self.assertEqual(receipt.status, STATUS_FAILED)
+        self.assertIsNone(self._loan(sender, tx_hash))
+
+    # ------------------------------------------------------------------
+    # mixed cash and financed shares
+    # ------------------------------------------------------------------
+
+    def test_mixed_cash_and_financed_splits_the_fee(self):
+        self._at_quarter_rate()
+        sender, _ = seed_sender_account(self.block, balance=1_000_000)
+        seed_treasury_account(self.node, self.block, treasury_balance=0)
+        _, financed = self._seed_record_and_claim(sender, mode=0)
+        _, cash = self._seed_record_and_claim(sender, mode=1)
+
+        # The shares split C = 10 by encoded weight. The mode cell makes the
+        # two weights differ by one byte, so compute the same split the chain
+        # computes: floor for every share but the last, which takes the rest.
+        weights = [
+            storage_walk_size(self.node, self.block, _build_claim_expr(claim))
+            for claim in (financed, cash)
+        ]
+        total_weight = sum(weights)
+        shares = [10 * weight // total_weight for weight in weights[:-1]]
+        shares.append(10 - sum(shares))
+        financed_total, cash_total = shares
+
+        # Solve the plan's fixed point for the financed share.
+        rate = Fraction(1, 4)
+        payment = _ceil_fraction(financed_total * rate)
+        while True:
+            nxt = _ceil_fraction(Fraction(financed_total + 2 * payment) * rate)
+            if nxt == payment:
+                break
+            payment = nxt
+        principal = financed_total + 2 * payment
+
+        sender_before, _, storage_before = self._balances(sender)
+        tx_hash = self._apply_with_storage_fee(
+            sender, [financed, cash], storage_fee=10, prepay_blocks=2
+        )
+
+        receipt = self.block.receipts[-1]
+        self.assertEqual(receipt.status, STATUS_SUCCESS)
+        loan = self._loan(sender, tx_hash)
+        self.assertIsNotNone(loan)
+        self.assertEqual(loan.payment_amount, payment)
+        self.assertEqual(loan.discounted_amount, principal)
+        self.assertEqual(loan.paid_until_block, self.block.height + 2)
+        # The sender pays only the cash share; the storage account keeps it.
+        self.assertEqual(self._balances(sender)[2], storage_before + cash_total)
+        self.assertEqual(
+            self._balances(sender)[0],
+            sender_before + receipt.mint - receipt.base_fee - cash_total,
+        )
+
+    # ------------------------------------------------------------------
+    # the amount field elects nothing
+    # ------------------------------------------------------------------
+
+    def test_a_nonzero_amount_fails_the_claim(self):
+        self._at_quarter_rate()
+        sender, _ = seed_sender_account(self.block, balance=1_000_000)
+        seed_treasury_account(self.node, self.block, treasury_balance=0)
+        _, claim = self._seed_record_and_claim(sender)
+
+        tx_hash = self._apply_with_storage_fee(
+            sender, [claim], storage_fee=10, amount=1
+        )
+
+        self.assertEqual(self.block.receipts[-1].status, STATUS_FAILED)
+        self.assertIsNone(self._loan(sender, tx_hash))
+
+    # ------------------------------------------------------------------
+    # the fee is booked in full
+    # ------------------------------------------------------------------
 
     def test_financed_claim_reward_is_the_cash_base_fee(self):
         sender, _ = seed_sender_account(self.block, balance=1_000_000)
         seed_treasury_account(self.node, self.block, treasury_balance=0)
-        storage_id, claim = self._seed_record_and_claim(sender)
+        _, claim = self._seed_record_and_claim(sender)
 
         tx_hash = self._submit_claim(sender, [claim])
 
@@ -329,11 +555,11 @@ class TestClaimOrigination(unittest.TestCase):
         self.assertEqual(loan.discounted_amount, receipt.storage_fee)
 
     def test_zero_balance_claim_with_payout_below_the_storage_fee_succeeds(self):
-        # The payout covers the base fee but not the storage fee. The storage
-        # fee is financed; the old pre-credit made the payout pay all of it.
+        # The payout covers the base fee but not the storage fee. The fee is
+        # financed; no cash is taken for it.
         sender, _ = seed_sender_account(self.block, balance=0)
         seed_treasury_account(self.node, self.block, treasury_balance=0)
-        storage_id, claim = self._seed_record_and_claim(sender, new_size=10)
+        _, claim = self._seed_record_and_claim(sender, new_size=10)
 
         tx_hash = self._submit_claim(sender, [claim])
 
@@ -356,7 +582,7 @@ class TestClaimOrigination(unittest.TestCase):
         # The base fee is cash and is never financed.
         sender, _ = seed_sender_account(self.block, balance=0)
         seed_treasury_account(self.node, self.block, treasury_balance=0)
-        storage_id, claim = self._seed_record_and_claim(sender, new_size=1)
+        _, claim = self._seed_record_and_claim(sender, new_size=1)
 
         tx_hash = self._submit_claim(sender, [claim])
 
@@ -369,7 +595,7 @@ class TestClaimOrigination(unittest.TestCase):
     def test_first_time_claimant_with_no_treasury_record_gets_one(self):
         sender, _ = seed_sender_account(self.block, balance=1_000_000)
         seed_treasury_account(self.node, self.block, treasury_balance=0)
-        storage_id, claim = self._seed_record_and_claim(sender)
+        _, claim = self._seed_record_and_claim(sender)
 
         tx_hash = self._submit_claim(sender, [claim])
 
@@ -401,7 +627,7 @@ class TestClaimOrigination(unittest.TestCase):
                 )
             },
         )
-        storage_id, claim = self._seed_record_and_claim(sender)
+        _, claim = self._seed_record_and_claim(sender)
 
         tx_hash = self._submit_claim(sender, [claim])
 
@@ -414,163 +640,11 @@ class TestClaimOrigination(unittest.TestCase):
         expected = (numerator + denominator - 1) // denominator
         self.assertEqual(loan.insurance_interval_fee, expected)
 
-    # ------------------------------------------------------------------
-    # amount >= C: the amount pays the storage fee, the remainder transfers
-    # ------------------------------------------------------------------
-
-    def test_amount_at_least_the_storage_fee_pays_it_and_writes_no_loan(self):
-        sender, _ = seed_sender_account(self.block, balance=10**12)
-        treasury = seed_treasury_account(
-            self.node,
-            self.block,
-            treasury_balance=50_000,
-            user_records={sender: TreasuryUserRecord(balance=10_000)},
-        )
-        loans_root_before = treasury.data.root_hash
-        storage_id, claim = self._seed_record_and_claim(sender)
-
-        amount = 10**9
-        sender_before, treasury_before, storage_before = self._balances(sender)
-        tx_hash = self._submit_claim(sender, [claim], amount=amount)
-
-        receipt = self.block.receipts[-1]
-        self.assertEqual(receipt.status, STATUS_SUCCESS)
-        claim_fee = receipt.storage_fee
-        self.assertGreater(claim_fee, 0)
-        self.assertGreaterEqual(amount, claim_fee)
-
-        # The amount pays C and the remainder; the base fee is extra cash.
-        sender_after, treasury_after, storage_after = self._balances(sender)
-        self.assertEqual(
-            sender_after,
-            sender_before + receipt.mint - receipt.base_fee - amount,
-        )
-        self.assertEqual(treasury_after, treasury_before)
-        self.assertEqual(storage_after, storage_before + amount)
-
-        # No loan: the treasury record is untouched.
-        flush_pending(self.node, self.block)
-        treasury = self.block.accounts.get_account(TREASURY_ADDRESS, self.node)
-        self.assertEqual(treasury.data.root_hash, loans_root_before)
-        self.assertIsNone(self._loan(sender, tx_hash))
-
-        self._assert_fee_booked(receipt)
-
-    def test_amount_funded_by_the_claim_payout_writes_no_loan(self):
-        # A zero-balance provider can choose amount >= C and pay it from the
-        # payout the handler credits. No loan is written.
-        sender, _ = seed_sender_account(self.block, balance=0)
-        seed_treasury_account(self.node, self.block, treasury_balance=0)
-        storage_id, claim = self._seed_record_and_claim(sender, new_size=20_000)
-
-        amount = 15_000
-        tx_hash = self._submit_claim(sender, [claim], amount=amount)
-
-        receipt = self.block.receipts[-1]
-        self.assertEqual(receipt.status, STATUS_SUCCESS)
-        self.assertGreaterEqual(amount, receipt.storage_fee)
-        self.assertEqual(receipt.mint, 20_000)
-
-        sender_after, treasury_after, storage_after = self._balances(sender)
-        self.assertEqual(
-            sender_after, receipt.mint - receipt.base_fee - amount
-        )
-        self.assertEqual(treasury_after, 0)
-        self.assertEqual(storage_after, amount)
-        self.assertIsNone(self._loan(sender, tx_hash))
-        self._assert_fee_booked(receipt)
-
-    def _apply_with_storage_fee(self, sender: bytes, claim, amount: int, storage_fee: int):
-        """Apply a claim with a pinned receipt storage fee."""
-        payload = _build_claim_payload([claim])
-        store_expr_tree(self.node, payload)
-        tx = self._build_tx(sender, payload, amount)
-        tx_hash = store_tx(self.node, tx)
-
-        def fixed_point(node, block, build, base_storage_fee, named):
-            """Build a receipt whose storage fee is *storage_fee*."""
-            return build(storage_fee)
-
-        with patch.object(
-            apply_module, "receipt_at_fixed_point", side_effect=fixed_point
-        ):
-            apply_transaction(self.node, self.block, tx_hash)
-        return tx_hash
-
-    def test_amount_equal_to_the_storage_fee_is_accepted(self):
+    def test_a_second_financed_claim_keeps_the_first_loan(self):
         sender, _ = seed_sender_account(self.block, balance=1_000_000)
         seed_treasury_account(self.node, self.block, treasury_balance=0)
-        storage_id, claim = self._seed_record_and_claim(sender)
-
-        storage_fee = 1_000
-        sender_before, treasury_before, storage_before = self._balances(sender)
-        tx_hash = self._apply_with_storage_fee(
-            sender, claim, amount=storage_fee, storage_fee=storage_fee
-        )
-
-        receipt = self.block.receipts[-1]
-        self.assertEqual(receipt.status, STATUS_SUCCESS)
-        self.assertEqual(receipt.storage_fee, storage_fee)
-        # The cash path books the base fee normally: no loan.
-        self.assertEqual(receipt.base_fee, self.BASE_FEE)
-        sender_after, treasury_after, storage_after = self._balances(sender)
-        self.assertEqual(
-            sender_after,
-            sender_before + receipt.mint - receipt.base_fee - storage_fee,
-        )
-        self.assertEqual(treasury_after, treasury_before)
-        self.assertEqual(storage_after, storage_before + storage_fee)
-        self.assertIsNone(self._loan(sender, tx_hash))
-
-    # ------------------------------------------------------------------
-    # 0 < amount < C: the receipt fails
-    # ------------------------------------------------------------------
-
-    def test_partial_amount_below_the_storage_fee_fails_the_receipt(self):
-        sender, _ = seed_sender_account(self.block, balance=1_000_000)
-        seed_treasury_account(
-            self.node,
-            self.block,
-            treasury_balance=50_000,
-            user_records={sender: TreasuryUserRecord(balance=10_000)},
-        )
-        storage_id, claim = self._seed_record_and_claim(sender)
-
-        sender_before, treasury_before, storage_before = self._balances(sender)
-        tx_hash = self._submit_claim(sender, [claim], amount=1)
-
-        receipt = self.block.receipts[-1]
-        self.assertEqual(receipt.status, STATUS_FAILED)
-        self.assertGreater(receipt.storage_fee, 1)
-
-        # No loan and no claim: the receipt failed, the handler writes are
-        # rolled back, and no amount transfers.
-        self.assertIsNone(self._loan(sender, tx_hash))
-        flush_pending(self.node, self.block)
-        storage_account = self.block.accounts.get_account(STORAGE_ADDRESS, self.node)
-        head = get_from_radix_tree(storage_account.data, self.node, storage_id)
-        self.assertIsNotNone(head)
-        stored = storage_record_from_storage(self.node, head.hash())
-        self.assertEqual(stored.lanes[0].height, 0)
-        self.assertEqual(stored.lanes[0].winner, sender)
-
-        # No partial treasury write.
-        user_record = self._record(sender)
-        self.assertIsNotNone(user_record)
-        self.assertEqual(user_record.balance, 10_000)
-        self.assertEqual(user_record.loans_root_hash, ZERO32)
-
-        # The failed claim still pays its fees, as every failed tx does.
-        sender_after, treasury_after, storage_after = self._balances(sender)
-        self.assertEqual(sender_after, sender_before - receipt.total_fee)
-        self.assertEqual(treasury_after, treasury_before)
-        self.assertEqual(storage_after, storage_before + receipt.storage_fee)
-
-    def test_a_second_zero_amount_claim_keeps_the_first_loan(self):
-        sender, _ = seed_sender_account(self.block, balance=1_000_000)
-        seed_treasury_account(self.node, self.block, treasury_balance=0)
-        first_id, first_claim = self._seed_record_and_claim(sender)
-        second_id, second_claim = self._seed_record_and_claim(sender)
+        _, first_claim = self._seed_record_and_claim(sender)
+        _, second_claim = self._seed_record_and_claim(sender)
 
         first_hash = self._submit_claim(sender, [first_claim])
         second_hash = self._submit_claim(sender, [second_claim])
@@ -601,6 +675,26 @@ class TestClaimOrigination(unittest.TestCase):
         self.assertEqual(service, 879)
         self.assertGreaterEqual(service, byte_rent)
         self.assertLess(service - byte_rent, 1 + 2 * quote)
+
+
+class TestClaimFeeShares(unittest.TestCase):
+    """The split arithmetic, pinned with exact weights."""
+
+    def test_weights_one_and_three(self):
+        self.assertEqual(
+            apply_module._claim_fee_shares(10, [(0, 1), (1, 3)]),
+            [2, 8],
+        )
+
+    def test_three_equal_weights(self):
+        self.assertEqual(
+            apply_module._claim_fee_shares(10, [(0, 1), (1, 1), (0, 1)]),
+            [3, 3, 4],
+        )
+
+    def test_zero_weight_returns_none(self):
+        self.assertIsNone(apply_module._claim_fee_shares(10, [(0, 0)]))
+        self.assertIsNone(apply_module._claim_fee_shares(10, []))
 
 
 if __name__ == "__main__":

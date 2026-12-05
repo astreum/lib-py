@@ -5,13 +5,20 @@ availability: a challenged slot of the record, with a Merkle proof against the
 record's ``slots_root``, and a proof of work over the slot's bytes.
 
 Claim format (link list):
+  Link(Int(prepay_blocks),
+    Link(<list of claim items>,
+      NIL))
+
+Each claim item is six cells:
   Link(Bytes(storage_id),
     Link(Bytes(slot_expr_bytes),
       Link(<proof: list of Bytes(sibling hash)>,
         Link(Int(nonce),
-          Link(Int(lane), NIL)))))
+          Link(Int(lane),
+            Link(Int(mode), NIL))))))
 
-A record has two lanes; a claim names the lane it claims.
+A record has two lanes; a claim names the lane it claims. ``mode`` is 0 to
+finance the claim's fee share and 1 to pay it in cash.
 """
 
 import os
@@ -86,31 +93,47 @@ from astreum.expression.helpers import get_expr_builtin_tag
 # ---------- helpers ----------
 
 def _build_claim_expr(claim) -> Expr:
-    storage_id, slot_bytes, proof, nonce, lane = claim
+    storage_id, slot_bytes, proof, nonce, lane, mode = claim
     return link(
         bytes_(storage_id),
         link(
             bytes_(slot_bytes),
             link(
                 bytes_list_to_expr(proof),
-                link(int_(nonce), link(int_(lane), NIL)),
+                link(int_(nonce), link(int_(lane), link(int_(mode), NIL))),
             ),
         ),
     )
 
 
-def _build_claim_payload(claims) -> Expr:
-    payload = NIL
+def _build_claim_payload(claims, prepay_blocks: int = 0) -> Expr:
+    claims_expr = NIL
     for claim in reversed(claims):
-        payload = link(_build_claim_expr(claim), payload)
-    return payload
+        claims_expr = link(_build_claim_expr(claim), claims_expr)
+    return link(int_(prepay_blocks), link(claims_expr, NIL))
+
+
+def _wrap_claim_exprs(claim_exprs, prepay_blocks: int = 0) -> Expr:
+    """Wrap raw claim expressions in the two-item transaction header."""
+    claims_expr = NIL
+    for claim in reversed(claim_exprs):
+        claims_expr = link(claim, claims_expr)
+    return link(int_(prepay_blocks), link(claims_expr, NIL))
+
+
+def _claim_link(cells) -> Expr:
+    """Build a claim link list from its cells."""
+    expr = NIL
+    for cell in reversed(cells):
+        expr = link(cell, expr)
+    return expr
 
 
 def _slots(n: int = 5) -> list[Expr]:
     return [bytes_(os.urandom(24)) for _ in range(n)]
 
 
-def _claim_for(storage_id: bytes, slots: list[Expr], index: int, nonce: int = 0, lane: int = 0):
+def _claim_for(storage_id: bytes, slots: list[Expr], index: int, nonce: int = 0, lane: int = 0, mode: int = 0):
     """A claim on slot *index* of *slots* for *lane*, with its Merkle proof."""
     tree = create_merkle_tree([s.hash() for s in slots])
     return (
@@ -119,6 +142,7 @@ def _claim_for(storage_id: bytes, slots: list[Expr], index: int, nonce: int = 0,
         generate_merkle_tree_proof(tree, index),
         nonce,
         lane,
+        mode,
     )
 
 
@@ -335,7 +359,7 @@ class TestStoragePayment(unittest.TestCase):
     def test_zero_balance_invalid_claim_soft_fails(self):
         """A zero-balance sender with an invalid claim soft-fails (no raise)."""
         sender_pk, _ = seed_sender_account(self.block, balance=0)
-        claim = (os.urandom(32), encode_expr_to_bytes(int_(1)), [], 0, 0)
+        claim = (os.urandom(32), encode_expr_to_bytes(int_(1)), [], 0, 0, 0)
         self._submit_claims(sender_pk, [claim])
 
         self.assertEqual(self._status(), STATUS_FAILED)
@@ -519,26 +543,74 @@ class TestStoragePayment(unittest.TestCase):
         self.assertEqual(self._status(), STATUS_FAILED)
 
     def test_malformed_claim_fails(self):
-        """A claim not in the claim format → parse fails."""
+        """A claim not in the six-cell format → parse fails."""
         sender_pk, _ = seed_sender_account(self.block, balance=1_000_000)
+        storage_id = os.urandom(32)
         for bad in (
             link(int_(42), NIL),
             # the retired format: (storage_id, slot_id, nonce)
-            link(bytes_(os.urandom(32)), link(bytes_(os.urandom(32)), link(int_(0), NIL))),
+            link(bytes_(storage_id), link(bytes_(os.urandom(32)), link(int_(0), NIL))),
             # the one-lane format: (storage_id, slot, proof, nonce)
-            link(bytes_(os.urandom(32)), link(bytes_(b"x"), link(NIL, link(int_(0), NIL)))),
+            link(bytes_(storage_id), link(bytes_(b"x"), link(NIL, link(int_(0), NIL)))),
             # proof entries that are not bytes
-            link(bytes_(os.urandom(32)), link(bytes_(b"x"), link(link(int_(1), NIL), link(int_(0), link(int_(0), NIL))))),
+            link(bytes_(storage_id), link(bytes_(b"x"), link(link(int_(1), NIL), link(int_(0), link(int_(0), link(int_(0), NIL)))))),
             # nonce is not an int
-            link(bytes_(os.urandom(32)), link(bytes_(b"x"), link(NIL, link(bytes_(b"0"), link(int_(0), NIL))))),
+            link(bytes_(storage_id), link(bytes_(b"x"), link(NIL, link(bytes_(b"0"), link(int_(0), link(int_(0), NIL)))))),
             # lane is not an int
-            link(bytes_(os.urandom(32)), link(bytes_(b"x"), link(NIL, link(int_(0), link(bytes_(b"0"), NIL))))),
-            # six items
-            link(bytes_(os.urandom(32)), link(bytes_(b"x"), link(NIL, link(int_(0), link(int_(0), link(int_(0), NIL)))))),
+            link(bytes_(storage_id), link(bytes_(b"x"), link(NIL, link(int_(0), link(bytes_(b"0"), link(int_(0), NIL)))))),
+            # mode is not an int
+            link(bytes_(storage_id), link(bytes_(b"x"), link(NIL, link(int_(0), link(int_(0), link(bytes_(b"0"), NIL)))))),
+            # five cells: the mode is missing
+            link(bytes_(storage_id), link(bytes_(b"x"), link(NIL, link(int_(0), link(int_(0), NIL))))),
+            # seven cells
+            link(bytes_(storage_id), link(bytes_(b"x"), link(NIL, link(int_(0), link(int_(0), link(int_(0), link(int_(0), NIL))))))),
         ):
             with self.subTest(bad=bad.hash().hex()[:8]):
-                self._submit_tx(sender_pk, link(bad, NIL))
+                self._submit_tx(sender_pk, _wrap_claim_exprs([bad]))
                 self.assertEqual(self._status(), STATUS_FAILED)
+
+    def test_claim_parse_rules(self):
+        """Six cells parse; five and seven do not; mode is 0 or 1."""
+        from astreum.consensus.transaction.storage.payment import _parse_claim
+
+        storage_id = os.urandom(32)
+        slot = encode_expr_to_bytes(bytes_(b"x"))
+        proof = [bytes(32)]
+        base = [bytes_(storage_id), bytes_(slot), bytes_list_to_expr(proof), int_(0), int_(0)]
+
+        parsed = _parse_claim(_claim_link(base + [int_(0)]))
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed[5], 0)
+        parsed = _parse_claim(_claim_link(base + [int_(1)]))
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed[5], 1)
+
+        self.assertIsNone(_parse_claim(_claim_link(base)))  # five cells
+        self.assertIsNone(_parse_claim(_claim_link(base + [int_(0), int_(0)])))  # seven
+        self.assertIsNone(_parse_claim(_claim_link(base + [int_(2)])))  # not a mode
+        self.assertIsNone(_parse_claim(_claim_link(base + [bytes_(b"0")])))  # not an int
+
+    def test_parse_header_rules(self):
+        """The data is exactly a non-negative Int then the claims list."""
+        from astreum.consensus.transaction.storage.payment import _parse_header
+
+        claims = link(int_(1), NIL)
+
+        parsed = _parse_header(_claim_link([int_(5), claims]), self.node, self.block)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed[0], 5)
+        self.assertEqual(parsed[1].hash(), claims.hash())
+
+        # A one-item and a three-item header fail.
+        self.assertIsNone(_parse_header(_claim_link([int_(5)]), self.node, self.block))
+        self.assertIsNone(
+            _parse_header(_claim_link([int_(5), claims, int_(0)]), self.node, self.block)
+        )
+        # A negative or non-int prepayment fails.
+        self.assertIsNone(_parse_header(_claim_link([int_(-1), claims]), self.node, self.block))
+        self.assertIsNone(_parse_header(_claim_link([bytes_(b"x"), claims]), self.node, self.block))
+        # The claims list alone has no prepay item.
+        self.assertIsNone(_parse_header(claims, self.node, self.block))
 
     def test_proof_for_another_slot_fails(self):
         """The expr is in the record but not at the challenged index."""
@@ -553,8 +625,8 @@ class TestStoragePayment(unittest.TestCase):
         sender_pk, _ = seed_sender_account(self.block, balance=1_000_000)
         list_id = os.urandom(32)
         record, slots = self._seed_storage_record(list_id, last_payment_winner=sender_pk)
-        storage_id, _, proof, nonce, lane = self._valid_claim(record, slots, list_id)
-        forged = (storage_id, encode_expr_to_bytes(bytes_(b"not in the record")), proof, nonce, lane)
+        storage_id, _, proof, nonce, lane, mode = self._valid_claim(record, slots, list_id)
+        forged = (storage_id, encode_expr_to_bytes(bytes_(b"not in the record")), proof, nonce, lane, mode)
         self._submit_claims(sender_pk, [forged])
         self.assertEqual(self._status(), STATUS_FAILED)
 
@@ -562,15 +634,15 @@ class TestStoragePayment(unittest.TestCase):
         sender_pk, _ = seed_sender_account(self.block, balance=1_000_000)
         list_id = os.urandom(32)
         record, slots = self._seed_storage_record(list_id, last_payment_winner=sender_pk)
-        storage_id, _, proof, nonce, lane = self._valid_claim(record, slots, list_id)
-        self._submit_claims(sender_pk, [(storage_id, b"\xff\xff\xff", proof, nonce, lane)])
+        storage_id, _, proof, nonce, lane, mode = self._valid_claim(record, slots, list_id)
+        self._submit_claims(sender_pk, [(storage_id, b"\xff\xff\xff", proof, nonce, lane, mode)])
         self.assertEqual(self._status(), STATUS_FAILED)
 
     def test_altered_proof_fails(self):
         sender_pk, _ = seed_sender_account(self.block, balance=1_000_000)
         list_id = os.urandom(32)
         record, slots = self._seed_storage_record(list_id, last_payment_winner=sender_pk)
-        storage_id, slot_bytes, proof, nonce, lane = self._valid_claim(record, slots, list_id)
+        storage_id, slot_bytes, proof, nonce, lane, mode = self._valid_claim(record, slots, list_id)
         self.assertTrue(proof)
         for bad_proof in (
             [bytes(32)] + proof[1:],
@@ -579,7 +651,7 @@ class TestStoragePayment(unittest.TestCase):
             list(reversed(proof)) if len(proof) > 1 and proof != list(reversed(proof)) else proof[:-1],
         ):
             with self.subTest(len=len(bad_proof)):
-                self._submit_claims(sender_pk, [(storage_id, slot_bytes, bad_proof, nonce, lane)])
+                self._submit_claims(sender_pk, [(storage_id, slot_bytes, bad_proof, nonce, lane, mode)])
                 self.assertEqual(self._status(), STATUS_FAILED)
 
     def test_proof_from_another_record_fails(self):
@@ -588,8 +660,8 @@ class TestStoragePayment(unittest.TestCase):
         record_a, slots_a = self._seed_storage_record(id_a, last_payment_winner=sender_pk)
         record_b, slots_b = self._seed_storage_record(id_b, last_payment_winner=sender_pk)
         # A valid claim on A, presented against B
-        _, slot_bytes, proof, nonce, lane = self._valid_claim(record_a, slots_a, id_a)
-        self._submit_claims(sender_pk, [(id_b, slot_bytes, proof, nonce, lane)])
+        _, slot_bytes, proof, nonce, lane, mode = self._valid_claim(record_a, slots_a, id_a)
+        self._submit_claims(sender_pk, [(id_b, slot_bytes, proof, nonce, lane, mode)])
         self.assertEqual(self._status(), STATUS_FAILED)
 
     def test_wrong_new_count_fails(self):
@@ -682,6 +754,7 @@ class TestStoragePayment(unittest.TestCase):
             storage_id,
             encode_expr_to_bytes(slot_expr),
             generate_merkle_tree_proof(tree, index),
+            0,
             0,
             0,
         )
@@ -890,12 +963,12 @@ class TestStoragePayment(unittest.TestCase):
 
         claim = _claim_for(os.urandom(32), _slots(), 0)
         for lane in (0, 1):
-            parsed = _parse_claim(_build_claim_expr((*claim[:4], lane)))
+            parsed = _parse_claim(_build_claim_expr((*claim[:4], lane, 0)))
             self.assertIsNotNone(parsed, lane)
             self.assertEqual(parsed[4], lane)
         for lane in (2, 255):
-            self.assertIsNone(_parse_claim(_build_claim_expr((*claim[:4], lane))), lane)
-        storage_id, slot_bytes, proof, nonce, _ = claim
+            self.assertIsNone(_parse_claim(_build_claim_expr((*claim[:4], lane, 0))), lane)
+        storage_id, slot_bytes, proof, nonce, _, _mode = claim
         no_lane = link(
             bytes_(storage_id),
             link(bytes_(slot_bytes), link(bytes_list_to_expr(proof), link(int_(nonce), NIL))),
@@ -907,7 +980,7 @@ class TestStoragePayment(unittest.TestCase):
         list_id = os.urandom(32)
         record, slots = self._seed_storage_record(list_id, last_payment_winner=sender_pk)
         good = self._valid_claim(record, slots, list_id, lane=0)
-        self._submit_claims(sender_pk, [(*good[:4], 2)])
+        self._submit_claims(sender_pk, [(*good[:4], 2, 0)])
         self.assertEqual(self._status(), STATUS_FAILED)
         self.assertEqual(self._record_in_trie(list_id).lanes[0].height, 0)
 
@@ -1081,7 +1154,7 @@ class TestStoragePayment(unittest.TestCase):
 
     def test_new_sender_invalid_claim_is_rejected(self):
         pk = _new_key()
-        claim = (os.urandom(32), encode_expr_to_bytes(int_(1)), [], 0, 0)
+        claim = (os.urandom(32), encode_expr_to_bytes(int_(1)), [], 0, 0, 0)
         before = self._state()
         with self.assertRaisesRegex(ValueError, "new sender claim failed"):
             self._submit_claims(pk, [claim])

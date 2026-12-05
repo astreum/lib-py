@@ -2,15 +2,17 @@ from __future__ import annotations
 
 import sys
 import time
+from fractions import Fraction
 from typing import TYPE_CHECKING, Callable
 
 from blake3 import blake3
 
 from astreum.consensus.block.rate import (
     calculate_discount_rate,
-    calculate_quote_rate,
+    calculate_rate_fraction,
     storage_fee,
 )
+from astreum.consensus.block.previous import get_previous_block
 from astreum.consensus.block.base_fee import estimate_transaction_base_fee
 from astreum.consensus.constants import (
     PROVIDERS_PER_RECORD,
@@ -18,6 +20,12 @@ from astreum.consensus.constants import (
     TREASURY_ADDRESS,
 )
 from astreum.consensus.transaction.treasury.loans import load_user_loans
+from astreum.consensus.transaction.treasury.record import LoanType, load_user_record
+from astreum.consensus.transaction.treasury.utils import (
+    buyout_price,
+    insurance_interval_fee,
+)
+from astreum.consensus.transaction.apply import _claim_loan_terms
 from astreum.consensus.transaction import create_transaction
 from astreum.consensus.transaction.code import TransactionCode
 from astreum.consensus.transaction.storage.model import StorageRecord, storage_record_from_storage
@@ -27,7 +35,6 @@ from astreum.consensus.transaction.storage.payment import (
     _leading_zero_bits,
     challenge_index as _challenge_index,
 )
-from astreum.crypto.bloom_search import ERA_SIZE
 from astreum.crypto.merkle import create_merkle_tree, generate_merkle_tree_proof
 from astreum.expression import Expr, NIL, int_, bytes_, link, ZERO32
 from astreum.expression.helpers import bytes_list_to_expr
@@ -67,6 +74,7 @@ from astreum.storage.workers.claim_schedule import (
     r_you_per_block,
 )
 from astreum.storage.workers.profitability import (
+    build_loan_book,
     profitability_snapshot,
     update_blocks_per_day,
 )
@@ -75,11 +83,12 @@ if TYPE_CHECKING:
     from astreum.node import Node
 
 
-# A claim: (storage_id, slot_expr_bytes, proof, nonce, lane).
-Claim = tuple[bytes, bytes, list[bytes], int, int]
+# A claim: (storage_id, slot_expr_bytes, proof, nonce, lane, mode).
+Claim = tuple[bytes, bytes, list[bytes], int, int, int]
 
-# A claim with its payout: (storage_id, slot_expr_bytes, proof, nonce, lane, payout).
-Entry = tuple[bytes, bytes, list[bytes], int, int, int]
+# A claim with its payout:
+# (storage_id, slot_expr_bytes, proof, nonce, lane, mode, payout).
+Entry = tuple[bytes, bytes, list[bytes], int, int, int, int]
 
 # A claim tx is cut at about this many bytes, well under one STORAGE_FOUND page
 # (PAGE_ENTRY_BUDGET), so a peer can fetch it in one response.
@@ -172,7 +181,7 @@ def _build_claims(
         should_stop: Returns True to stop the PoW.
 
     Returns:
-        ``(storage_id, slot_bytes, proof, nonce, lane, payout)`` entries.
+        ``(storage_id, slot_bytes, proof, nonce, lane, mode, payout)`` entries.
     """
     blobs = get_records_from_cold_storage(node, [plan[0] for plan in plans]) if plans else {}
 
@@ -218,7 +227,11 @@ def _build_claims(
         nonce = _find_nonce(node, prefix, choice.lane, choice.bits, max_nonces, should_stop)
         if nonce is not None:
             payout = record.new_size * (head.height - lane_state.height)
-            entries.append((storage_id, slot_bytes, proof, nonce, choice.lane, payout))
+            # The mode is a batch decision: _send_batch pays cash when the
+            # balance covers the fee and finances it when it does not.
+            entries.append(
+                (storage_id, slot_bytes, proof, nonce, choice.lane, 1, payout)
+            )
         time.sleep(0)
     return entries
 
@@ -247,23 +260,618 @@ def _chain_counter(node: Node, block=None) -> int:
         return 0
 
 
+# A counter reservation older than this many blocks is treated as lost and
+# released. It is a liveness bound, not a price: a transaction that has not
+# landed in this many blocks is resent with a fresh counter.
+COUNTER_RESERVATION_BLOCKS = 64
+
+
+def _reserve_counter(node: Node, height: int) -> int:
+    """Take the next unused transaction counter for this account.
+
+    Repays and claims share one key. A counter stays reserved until the
+    chain counter passes it, so a repay sent earlier in the same or a later
+    pass cannot collide with the claim that follows.
+
+    Args:
+        node: A Node instance with account access.
+        height: The block height at which the reservation is taken.
+
+    Returns:
+        The counter to sign the next transaction with.
+    """
+    chain = _chain_counter(node)
+    reserved = getattr(node, "storage_counter_reserved_at", None)
+    if reserved is None:
+        reserved = {}
+    outstanding = [
+        counter
+        for counter in getattr(node, "storage_outstanding_counters", None) or ()
+        if counter >= chain
+    ]
+    counter = max([chain] + [value + 1 for value in outstanding])
+    node.storage_outstanding_counters = outstanding + [counter]
+    reserved[counter] = height
+    node.storage_counter_reserved_at = reserved
+    return counter
+
+
+def _release_counter(node: Node, counter: int) -> None:
+    """Drop a reservation for a transaction that was never broadcast.
+
+    Args:
+        node: A Node instance holding the reservations.
+        counter: The counter to release.
+
+    Returns:
+        None.
+    """
+    reserved = getattr(node, "storage_counter_reserved_at", None)
+    if reserved is not None:
+        reserved.pop(counter, None)
+    outstanding = getattr(node, "storage_outstanding_counters", None)
+    if outstanding is None:
+        return
+    node.storage_outstanding_counters = [
+        value for value in outstanding if value != counter
+    ]
+
+
+def _prune_counters(node: Node, head) -> None:
+    """Release consumed and timed-out counter reservations.
+
+    A consumed counter is below the chain counter. A timed-out one has not
+    landed within ``COUNTER_RESERVATION_BLOCKS``; it is released so the
+    worker can reserve a reachable counter again.
+
+    Args:
+        node: A Node instance holding the reservations.
+        head: The latest block, whose height ages the reservations.
+
+    Returns:
+        None.
+    """
+    outstanding = getattr(node, "storage_outstanding_counters", None)
+    if not outstanding:
+        return
+    chain = _chain_counter(node)
+    reserved = getattr(node, "storage_counter_reserved_at", None) or {}
+    kept: list[int] = []
+    for counter in outstanding:
+        if counter < chain:
+            reserved.pop(counter, None)
+            continue
+        sent_at = reserved.get(counter)
+        if sent_at is not None and head.height - sent_at >= COUNTER_RESERVATION_BLOCKS:
+            reserved.pop(counter, None)
+            continue
+        kept.append(counter)
+    node.storage_outstanding_counters = kept
+    node.storage_counter_reserved_at = reserved
+
+
+def _target_runway(node: Node) -> int | None:
+    """Return the measured target depth, or None before the first gap.
+
+    The target is the mean gap between included claims plus the measured
+    inclusion delay. Both are recomputed on every pass.
+
+    Args:
+        node: A Node instance with the measured claim gap.
+
+    Returns:
+        The target runway in blocks, or None.
+    """
+    gap = getattr(node, "storage_claim_gap", None)
+    if gap is None:
+        return None
+    delay = getattr(node, "storage_claim_inclusion_delay", 0) or 0
+    return gap + max(0, delay)
+
+
+def _prepay_blocks(node: Node, block) -> int:
+    """Return the prepayment depth for a new claim header.
+
+    The depth is the target runway clamped to ``floor(1 / (2 * rate))``.
+    The clamp keeps ``prepaid_service <= C`` for a fully financed claim.
+    Before the first gap is measured, or when the rate is zero, the depth
+    is 0.
+
+    Args:
+        node: A Node instance with the measured target runway.
+        block: The block whose rate prices the clamp.
+
+    Returns:
+        The non-negative prepayment in blocks.
+    """
+    target = _target_runway(node)
+    if not target or target <= 0:
+        return 0
+    try:
+        rate = calculate_rate_fraction(block)
+    except Exception:
+        return 0
+    if rate <= 0:
+        return 0
+    # One block below the half-wall boundary: the integer ceiling can push
+    # the prepaid service past the fee at the boundary itself. This is a
+    # conservative heuristic; the chain's ``prepaid_service <= C`` guard is
+    # authoritative.
+    limit = max(0, rate.denominator // (2 * rate.numerator) - 1)
+    return max(0, min(target, limit))
+
+
+def _expected_life_blocks(node: Node) -> int | None:
+    """Return the measured lane lifetime, or None before the first loss.
+
+    The lifetime is the mean blocks a lost lane was held. Open lanes add
+    blocks held but no loss, so the ratio is a censored mean.
+
+    Args:
+        node: A Node instance with the measured lane exposure.
+
+    Returns:
+        The mean lifetime in blocks, or None when no lane has been lost.
+    """
+    losses = getattr(node, "storage_lane_losses", 0) or 0
+    held = getattr(node, "storage_lane_blocks_held", 0) or 0
+    if losses <= 0:
+        return None
+    return held // losses
+
+
+def _loan_premium(node: Node, block, principal: int) -> int:
+    """Return the per-block insurance premium for a would-be claim loan.
+
+    A failed read prices the premium at zero. The payment and the close
+    price dominate the comparison, so a missing premium does not hide the
+    larger cost.
+
+    Args:
+        node: A Node instance with the storage account.
+        block: The block whose statistics and treasury record price it.
+        principal: The loan principal.
+
+    Returns:
+        The per-block premium, or 0 when it cannot be measured.
+    """
+    try:
+        treasury = block.accounts.get_account(TREASURY_ADDRESS, node)
+        if treasury is None:
+            return 0
+        record = load_user_record(
+            node,
+            treasury.data,
+            node.storage_public_key_bytes,
+            contact=block.contact,
+        )
+        loaned = record.loaned if record is not None else 0
+        defaulted = record.defaulted if record is not None else 0
+        fee = insurance_interval_fee(
+            principal=principal,
+            loaned=loaned,
+            defaulted=defaulted,
+            block=block,
+        )
+        return fee or 0
+    except Exception:
+        return 0
+
+
+# Policy: the most rate points the estimate fits. The horizon is measured, so
+# a long life is subsampled to this many points.
+POLICY_RATE_SAMPLES = 64
+
+
+def estimate_rate(
+    node: Node,
+    head,
+    horizon: int,
+    samples: int = POLICY_RATE_SAMPLES,
+) -> dict | None:
+    """Estimate the rate trend over the measured lane life.
+
+    The horizon is the measured mean lane life in blocks. The function
+    walks the horizon, reads each block's rate, and fits a line to the
+    points. The slope is the rate derivative; the line at the end of the
+    horizon is the projected rate.
+
+    Args:
+        node: A Node instance for loading the previous blocks.
+        head: The block to start the walk from.
+        horizon: The measured mean lane life, in blocks.
+        samples: The most points the fit uses.
+
+    Returns:
+        A dict with ``samples``, ``mean_rate``, ``derivative`` and
+        ``projected_rate``, or None when no block in the walk had a
+        positive rate.
+    """
+    horizon = max(0, int(horizon))
+    if horizon <= 0:
+        return None
+    cached = getattr(node, "storage_rate_estimate", None)
+    if (
+        cached is not None
+        and cached[0] is head
+        and cached[1] == horizon
+        and cached[2] == samples
+    ):
+        return cached[3]
+    points: list[tuple[int, Fraction]] = []
+    block = head
+    for _ in range(horizon + 1):
+        try:
+            rate = calculate_rate_fraction(block)
+        except Exception:
+            break
+        if rate is None or rate <= 0:
+            break
+        points.append((int(block.height), rate))
+        block = get_previous_block(node, block)
+        if block is None:
+            break
+    if not points:
+        return None
+    step = max(1, len(points) // max(1, samples))
+    points = points[::step]
+    count = len(points)
+    mean_height = Fraction(sum(height for height, _ in points), count)
+    mean_rate = sum((rate for _, rate in points), Fraction(0)) / count
+    denominator = sum(
+        (Fraction(height) - mean_height) ** 2 for height, _ in points
+    )
+    if denominator == 0:
+        derivative = Fraction(0)
+    else:
+        derivative = sum(
+            (Fraction(height) - mean_height) * (rate - mean_rate)
+            for height, rate in points
+        ) / denominator
+    projected_rate = mean_rate + derivative * (
+        Fraction(int(head.height) + horizon) - mean_height
+    )
+    result = {
+        "samples": count,
+        "mean_rate": mean_rate,
+        "derivative": derivative,
+        "projected_rate": projected_rate,
+    }
+    node.storage_rate_estimate = (head, horizon, samples, result)
+    return result
+
+
+def _loan_is_cheaper(node: Node, block, claim_fee: int) -> bool:
+    """Return True when the expected loan costs less than cash.
+
+    Cash costs ``claim_fee`` once. The loan costs
+    ``payment_per_block + premium`` for every block of the measured lane
+    life, then the close price at the estimated rate:
+
+    ``(payment + premium) * expected_life + close_price < claim_fee``
+
+    The estimated rate is the rate projected by the recent trend over the
+    measured life. With a flat rate the close price is about the principal,
+    so the loan is not cheaper. The chain never projects the rate; the
+    projection is the slope of blocks that already exist.
+
+    Args:
+        node: A Node instance with the measured life.
+        block: The block whose rate prices the loan and the close.
+        claim_fee: The batch's storage fee, the cash cost.
+
+    Returns:
+        True when the expected loan costs less than cash.
+    """
+    expected_life = _expected_life_blocks(node)
+    if expected_life is None or expected_life <= 0:
+        return False
+    try:
+        rate = calculate_rate_fraction(block)
+    except Exception:
+        return False
+    if rate <= 0:
+        return False
+    estimate = estimate_rate(node, block, expected_life)
+    if estimate is None:
+        return False
+    projected_rate = estimate["projected_rate"]
+    if projected_rate <= 0:
+        return False
+    prepay_blocks = _prepay_blocks(node, block)
+    terms = _claim_loan_terms(
+        financed_total=claim_fee,
+        rate=rate,
+        prepay_blocks=prepay_blocks,
+        claim_fee=claim_fee,
+    )
+    if terms is None:
+        return False
+    principal, payment = terms
+    close_price = buyout_price(payment, projected_rate)
+    if close_price is None:
+        return False
+    premium = _loan_premium(node, block, principal)
+    return (payment + premium) * expected_life + close_price < claim_fee
+
+
+def _repay_tx(node: Node, loan_id: bytes, amount: int, counter: int):
+    """Build and sign one TREASURY_REPAY transaction.
+
+    Args:
+        node: A Node instance with the signing key and chain ID.
+        loan_id: The 32-byte key of the loan to repay.
+        amount: The repayment, a whole number of ``payment_amount``.
+        counter: The transaction counter.
+
+    Returns:
+        The signed transaction.
+    """
+    return create_transaction(
+        chain_id=node.config.chain_id,
+        sender=node.storage_public_key_bytes,
+        counter=counter,
+        recipient=TREASURY_ADDRESS,
+        code=TransactionCode.TREASURY_REPAY,
+        amount=amount,
+        base_fee=node.storage_claim_bid,
+        loan_transaction_id=loan_id,
+        secret_key=node.storage_secret_key,
+    )
+
+
+def _repay_cost(node: Node, tx) -> int:
+    """Return what one repay transaction costs to send.
+
+    Args:
+        node: A Node instance carrying the bid.
+        tx: The signed repay transaction.
+
+    Returns:
+        The bid, the transaction storage fee and the receipt fee.
+    """
+    return (
+        node.storage_claim_bid
+        + storage_fee(_tree_bytes(tx.expr()))
+        + storage_fee(_RECEIPT_OVERHEAD_BYTES)
+    )
+
+
+def _repay_blocks(cost: int, service: int) -> int:
+    """Return the blocks a repay must buy to cover its own transaction cost.
+
+    Args:
+        cost: The transaction cost.
+        service: The per-block payment plus premium.
+
+    Returns:
+        The block count, or 0 when the service is not positive.
+    """
+    if service <= 0:
+        return 0
+    return (cost + service - 1) // service
+
+
+def _send_repays(
+    node: Node,
+    head,
+    loans: list,
+    balance: int,
+    book: dict,
+) -> int:
+    """Send one repay per open loan when autopay is on and the runway is low.
+
+    A repay is sent only when the worst runway is below half the target.
+    Loans are repaid most overdue first, each up to the target, in whole
+    ``payment_amount`` units. The total spend, including the premium, is
+    capped by the balance.
+
+    Args:
+        node: A Node instance with the settings and signing key.
+        head: The latest block. Its height prices the runway.
+        loans: ``(loan_id, TreasuryLoanRecord)`` pairs for the account.
+        balance: The storage account's balance, measured on chain.
+        book: The loan book built for this pass.
+
+    Returns:
+        The number of repays sent.
+    """
+    if not getattr(node.config, "storage_loan_autopay", False):
+        return 0
+    _prune_counters(node, head)
+    chain = _chain_counter(node)
+    if any(
+        counter >= chain
+        for counter in getattr(node, "storage_outstanding_counters", None) or ()
+    ):
+        return 0
+    target = book.get("target_runway")
+    worst = book.get("worst_runway")
+    if target is None or worst is None or worst * 2 >= target:
+        return 0
+    open_loans = sorted(
+        (
+            (loan_id, loan)
+            for loan_id, loan in loans
+            if loan.loan_type == LoanType.CLAIM_COST
+            and loan.paid_until_block > 0
+        ),
+        key=lambda item: item[1].paid_until_block,
+    )
+    from astreum.consensus.transaction.send import send_transaction
+
+    remaining = balance
+    sent = 0
+    for loan_id, loan in open_loans:
+        payment = loan.payment_amount
+        premium = loan.insurance_interval_fee or 0
+        service = payment + premium
+        if payment <= 0 or service <= 0:
+            continue
+        runway = loan.paid_until_block - head.height
+        if runway >= target:
+            continue
+        cost = _repay_cost(node, _repay_tx(node, loan_id, payment, 0))
+        minimum = _repay_blocks(cost, service)
+        blocks = max(minimum, target - runway, 1)
+        blocks = min(blocks, max(0, remaining - cost) // service)
+        if blocks <= 0 or blocks < minimum:
+            node.logger.info(
+                "Claim worker: cannot fund a worthwhile repay for loan %s "
+                "(balance %d, minimum %d blocks)",
+                loan_id.hex(),
+                remaining,
+                minimum,
+            )
+            continue
+        amount = blocks * payment
+        counter = _reserve_counter(node, head.height)
+        try:
+            send_transaction(node, _repay_tx(node, loan_id, amount, counter))
+        except Exception as exc:
+            _release_counter(node, counter)
+            node.logger.exception("Claim worker: repay failed: %s", exc)
+            continue
+        remaining -= cost + blocks * service
+        sent += 1
+        node.logger.info(
+            "Claim worker: repaid %d block(s) of loan %s (amount %d, runway %d)",
+            blocks,
+            loan_id.hex(),
+            amount,
+            runway,
+        )
+    return sent
+
+
+def _close_tx(node: Node, loan_id: bytes, amount: int, counter: int):
+    """Build and sign one TREASURY_CLOSE transaction.
+
+    Args:
+        node: A Node instance with the signing key and chain ID.
+        loan_id: The 32-byte key of the loan to close.
+        amount: The close price to transfer; the handler refunds any excess.
+        counter: The transaction counter.
+
+    Returns:
+        The signed transaction.
+    """
+    return create_transaction(
+        chain_id=node.config.chain_id,
+        sender=node.storage_public_key_bytes,
+        counter=counter,
+        recipient=TREASURY_ADDRESS,
+        code=TransactionCode.TREASURY_CLOSE,
+        amount=amount,
+        base_fee=node.storage_claim_bid,
+        loan_transaction_id=loan_id,
+        secret_key=node.storage_secret_key,
+    )
+
+
+def _close_cost(node: Node, tx) -> int:
+    """Return what one close transaction costs to send.
+
+    Args:
+        node: A Node instance carrying the bid.
+        tx: The signed close transaction.
+
+    Returns:
+        The bid, the transaction storage fee and the receipt fee.
+    """
+    return (
+        node.storage_claim_bid
+        + storage_fee(_tree_bytes(tx.expr()))
+        + storage_fee(_RECEIPT_OVERHEAD_BYTES)
+    )
+
+
+def _send_closes(node: Node, head, balance: int, book: dict) -> int:
+    """Close the loan whose expected service most exceeds its close price.
+
+    A close is sent only when autopay is on, the loan book marked the loan
+    for closing, and the balance covers the price and the transaction cost.
+    One close goes out per pass; the next pass reloads the book, so a close
+    that the chain rejects costs one transaction and is retried with the new
+    price.
+
+    Args:
+        node: A Node instance with the settings and signing key.
+        head: The latest block. Its height prices the close.
+        balance: The storage account's balance, measured on chain.
+        book: The loan book built for this pass.
+
+    Returns:
+        The amount spent on the close, including the transaction cost, or 0
+        when no close was sent.
+    """
+    if not getattr(node.config, "storage_loan_autopay", False):
+        return 0
+    _prune_counters(node, head)
+    chain = _chain_counter(node)
+    if any(
+        counter >= chain
+        for counter in getattr(node, "storage_outstanding_counters", None) or ()
+    ):
+        return 0
+    rows = [
+        row
+        for row in book.get("rows", ())
+        if row.get("close") and row.get("close_price")
+    ]
+    if not rows:
+        return 0
+    rows.sort(key=lambda row: row.get("close_break_even") or 0)
+    from astreum.consensus.transaction.send import send_transaction
+
+    for row in rows:
+        price = row["close_price"]
+        cost = _close_cost(node, _close_tx(node, row["loan_id"], price, 0))
+        if price + cost > balance:
+            node.logger.info(
+                "Claim worker: cannot fund close for loan %s "
+                "(balance %d, price %d, cost %d)",
+                row["loan_id"].hex(),
+                balance,
+                price,
+                cost,
+            )
+            continue
+        counter = _reserve_counter(node, head.height)
+        try:
+            send_transaction(
+                node, _close_tx(node, row["loan_id"], price, counter)
+            )
+        except Exception as exc:
+            _release_counter(node, counter)
+            node.logger.exception("Claim worker: close failed: %s", exc)
+            continue
+        node.logger.info(
+            "Claim worker: closed loan %s (price %d)",
+            row["loan_id"].hex(),
+            price,
+        )
+        return price + cost
+    return 0
+
+
 def _claim_expr(claim: Claim) -> Expr:
     """Convert a Claim tuple to an S-expression.
 
     Args:
-        claim: A (storage_id, slot_bytes, proof, nonce, lane) tuple.
+        claim: A (storage_id, slot_bytes, proof, nonce, lane, mode) tuple.
 
     Returns:
         An Expr representing the claim.
     """
-    storage_id, slot_bytes, proof, nonce, lane = claim
+    storage_id, slot_bytes, proof, nonce, lane, mode = claim
     return link(
         bytes_(storage_id),
         link(
             bytes_(slot_bytes),
             link(
                 bytes_list_to_expr(proof),
-                link(int_(nonce), link(int_(lane), NIL)),
+                link(int_(nonce), link(int_(lane), link(int_(mode), NIL))),
             ),
         ),
     )
@@ -301,7 +909,7 @@ def _tree_bytes(expr: Expr) -> int:
 def _split_claims(entries: list[tuple]) -> list[list[tuple]]:
     """Group claim entries greedily into transactions of about ``MAX_CLAIM_TX_BYTES``.
 
-    Each entry is ``(*claim, payout)``, six items. A claim bigger than the limit on its
+    Each entry is ``(*claim, payout)``, seven items. A claim bigger than the limit on its
     own gets a transaction of its own.
 
     Args:
@@ -314,7 +922,7 @@ def _split_claims(entries: list[tuple]) -> list[list[tuple]]:
     current: list[tuple] = []
     size = 0
     for entry in entries:
-        entry_size = _tree_bytes(_claim_expr(entry[:5]))
+        entry_size = _tree_bytes(_claim_expr(entry[:6]))
         if current and size + entry_size > MAX_CLAIM_TX_BYTES:
             groups.append(current)
             current, size = [], 0
@@ -331,6 +939,7 @@ def _build_multi_claim_tx(
     secret_key,
     counter: int,
     base_fee: int,
+    prepay_blocks: int = 0,
 ) -> object:
     """Build a signed STORAGE_PAYMENT transaction with the given claims.
 
@@ -340,6 +949,9 @@ def _build_multi_claim_tx(
         secret_key: The signing key.
         counter: The transaction counter.
         base_fee: The bid to carry and pay.
+        prepay_blocks: The service paid ahead, in blocks. The worker sends
+            the measured target runway, clamped to keep the prepayment under
+            the claim's storage fee.
 
     Returns:
         The signed transaction object.
@@ -356,9 +968,22 @@ def _build_multi_claim_tx(
         code=TransactionCode.STORAGE_PAYMENT,
         amount=0,
         base_fee=base_fee,
-        data=claims_expr,
+        data=link(int_(prepay_blocks), link(claims_expr, NIL)),
         secret_key=secret_key,
     )
+
+
+def _with_mode(entries: list[Entry], mode: int) -> list[Entry]:
+    """Return the entries with their payment mode set.
+
+    Args:
+        entries: The claim entries with their payouts.
+        mode: The payment mode: 0 finances the fee, 1 pays cash.
+
+    Returns:
+        The same entries with the mode replaced.
+    """
+    return [(*entry[:5], mode, entry[6]) for entry in entries]
 
 
 def _send_batch(
@@ -366,20 +991,29 @@ def _send_batch(
     head,
     entries: list[Entry],
     counter: int | None,
+    balance: int,
 ) -> tuple[InFlight | None, int]:
     """Build one claim transaction and send it when it pays.
 
-    The batch goes out as soon as it has entries: the per-lane gate in
-    ``_claim_step`` already dropped lanes whose rent cannot service their
+    The batch goes out only when its summed payout exceeds the bid, the
+    transaction storage fee and the receipt storage fee. The per-lane gate
+    in ``_claim_step`` already dropped lanes whose payout cannot service their
     loan. The send height, and the counter when ``counter`` is None, come
     from ``node.latest_block`` at the send, not from ``head``, because the
     PoW can take many blocks.
+
+    Cash is cheaper than a loan at one rate, so the batch pays its fee in
+    cash when the account balance covers it. When the balance is short, the
+    whole batch finances its fee as one loan and prepays the measured
+    runway. The mode is one batch decision because a transaction has one
+    loan.
 
     Args:
         node: A Node instance for sending transactions.
         head: The latest block when the pass began, used for the payout.
         entries: The claim entries with their payouts.
         counter: The transaction counter, or None to read it at the send height.
+        balance: The storage account balance at the head, in units.
 
     Returns:
         The in-flight record, or None if the batch is not worth sending or the
@@ -390,36 +1024,73 @@ def _send_batch(
     tx_bytes = 0
     try:
         sent = node.latest_block or head
+        _prune_counters(node, sent)
         if counter is None:
-            counter = _chain_counter(node, sent)
+            counter = _reserve_counter(node, sent.height)
+        # Measure the cash build first: the mode is one small integer either
+        # way, so its encoded size is the same as the financed build.
+        cash_entries = _with_mode(entries, 1)
         tx = _build_multi_claim_tx(
             node,
-            [entry[:5] for entry in entries],
+            [entry[:6] for entry in cash_entries],
             node.storage_secret_key,
             counter,
             node.storage_claim_bid,
+            prepay_blocks=0,
         )
         tx_bytes = _tree_bytes(tx.expr())
+        cash_share = storage_fee(tx_bytes) + storage_fee(_RECEIPT_OVERHEAD_BYTES)
+        financed = balance < cash_share
+        reason = "balance"
+        if not financed and _loan_is_cheaper(node, sent, cash_share):
+            financed = True
+            reason = "expected rate"
+        if financed:
+            entries = _with_mode(entries, 0)
+            tx = _build_multi_claim_tx(
+                node,
+                [entry[:6] for entry in entries],
+                node.storage_secret_key,
+                counter,
+                node.storage_claim_bid,
+                prepay_blocks=_prepay_blocks(node, sent),
+            )
+            tx_bytes = _tree_bytes(tx.expr())
+        else:
+            entries = cash_entries
         cost = (
             node.storage_claim_bid
             + storage_fee(tx_bytes)
             + storage_fee(_RECEIPT_OVERHEAD_BYTES)
         )
-        total_payout = sum(entry[5] for entry in entries)
+        total_payout = sum(entry[6] for entry in entries)
+        if total_payout <= cost:
+            _release_counter(node, counter)
+            node.logger.info(
+                "Claim worker: batch payout %d does not exceed cost %d; "
+                "dropping %d claim(s)",
+                total_payout,
+                cost,
+                len(entries),
+            )
+            return None, tx_bytes
         from astreum.consensus.transaction.send import send_transaction
         tx_hash = tx.hash or tx.expr().hash()
         send_transaction(node, tx)
         node.logger.info(
-            "Claim worker: submitted %d claim(s) in tx %s (payout %d, cost %d)",
+            "Claim worker: submitted %d claim(s) in tx %s (payout %d, cost %d, %s)",
             len(entries),
             tx_hash.hex(),
             total_payout,
             cost,
+            f"financed ({reason})" if financed else "cash",
         )
         return InFlight(
             counter, sent.height, entries, tx_bytes=tx_bytes, tx_hash=tx_hash
         ), tx_bytes
     except Exception as exc:
+        if counter is not None:
+            _release_counter(node, counter)
         node.logger.exception("Claim worker: failed to submit claims: %s", exc)
         return None, tx_bytes
 
@@ -477,9 +1148,13 @@ def _claim_step(
     band = node.storage_claim_band
     interval = fair_interval(head)
     retry = head.height + (interval or 1)
-    quote = calculate_quote_rate(head)
+    try:
+        calculate_discount_rate(head, node)
+    except Exception:
+        pass
+    rate = calculate_rate_fraction(head)
     cost = claim_cost(node.storage_claim_bid, bytes_per_claim, band)
-    service = claim_service(cost, quote)
+    service = claim_service(cost, rate)
     records: list[tuple[bytes, StorageRecord]] = []
     lost: set[bytes] = set()
     for storage_id in ids:
@@ -524,7 +1199,7 @@ def _claim_step(
                 node.storage_profit_records.pop(storage_id, None)
         records.append((storage_id, record))
 
-    # Scarce proofs go to the lane that contributes the most net: rent per
+    # Scarce proofs go to the lane that contributes the most net: payout per
     # block times the blocks it has accrued. The sort is stable on ties.
     records.sort(
         key=lambda item: item[1].new_size * (head.height - _lane_base_height(item[1], me)),
@@ -579,7 +1254,7 @@ def _claim_step(
             queue_push(queue, storage_id, due)
         elif record.new_size <= service:
             node.logger.debug(
-                "Claim worker: %s rent %d does not cover loan service %d; waiting",
+                "Claim worker: %s payout %d does not cover loan service %d; waiting",
                 storage_id.hex(),
                 record.new_size,
                 service,
@@ -705,41 +1380,6 @@ def claim_storage(node: Node) -> None:
                         "Claim worker: balance read failed", exc_info=True
                     )
 
-            try:
-                publish_fair = fair_interval(head)
-                if publish_fair is not None:
-                    publish_fair = max(1, publish_fair)
-                ranks: dict[bytes, int] = {}
-                route = getattr(node, "peer_route", None)
-                if route is not None:
-                    for storage_id, record in node.storage_profit_records.items():
-                        if record[3]:
-                            ranks[storage_id] = route.count_nearer(
-                                storage_id,
-                                node.storage_public_key_bytes,
-                                PROVIDERS_PER_RECORD,
-                            )
-                node.storage_profitability = profitability_snapshot(
-                    records=node.storage_profit_records,
-                    ranks=ranks,
-                    losses=(node.storage_lane_losses, node.storage_lane_blocks_held),
-                    loans=loans,
-                    balance=balance,
-                    head=head,
-                    quote=calculate_quote_rate(head),
-                    target_return=node.config.storage_target_return,
-                    blocks_per_day=(
-                        node.storage_blocks_per_day or DEFAULT_BLOCKS_PER_DAY
-                    ),
-                    proofs_budget=pow_budget(
-                        node.storage_claim_hash_rate, publish_fair, max(1, len(held))
-                    ),
-                )
-            except Exception:
-                node.logger.debug(
-                    "Claim worker: profitability snapshot failed", exc_info=True
-                )
-
             band = node.storage_claim_band
             while node.new_record_ids:
                 queue_add(queue, node.new_record_ids.popleft(), head.height)
@@ -774,6 +1414,16 @@ def claim_storage(node: Node) -> None:
                     )
                     node.storage_claim_inclusion_delay = delay
                     node.storage_claim_band = band
+                    last_claim = getattr(node, "storage_last_claim_height", None)
+                    if last_claim is not None:
+                        gap = max(0, included_height - last_claim)
+                        count = getattr(node, "storage_claim_gap_count", 0) or 0
+                        mean = getattr(node, "storage_claim_gap", 0) or 0
+                        node.storage_claim_gap = (
+                            mean * count + gap
+                        ) // (count + 1)
+                        node.storage_claim_gap_count = count + 1
+                    node.storage_last_claim_height = included_height
                     for entry in in_flight.entries:
                         refresh.append(entry[0])
                     in_flight = None
@@ -782,7 +1432,7 @@ def claim_storage(node: Node) -> None:
                     node.storage_claim_band = band
                     lost = in_flight
                     in_flight, tx_bytes = _send_batch(
-                        node, head, lost.entries, lost.counter
+                        node, head, lost.entries, lost.counter, balance
                     )
                     if tx_bytes:
                         bytes_per_claim = tx_bytes // len(lost.entries)
@@ -792,9 +1442,62 @@ def claim_storage(node: Node) -> None:
                             queue_push(queue, entry[0], head.height + (fair or 1))
                     continue
 
+            losses = (node.storage_lane_losses, node.storage_lane_blocks_held)
+            try:
+                try:
+                    calculate_discount_rate(head, node)
+                except Exception:
+                    pass
+                rate = calculate_rate_fraction(head)
+                book = build_loan_book(
+                    loans=loans,
+                    head=head,
+                    rate=rate,
+                    losses=losses,
+                    target_runway=_target_runway(node),
+                )
+                node.storage_loan_book = book
+                publish_fair = fair_interval(head)
+                if publish_fair is not None:
+                    publish_fair = max(1, publish_fair)
+                ranks: dict[bytes, int] = {}
+                route = getattr(node, "peer_route", None)
+                if route is not None:
+                    for storage_id, record in node.storage_profit_records.items():
+                        if record[3]:
+                            ranks[storage_id] = route.count_nearer(
+                                storage_id,
+                                node.storage_public_key_bytes,
+                                PROVIDERS_PER_RECORD,
+                            )
+                node.storage_profitability = profitability_snapshot(
+                    records=node.storage_profit_records,
+                    ranks=ranks,
+                    losses=losses,
+                    loans=loans,
+                    balance=balance,
+                    head=head,
+                    rate=rate,
+                    target_return=node.config.storage_target_return,
+                    blocks_per_day=(
+                        node.storage_blocks_per_day or DEFAULT_BLOCKS_PER_DAY
+                    ),
+                    proofs_budget=pow_budget(
+                        node.storage_claim_hash_rate, publish_fair, max(1, len(held))
+                    ),
+                    loan_book=book,
+                )
+            except Exception:
+                node.logger.debug(
+                    "Claim worker: profitability snapshot failed", exc_info=True
+                )
+            else:
+                spent = _send_closes(node, head, balance, book)
+                _send_repays(node, head, loans, max(0, balance - spent), book)
+
             if fair is not None and need(len(held), fair) > capacity_min(capacity, head.height, fair):
                 try:
-                    discount_rate = calculate_discount_rate(head, node, range_blocks=ERA_SIZE)
+                    discount_rate = calculate_discount_rate(head, node)
                 except ValueError:
                     discount_rate = 0.0
                 cost = claim_cost(
@@ -835,7 +1538,7 @@ def claim_storage(node: Node) -> None:
             groups = _split_claims(entries)
             pending = [entry for group in groups[1:] for entry in group]
             in_flight, tx_bytes = _send_batch(
-                node, head, groups[0], None
+                node, head, groups[0], None, balance
             )
             if tx_bytes:
                 bytes_per_claim = tx_bytes // len(groups[0])

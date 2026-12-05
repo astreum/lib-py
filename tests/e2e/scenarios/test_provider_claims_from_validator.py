@@ -52,7 +52,6 @@ class TestProviderClaimsFromValidator(unittest.TestCase):
                 genesis,
                 is_storage_provider=True,
                 storage_secret_key=p_key,
-                storage_claim_min_profit=0,
             )
             nodes = {"validator": validator, "provider": provider}
 

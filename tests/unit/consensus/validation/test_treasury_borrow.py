@@ -23,7 +23,8 @@ HELPERS_DIR = Path(__file__).resolve().parent
 if str(HELPERS_DIR) not in sys.path:
     sys.path.insert(0, str(HELPERS_DIR))
 
-from astreum.consensus.block.rate import calculate_quote_rate
+from astreum.consensus.block.rate import calculate_rate_fraction
+from astreum.consensus.models.statistics import BlockStatistics
 from astreum.consensus.transaction import apply_transaction, create_transaction
 from astreum.consensus.transaction.code import TransactionCode
 from astreum.consensus.transaction.treasury.borrow import (
@@ -53,16 +54,16 @@ from _helpers import (
     store_tx,
 )
 
-# The return rate is r = 250_000 / 1_000_000 = 1/4; the discount rate is
-# lower than that, so expected values must come from the block itself.
+# The settlement rate is r = 250_000 / 1_000_000 = 1/4, the same weighted
+# pair the previous block stores.
 STAKE = 1_000_000
 CTF = 250_000
 
 
 def expected_payment(principal: int, block) -> int:
-    """Return the per-block payment for *principal* at *block*'s discount rate."""
-    quote = calculate_quote_rate(block)
-    return (principal * quote.numerator + quote.denominator - 1) // quote.denominator
+    """Return the per-block payment for *principal* at *block*'s rate."""
+    rate = calculate_rate_fraction(block)
+    return (principal * rate.numerator + rate.denominator - 1) // rate.denominator
 
 
 class TestTreasuryBorrow(unittest.TestCase):
@@ -160,6 +161,31 @@ class TestTreasuryBorrow(unittest.TestCase):
         # The discount rate is below one, so a one-unit principal still rounds
         # up to one unit of service.
         self.assertEqual(loan.payment_amount, 1)
+
+    def test_borrow_payment_is_the_principal_times_the_rate(self):
+        sender_pk, sender_key = seed_sender_account(self.block, balance=10_000_000)
+        principal = 2_000
+        record = TreasuryUserRecord(
+            balance=principal,
+            loans_root_hash=ZERO32,
+            total_interest_paid=0,
+        )
+        seed_treasury_account(
+            self.node, self.block,
+            treasury_balance=principal,
+            user_records={sender_pk: record},
+        )
+
+        tx = self._make_borrow_tx(sender_pk, sender_key, amount=principal)
+        tx_hash = store_tx(self.node, tx)
+        apply_transaction(self.node, self.block, tx_hash)
+        flush_pending(self.node, self.block)
+
+        self.assertEqual(self.block.receipts[-1].status, STATUS_SUCCESS)
+        _, loan = self._read_loan(sender_pk, tx_hash)
+        # ceil(2_000 * 1/4) = 500.
+        self.assertEqual(loan.payment_amount, 500)
+        self.assertEqual(loan.discounted_amount, principal)
 
     def test_paid_until_block_is_the_origination_height(self):
         self.block = make_block(self.node, self.prev_block, height=7)
@@ -300,20 +326,30 @@ class TestTreasuryBorrow(unittest.TestCase):
     # --- rate guards ---
 
     def test_per_block_payment_rejects_non_positive_inputs(self):
-        self.assertIsNone(_per_block_payment(principal=100, quote=Fraction(0)))
-        self.assertIsNone(_per_block_payment(principal=0, quote=Fraction(1, 20)))
+        self.assertIsNone(_per_block_payment(principal=100, rate=Fraction(0)))
+        self.assertIsNone(_per_block_payment(principal=0, rate=Fraction(1, 20)))
         self.assertEqual(
-            _per_block_payment(principal=100, quote=Fraction(1, 20)),
+            _per_block_payment(principal=100, rate=Fraction(1, 20)),
             5,
         )
 
-    def test_per_block_payment_reads_the_discount_rate_not_the_return_rate(self):
+    def test_per_block_payment_is_the_principal_times_the_rate(self):
+        # The fixture's weighted pair is 1/4.
+        rate = calculate_rate_fraction(self.block)
+        self.assertEqual(rate, Fraction(1, 4))
+        self.assertEqual(_per_block_payment(principal=2_000, rate=rate), 500)
+        # ceil(450 * 1/4) = ceil(112.5) = 113.
+        self.assertEqual(_per_block_payment(principal=450, rate=rate), 113)
+
+    def test_per_block_payment_reads_the_weighted_rate_not_the_all_time_rate(self):
+        # The all-time ratio is 1/4; the weighted ratio is 1/10.
+        self.block.previous_block.statistics = BlockStatistics(
+            CTF, STAKE, STAKE, 0, weighted_fees=1, weighted_balance=10,
+        )
         principal = 100
-        quote = calculate_quote_rate(self.block)
-        payment = _per_block_payment(principal=principal, quote=quote)
-        self.assertEqual(payment, expected_payment(principal, self.block))
-        # The return rate here is 1/4. The discount rate is lower, so the
-        # return-rate payment would be larger than the one the loan locks.
+        rate = calculate_rate_fraction(self.block)
+        payment = _per_block_payment(principal=principal, rate=rate)
+        self.assertEqual(payment, 10)
         self.assertNotEqual(payment, (principal * CTF + STAKE - 1) // STAKE)
 
     # --- create / wire shape ---

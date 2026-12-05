@@ -10,6 +10,7 @@ sys.path.insert(0, "src")
 from astreum.consensus.transaction.treasury.record import LoanType
 from astreum.storage.workers.profitability import (
     SECONDS_PER_DAY,
+    build_loan_book,
     profitability_snapshot,
     update_blocks_per_day,
 )
@@ -23,6 +24,7 @@ def _loan(
     principal=1460,
     paid_until=100,
     loan_type=LoanType.CLAIM_COST,
+    insurance=0,
 ):
     return (
         b"l" * 32,
@@ -31,6 +33,7 @@ def _loan(
             payment_amount=payment,
             discounted_amount=principal,
             paid_until_block=paid_until,
+            insurance_interval_fee=insurance,
         ),
     )
 
@@ -47,7 +50,7 @@ def _snapshot(**overrides):
         loans=[_loan()],
         balance=1_000_000_000,
         head=SimpleNamespace(height=100),
-        quote=Fraction(1, 1000),
+        rate=Fraction(1, 1000),
         target_return=TARGET,
         blocks_per_day=BLOCKS_PER_DAY,
         proofs_budget=1000,
@@ -69,7 +72,7 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(result["at_risk_income_day"], 0)
         self.assertEqual(result["lanes_at_risk"], 0)
         self.assertEqual(result["principal"], 1460)
-        self.assertEqual(result["buyout"], 1_460_000)
+        self.assertEqual(result["buyout"], 1000)
         self.assertEqual(result["proofs_budget"], 1000)
         self.assertEqual(result["target_return"], TARGET)
         self.assertAlmostEqual(
@@ -88,7 +91,7 @@ class SnapshotTests(unittest.TestCase):
             "stable_income_day",
             "at_risk_income_day",
             "balance",
-            "bytes_needed",
+            "target_gap",
             "principal",
             "arrears",
             "buyout",
@@ -101,7 +104,7 @@ class SnapshotTests(unittest.TestCase):
         result = _snapshot(balance=0)
         self.assertEqual(result["growth"], 0.0)
         self.assertEqual(result["verdict"], "no balance yet")
-        self.assertEqual(result["bytes_needed"], 0)
+        self.assertEqual(result["target_gap"], 0)
 
     def test_short_verdict_carries_the_shortfall(self):
         result = _snapshot(balance=10**15)
@@ -109,9 +112,9 @@ class SnapshotTests(unittest.TestCase):
         shortfall = TARGET - result["growth"]
         self.assertIn(f"{shortfall:.4f}", result["verdict"])
 
-    def test_bytes_needed_rounds_up(self):
+    def test_target_gap_rounds_up(self):
         result = _snapshot(balance=1000)
-        self.assertEqual(result["bytes_needed"], 1)
+        self.assertEqual(result["target_gap"], 1)
 
     def test_ranks_split_income(self):
         records = _records()
@@ -136,6 +139,13 @@ class SnapshotTests(unittest.TestCase):
             second["avg_lane_lifetime"], first["avg_lane_lifetime"]
         )
 
+    def test_the_measured_lifetime_converts_to_seconds(self):
+        result = _snapshot(losses=(1, 1000))
+        self.assertEqual(
+            result["avg_lane_lifetime_seconds"],
+            round(1000 * SECONDS_PER_DAY / BLOCKS_PER_DAY),
+        )
+
     def test_no_loans_means_no_service_principal_or_buyout(self):
         result = _snapshot(loans=[])
         self.assertEqual(result["service_block"], 0)
@@ -157,6 +167,13 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(result["service_block"], 0)
         self.assertEqual(result["principal"], 0)
 
+    def test_snapshot_carries_the_loan_book(self):
+        result = _snapshot(losses=(4, 1000))
+        self.assertIsNone(result["target_runway"])
+        self.assertEqual(result["worst_runway"], 0)
+        self.assertEqual(len(result["loan_rows"]), 1)
+        self.assertEqual(result["loan_rows"][0]["expected_life"], 250)
+
     def test_empty_snapshot(self):
         result = _snapshot(records={}, loans=[])
         self.assertEqual(result["held_records"], 0)
@@ -164,6 +181,81 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(result["income_block"], 0)
         self.assertEqual(result["growth"], 0.0)
         self.assertTrue(result["verdict"].startswith("short by "))
+
+
+class LoanBookTests(unittest.TestCase):
+    def _book(
+        self,
+        loans=None,
+        losses=(0, 0),
+        target=50,
+        rate=Fraction(1, 1000),
+        height=100,
+    ):
+        return build_loan_book(
+            loans=[_loan()] if loans is None else loans,
+            head=SimpleNamespace(height=height),
+            rate=rate,
+            losses=losses,
+            target_runway=target,
+        )
+
+    def test_target_and_worst_runway(self):
+        book = self._book(
+            loans=[_loan(paid_until=100), _loan(paid_until=80)], height=90
+        )
+        self.assertEqual(book["target_runway"], 50)
+        self.assertEqual(book["worst_runway"], -10)
+
+    def test_no_losses_keeps_the_row_but_does_not_close(self):
+        book = self._book(losses=(0, 0))
+        self.assertEqual(len(book["rows"]), 1)
+        self.assertIsNone(book["rows"][0]["expected_life"])
+        self.assertFalse(book["rows"][0]["close"])
+
+    def test_expected_life_is_held_blocks_over_losses(self):
+        book = self._book(losses=(4, 1000))
+        self.assertEqual(len(book["rows"]), 1)
+        self.assertEqual(book["rows"][0]["expected_life"], 250)
+
+    def test_close_price_and_break_even(self):
+        book = self._book(
+            loans=[_loan(payment=2, insurance=3)], losses=(1, 1000)
+        )
+        row = book["rows"][0]
+        self.assertEqual(row["close_price"], 2000)
+        self.assertEqual(row["close_break_even"], Fraction(2000, 5))
+        self.assertTrue(row["close"])
+
+    def test_close_stays_silent_below_the_break_even(self):
+        book = self._book(
+            loans=[_loan(payment=2, insurance=3)], losses=(2, 500)
+        )
+        row = book["rows"][0]
+        self.assertEqual(row["expected_life"], 250)
+        self.assertFalse(row["close"])
+
+    def test_a_zero_rate_leaves_the_close_unpriced(self):
+        book = self._book(
+            loans=[_loan(payment=2, insurance=3)],
+            losses=(1, 1000),
+            rate=Fraction(0),
+        )
+        row = book["rows"][0]
+        self.assertIsNone(row["close_price"])
+        self.assertIsNone(row["close_break_even"])
+        self.assertFalse(row["close"])
+
+    def test_closed_and_other_loans_are_not_in_the_book(self):
+        book = self._book(
+            loans=[
+                _loan(paid_until=0),
+                _loan(loan_type=LoanType.UNSECURED),
+            ],
+            losses=(1, 1000),
+        )
+        self.assertIsNone(book["worst_runway"])
+        self.assertEqual(book["rows"], [])
 
 
 class BlocksPerDayTests(unittest.TestCase):

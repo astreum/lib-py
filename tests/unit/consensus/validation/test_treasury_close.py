@@ -1,8 +1,9 @@
 """Validation tests for the TREASURY_CLOSE (0x23) transaction code.
 
-A close ends an open perpetual loan. A secured loan pays the full principal
-plus the secured catch-up for its arrears, at face value. An unsecured loan
-pays the full principal, and its arrears are written off to ``defaulted``.
+A close ends an open perpetual loan. Every type is priced at the buyout price
+``ceil(payment_amount / r)``. A secured loan pays that price plus its
+arrears at face value; an unsecured loan pays the price and writes its
+arrears off to ``defaulted``.
 
 Overdue convention: ``paid_until_block`` is the last block whose payment is
 settled, so ``overdue_blocks = max(0, current_height - paid_until_block)``.
@@ -12,6 +13,7 @@ A close sets ``paid_until_block = 0``.
 import os
 import sys
 import unittest
+from fractions import Fraction
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[4]
@@ -48,6 +50,16 @@ from _helpers import (
 
 PAYMENT = 100
 PRINCIPAL = 450
+# The settlement rate is weighted_fees / weighted_balance = 1000 / 1_000_000
+# = 1/1000, so a payment of 100 closes at 100_000. Every sender must be
+# funded well above that.
+SENDER_BALANCE = 100_000_000
+RATE = Fraction(1, 1000)
+
+
+def price_at(payment=PAYMENT):
+    """Return the buyout price of *payment* per block at the fixture rate."""
+    return (payment * RATE.denominator + RATE.numerator - 1) // RATE.numerator
 
 
 class TestTreasuryClose(unittest.TestCase):
@@ -128,14 +140,15 @@ class TestTreasuryClose(unittest.TestCase):
 
     # --- secured success ---
 
-    def test_close_secured_pays_principal_without_catchup(self):
+    def test_close_secured_pays_the_price_without_catchup(self):
         block = self._make_block(height=5)
-        sender_pk, sender_key = seed_sender_account(block, balance=1_000_000)
+        sender_pk, sender_key = seed_sender_account(block, balance=SENDER_BALANCE)
         treasury, loan_tx_id, _ = self._seed_loan(block, sender_pk, paid_until=5)
         sender_before = block.accounts.get_account(sender_pk, self.node).balance
         treasury_before = treasury.balance
+        price = price_at()
 
-        receipt = self._close(block, sender_pk, sender_key, loan_tx_id, PRINCIPAL)
+        receipt = self._close(block, sender_pk, sender_key, loan_tx_id, price)
 
         self.assertEqual(receipt.status, STATUS_SUCCESS)
         user, loan = self._get_user_and_loan(block, sender_pk, loan_tx_id)
@@ -144,19 +157,19 @@ class TestTreasuryClose(unittest.TestCase):
         self.assertEqual(user.total_interest_paid, 0)
         self.assertEqual(
             block.accounts.get_account(TREASURY_ADDRESS, self.node).balance,
-            treasury_before + PRINCIPAL,
+            treasury_before + price,
         )
         sender = block.accounts.get_account(sender_pk, self.node)
         self.assertEqual(
-            sender.balance, sender_before - PRINCIPAL - receipt.total_fee,
+            sender.balance, sender_before - price - receipt.total_fee,
         )
 
     def test_close_secured_charges_the_catchup(self):
         block = self._make_block(height=8)
-        sender_pk, sender_key = seed_sender_account(block, balance=1_000_000)
+        sender_pk, sender_key = seed_sender_account(block, balance=SENDER_BALANCE)
         treasury, loan_tx_id, _ = self._seed_loan(block, sender_pk, paid_until=5)
         treasury_before = treasury.balance
-        total_cost = PRINCIPAL + 3 * PAYMENT
+        total_cost = price_at() + 3 * PAYMENT
 
         receipt = self._close(block, sender_pk, sender_key, loan_tx_id, total_cost)
 
@@ -171,13 +184,15 @@ class TestTreasuryClose(unittest.TestCase):
 
     def test_close_secured_refunds_excess_to_the_sender_account(self):
         block = self._make_block(height=8)
-        sender_pk, sender_key = seed_sender_account(block, balance=1_000_000)
+        sender_pk, sender_key = seed_sender_account(block, balance=SENDER_BALANCE)
         treasury, loan_tx_id, _ = self._seed_loan(block, sender_pk, paid_until=5)
         sender_before = block.accounts.get_account(sender_pk, self.node).balance
         treasury_before = treasury.balance
-        total_cost = PRINCIPAL + 3 * PAYMENT
+        total_cost = price_at() + 3 * PAYMENT
 
-        receipt = self._close(block, sender_pk, sender_key, loan_tx_id, 800)
+        receipt = self._close(
+            block, sender_pk, sender_key, loan_tx_id, total_cost + 350,
+        )
 
         self.assertEqual(receipt.status, STATUS_SUCCESS)
         sender = block.accounts.get_account(sender_pk, self.node)
@@ -191,55 +206,57 @@ class TestTreasuryClose(unittest.TestCase):
         user, _ = self._get_user_and_loan(block, sender_pk, loan_tx_id)
         self.assertEqual(user.balance, 10_000)  # refund is not staked
 
-    def test_close_secured_splits_principal_and_catchup_between_owners(self):
+    def test_close_secured_pays_the_whole_cost_to_the_owner(self):
         block = self._make_block(height=8)
-        sender_pk, sender_key = seed_sender_account(block, balance=1_000_000)
+        sender_pk, sender_key = seed_sender_account(block, balance=SENDER_BALANCE)
         owner = os.urandom(32)
         block.accounts.set_account(owner, create_account(balance=7))
         treasury, loan_tx_id, _ = self._seed_loan(
             block, sender_pk, paid_until=5, owner=owner,
         )
         treasury_before = treasury.balance
-        total_cost = PRINCIPAL + 3 * PAYMENT
+        total_cost = price_at() + 3 * PAYMENT
 
         receipt = self._close(block, sender_pk, sender_key, loan_tx_id, total_cost)
 
         self.assertEqual(receipt.status, STATUS_SUCCESS)
         self.assertEqual(
             block.accounts.get_account(TREASURY_ADDRESS, self.node).balance,
-            treasury_before + PRINCIPAL,
+            treasury_before,
         )
         self.assertEqual(
             block.accounts.get_account(owner, self.node).balance,
-            7 + 3 * PAYMENT,
+            7 + total_cost,
         )
 
     # --- secured overdue boundary ---
 
     def test_close_secured_at_exactly_the_current_block_has_no_catchup(self):
         block = self._make_block(height=8)
-        sender_pk, sender_key = seed_sender_account(block, balance=1_000_000)
+        sender_pk, sender_key = seed_sender_account(block, balance=SENDER_BALANCE)
         treasury, loan_tx_id, _ = self._seed_loan(block, sender_pk, paid_until=8)
         treasury_before = treasury.balance
+        price = price_at()
 
-        receipt = self._close(block, sender_pk, sender_key, loan_tx_id, PRINCIPAL)
+        receipt = self._close(block, sender_pk, sender_key, loan_tx_id, price)
 
         self.assertEqual(receipt.status, STATUS_SUCCESS)
         user, _ = self._get_user_and_loan(block, sender_pk, loan_tx_id)
         self.assertEqual(user.total_interest_paid, 0)
         self.assertEqual(
             block.accounts.get_account(TREASURY_ADDRESS, self.node).balance,
-            treasury_before + PRINCIPAL,
+            treasury_before + price,
         )
 
     def test_close_secured_one_block_before_the_current_block_has_one_catchup(self):
         block = self._make_block(height=8)
-        sender_pk, sender_key = seed_sender_account(block, balance=1_000_000)
+        sender_pk, sender_key = seed_sender_account(block, balance=SENDER_BALANCE)
         treasury, loan_tx_id, _ = self._seed_loan(block, sender_pk, paid_until=7)
         treasury_before = treasury.balance
+        price = price_at()
 
         receipt = self._close(
-            block, sender_pk, sender_key, loan_tx_id, PRINCIPAL + PAYMENT,
+            block, sender_pk, sender_key, loan_tx_id, price + PAYMENT,
         )
 
         self.assertEqual(receipt.status, STATUS_SUCCESS)
@@ -247,45 +264,50 @@ class TestTreasuryClose(unittest.TestCase):
         self.assertEqual(user.total_interest_paid, PAYMENT)
         self.assertEqual(
             block.accounts.get_account(TREASURY_ADDRESS, self.node).balance,
-            treasury_before + PRINCIPAL + PAYMENT,
+            treasury_before + price + PAYMENT,
         )
 
     def test_close_secured_with_a_prepaid_pointer_has_no_catchup(self):
         block = self._make_block(height=8)
-        sender_pk, sender_key = seed_sender_account(block, balance=1_000_000)
+        sender_pk, sender_key = seed_sender_account(block, balance=SENDER_BALANCE)
         treasury, loan_tx_id, _ = self._seed_loan(block, sender_pk, paid_until=9)
         treasury_before = treasury.balance
+        price = price_at()
 
-        receipt = self._close(block, sender_pk, sender_key, loan_tx_id, PRINCIPAL)
+        receipt = self._close(block, sender_pk, sender_key, loan_tx_id, price)
 
         self.assertEqual(receipt.status, STATUS_SUCCESS)
         user, _ = self._get_user_and_loan(block, sender_pk, loan_tx_id)
         self.assertEqual(user.total_interest_paid, 0)
         self.assertEqual(
             block.accounts.get_account(TREASURY_ADDRESS, self.node).balance,
-            treasury_before + PRINCIPAL,
+            treasury_before + price,
         )
 
     def test_close_secured_insufficient_for_the_catchup_fails(self):
         block = self._make_block(height=8)
-        sender_pk, sender_key = seed_sender_account(block, balance=1_000_000)
+        sender_pk, sender_key = seed_sender_account(block, balance=SENDER_BALANCE)
         _, loan_tx_id, _ = self._seed_loan(block, sender_pk, paid_until=5)
 
-        receipt = self._close(block, sender_pk, sender_key, loan_tx_id, PRINCIPAL + 3 * PAYMENT - 1)
+        receipt = self._close(
+            block, sender_pk, sender_key, loan_tx_id,
+            price_at() + 3 * PAYMENT - 1,
+        )
 
         self.assertEqual(receipt.status, STATUS_FAILED)
 
     # --- unsecured success ---
 
-    def test_close_unsecured_charges_principal_and_writes_off_arrears(self):
+    def test_close_unsecured_charges_the_price_and_writes_off_arrears(self):
         block = self._make_block(height=8)
-        sender_pk, sender_key = seed_sender_account(block, balance=1_000_000)
+        sender_pk, sender_key = seed_sender_account(block, balance=SENDER_BALANCE)
         treasury, loan_tx_id, _ = self._seed_loan(
             block, sender_pk, paid_until=5, loan_type=LoanType.UNSECURED,
         )
         treasury_before = treasury.balance
+        price = price_at()
 
-        receipt = self._close(block, sender_pk, sender_key, loan_tx_id, PRINCIPAL)
+        receipt = self._close(block, sender_pk, sender_key, loan_tx_id, price)
 
         self.assertEqual(receipt.status, STATUS_SUCCESS)
         user, loan = self._get_user_and_loan(block, sender_pk, loan_tx_id)
@@ -298,14 +320,14 @@ class TestTreasuryClose(unittest.TestCase):
         self.assertEqual((block.statistics.total_written_off if block.statistics else 0), 3 * PAYMENT)
         self.assertEqual(
             block.accounts.get_account(TREASURY_ADDRESS, self.node).balance,
-            treasury_before + PRINCIPAL,
+            treasury_before + price,
         )
 
     def test_close_after_a_repay_write_off_retains_the_earlier_loss(self):
         # A repay that writes off blocks, then a clean close: the three
         # counters accumulate across both events and never reset at close.
         block = self._make_block(height=8)
-        sender_pk, sender_key = seed_sender_account(block, balance=1_000_000)
+        sender_pk, sender_key = seed_sender_account(block, balance=SENDER_BALANCE)
         _, loan_tx_id, _ = self._seed_loan(
             block, sender_pk, paid_until=5, loan_type=LoanType.UNSECURED,
         )
@@ -321,7 +343,7 @@ class TestTreasuryClose(unittest.TestCase):
         # The pointer is ahead of the chain, so the close writes off nothing
         # new. The earlier write-off must still stand.
         close_receipt = self._close(
-            block, sender_pk, sender_key, loan_tx_id, PRINCIPAL, counter=1,
+            block, sender_pk, sender_key, loan_tx_id, price_at(), counter=1,
         )
 
         self.assertEqual(close_receipt.status, STATUS_SUCCESS)
@@ -333,28 +355,29 @@ class TestTreasuryClose(unittest.TestCase):
 
     def test_close_unsecured_refunds_excess_to_the_sender_account(self):
         block = self._make_block(height=5)
-        sender_pk, sender_key = seed_sender_account(block, balance=1_000_000)
+        sender_pk, sender_key = seed_sender_account(block, balance=SENDER_BALANCE)
         treasury, loan_tx_id, _ = self._seed_loan(
             block, sender_pk, paid_until=5, loan_type=LoanType.UNSECURED,
         )
         sender_before = block.accounts.get_account(sender_pk, self.node).balance
         treasury_before = treasury.balance
+        price = price_at()
 
-        receipt = self._close(block, sender_pk, sender_key, loan_tx_id, 600)
+        receipt = self._close(block, sender_pk, sender_key, loan_tx_id, price + 350)
 
         self.assertEqual(receipt.status, STATUS_SUCCESS)
         sender = block.accounts.get_account(sender_pk, self.node)
         self.assertEqual(
-            sender.balance, sender_before - PRINCIPAL - receipt.total_fee,
+            sender.balance, sender_before - price - receipt.total_fee,
         )
         self.assertEqual(
             block.accounts.get_account(TREASURY_ADDRESS, self.node).balance,
-            treasury_before + PRINCIPAL,
+            treasury_before + price,
         )
 
     def test_close_unsecured_credits_a_non_treasury_owner(self):
         block = self._make_block(height=5)
-        sender_pk, sender_key = seed_sender_account(block, balance=1_000_000)
+        sender_pk, sender_key = seed_sender_account(block, balance=SENDER_BALANCE)
         owner = os.urandom(32)
         block.accounts.set_account(owner, create_account(balance=3))
         treasury, loan_tx_id, _ = self._seed_loan(
@@ -362,11 +385,12 @@ class TestTreasuryClose(unittest.TestCase):
             owner=owner,
         )
         treasury_before = treasury.balance
+        price = price_at()
 
-        receipt = self._close(block, sender_pk, sender_key, loan_tx_id, PRINCIPAL)
+        receipt = self._close(block, sender_pk, sender_key, loan_tx_id, price)
 
         self.assertEqual(receipt.status, STATUS_SUCCESS)
-        self.assertEqual(block.accounts.get_account(owner, self.node).balance, 3 + PRINCIPAL)
+        self.assertEqual(block.accounts.get_account(owner, self.node).balance, 3 + price)
         self.assertEqual(
             block.accounts.get_account(TREASURY_ADDRESS, self.node).balance,
             treasury_before,
@@ -374,12 +398,14 @@ class TestTreasuryClose(unittest.TestCase):
 
     def test_close_unsecured_insufficient_amount_fails(self):
         block = self._make_block(height=8)
-        sender_pk, sender_key = seed_sender_account(block, balance=1_000_000)
+        sender_pk, sender_key = seed_sender_account(block, balance=SENDER_BALANCE)
         _, loan_tx_id, _ = self._seed_loan(
             block, sender_pk, paid_until=5, loan_type=LoanType.UNSECURED,
         )
 
-        receipt = self._close(block, sender_pk, sender_key, loan_tx_id, PRINCIPAL - 1)
+        receipt = self._close(
+            block, sender_pk, sender_key, loan_tx_id, price_at() - 1,
+        )
 
         self.assertEqual(receipt.status, STATUS_FAILED)
 
@@ -387,13 +413,14 @@ class TestTreasuryClose(unittest.TestCase):
 
     def test_close_unsecured_at_exactly_the_current_block_writes_off_nothing(self):
         block = self._make_block(height=8)
-        sender_pk, sender_key = seed_sender_account(block, balance=1_000_000)
+        sender_pk, sender_key = seed_sender_account(block, balance=SENDER_BALANCE)
         treasury, loan_tx_id, _ = self._seed_loan(
             block, sender_pk, paid_until=8, loan_type=LoanType.UNSECURED,
         )
         treasury_before = treasury.balance
+        price = price_at()
 
-        receipt = self._close(block, sender_pk, sender_key, loan_tx_id, PRINCIPAL)
+        receipt = self._close(block, sender_pk, sender_key, loan_tx_id, price)
 
         self.assertEqual(receipt.status, STATUS_SUCCESS)
         user, loan = self._get_user_and_loan(block, sender_pk, loan_tx_id)
@@ -402,18 +429,19 @@ class TestTreasuryClose(unittest.TestCase):
         self.assertEqual((block.statistics.total_written_off if block.statistics else 0), 0)
         self.assertEqual(
             block.accounts.get_account(TREASURY_ADDRESS, self.node).balance,
-            treasury_before + PRINCIPAL,
+            treasury_before + price,
         )
 
     def test_close_unsecured_one_block_before_the_current_block_writes_off_one(self):
         block = self._make_block(height=8)
-        sender_pk, sender_key = seed_sender_account(block, balance=1_000_000)
+        sender_pk, sender_key = seed_sender_account(block, balance=SENDER_BALANCE)
         treasury, loan_tx_id, _ = self._seed_loan(
             block, sender_pk, paid_until=7, loan_type=LoanType.UNSECURED,
         )
         treasury_before = treasury.balance
+        price = price_at()
 
-        receipt = self._close(block, sender_pk, sender_key, loan_tx_id, PRINCIPAL)
+        receipt = self._close(block, sender_pk, sender_key, loan_tx_id, price)
 
         self.assertEqual(receipt.status, STATUS_SUCCESS)
         user, loan = self._get_user_and_loan(block, sender_pk, loan_tx_id)
@@ -422,18 +450,19 @@ class TestTreasuryClose(unittest.TestCase):
         self.assertEqual((block.statistics.total_written_off if block.statistics else 0), PAYMENT)
         self.assertEqual(
             block.accounts.get_account(TREASURY_ADDRESS, self.node).balance,
-            treasury_before + PRINCIPAL,
+            treasury_before + price,
         )
 
     def test_close_unsecured_with_a_prepaid_pointer_writes_off_nothing(self):
         block = self._make_block(height=8)
-        sender_pk, sender_key = seed_sender_account(block, balance=1_000_000)
+        sender_pk, sender_key = seed_sender_account(block, balance=SENDER_BALANCE)
         treasury, loan_tx_id, _ = self._seed_loan(
             block, sender_pk, paid_until=9, loan_type=LoanType.UNSECURED,
         )
         treasury_before = treasury.balance
+        price = price_at()
 
-        receipt = self._close(block, sender_pk, sender_key, loan_tx_id, PRINCIPAL)
+        receipt = self._close(block, sender_pk, sender_key, loan_tx_id, price)
 
         self.assertEqual(receipt.status, STATUS_SUCCESS)
         user, loan = self._get_user_and_loan(block, sender_pk, loan_tx_id)
@@ -441,23 +470,23 @@ class TestTreasuryClose(unittest.TestCase):
         self.assertEqual(user.defaulted, 0)
         self.assertEqual(
             block.accounts.get_account(TREASURY_ADDRESS, self.node).balance,
-            treasury_before + PRINCIPAL,
+            treasury_before + price,
         )
 
     # --- failures ---
 
     def test_close_insufficient_amount_fails(self):
-        sender_pk, sender_key = seed_sender_account(self.block, balance=1_000_000)
+        sender_pk, sender_key = seed_sender_account(self.block, balance=SENDER_BALANCE)
         _, loan_tx_id, _ = self._seed_loan(self.block, sender_pk, paid_until=10)
 
         receipt = self._close(
-            self.block, sender_pk, sender_key, loan_tx_id, PRINCIPAL - 1,
+            self.block, sender_pk, sender_key, loan_tx_id, price_at() - 1,
         )
 
         self.assertEqual(receipt.status, STATUS_FAILED)
 
     def test_close_no_user_record_fails(self):
-        sender_pk, sender_key = seed_sender_account(self.block, balance=1_000_000)
+        sender_pk, sender_key = seed_sender_account(self.block, balance=SENDER_BALANCE)
         seed_treasury_account(self.node, self.block, treasury_balance=100_000)
         loan_tx_id = os.urandom(32)
         tx = create_transaction(
@@ -471,7 +500,7 @@ class TestTreasuryClose(unittest.TestCase):
         self.assertEqual(self.block.receipts[-1].status, STATUS_FAILED)
 
     def test_close_already_closed_fails(self):
-        sender_pk, sender_key = seed_sender_account(self.block, balance=1_000_000)
+        sender_pk, sender_key = seed_sender_account(self.block, balance=SENDER_BALANCE)
         _, loan_tx_id, _ = self._seed_loan(self.block, sender_pk, paid_until=0)
         tx = create_transaction(
             chain_id=1, counter=0, sender=sender_pk, recipient=TREASURY_ADDRESS,
@@ -484,7 +513,7 @@ class TestTreasuryClose(unittest.TestCase):
         self.assertEqual(self.block.receipts[-1].status, STATUS_FAILED)
 
     def test_close_recipient_not_treasury_fails(self):
-        sender_pk, sender_key = seed_sender_account(self.block, balance=1_000_000)
+        sender_pk, sender_key = seed_sender_account(self.block, balance=SENDER_BALANCE)
         _, loan_tx_id, _ = self._seed_loan(self.block, sender_pk, paid_until=10)
         tx = create_transaction(
             chain_id=1, counter=0, sender=sender_pk, recipient=os.urandom(32),
@@ -497,7 +526,7 @@ class TestTreasuryClose(unittest.TestCase):
         self.assertEqual(self.block.receipts[-1].status, STATUS_FAILED)
 
     def test_close_amount_zero_fails(self):
-        sender_pk, sender_key = seed_sender_account(self.block, balance=1_000_000)
+        sender_pk, sender_key = seed_sender_account(self.block, balance=SENDER_BALANCE)
         _, loan_tx_id, _ = self._seed_loan(self.block, sender_pk, paid_until=10)
         with self.assertRaises(ValueError):
             create_transaction(

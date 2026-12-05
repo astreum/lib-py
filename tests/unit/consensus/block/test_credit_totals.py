@@ -64,7 +64,9 @@ class TestCreditTotals(unittest.TestCase):
         self.assertEqual(b.statistics.total_loan_count, 0)
 
     def test_round_trip_nonzero_totals(self):
-        b = _make_block(statistics=BlockStatistics(1, 1, 1, 0, 9, 12_345, 678))
+        b = _make_block(
+            statistics=BlockStatistics(1, 1, 1, 0, 9, 12_345, 678, 11, 22)
+        )
         block_id = get_block_expr(b).hash()
         inner_exprs, _ = resolve_inner_exprs(self.node, get_block_expr(b))
         for e in inner_exprs:
@@ -75,6 +77,9 @@ class TestCreditTotals(unittest.TestCase):
         self.assertEqual(b2.statistics.total_loaned, 12_345)
         self.assertEqual(b2.statistics.total_written_off, 678)
         self.assertEqual(b2.statistics.total_loan_count, 9)
+        self.assertEqual(b2.statistics.weighted_fees, 11)
+        self.assertEqual(b2.statistics.weighted_balance, 22)
+        self.assertEqual(b2.statistics, b.statistics)
 
     def test_a_block_with_no_statistics_decodes_to_none(self):
         b = _make_block(statistics=None)

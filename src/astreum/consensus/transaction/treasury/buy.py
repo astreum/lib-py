@@ -1,13 +1,12 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from fractions import Fraction
 from typing import Any
 
 from astreum.expression import resolve_inner_exprs
 from astreum.expression import ZERO32
 from astreum.storage.radix import RadixTree, put_in_radix_tree
-from astreum.consensus.block.rate import calculate_quote_rate
+from astreum.consensus.block.rate import calculate_rate_fraction
 from astreum.consensus.constants import TREASURY_ADDRESS
 from astreum.consensus.models.receipt import STATUS_FAILED, STATUS_SUCCESS
 from astreum.consensus.transaction.model import Transaction
@@ -16,34 +15,11 @@ from astreum.consensus.transaction.treasury.record import (
     load_loan_record,
     load_user_record,
 )
-from astreum.consensus.transaction.treasury.utils import _trie_exprs
+from astreum.consensus.transaction.treasury.utils import _trie_exprs, buyout_price
 from astreum.expression.helpers import get_expr_builtin_tag
 
 
 LOAN_TRANSACTION_ID_SIZE = 32
-
-
-def _buyout_price(
-    *,
-    payment_amount: int,
-    quote: Fraction,
-) -> int | None:
-    """Price a perpetual loan at the discount rate.
-
-    The formula is ``ceil(payment_amount / r_q)`` with ``r_q`` the exact
-    discount-rate fraction from ``calculate_quote_rate``.
-
-    Args:
-        payment_amount: The loan's per-block payment.
-        quote: The discount rate ``r_q`` of the buying block.
-
-    Returns:
-        The buyout price, or ``None`` when the payment or the quote is not
-        positive.
-    """
-    if payment_amount <= 0 or quote <= 0:
-        return None
-    return (payment_amount * quote.denominator + quote.numerator - 1) // quote.numerator
 
 
 def handle_treasury_buy(
@@ -94,9 +70,9 @@ def handle_treasury_buy(
     if loan.owner == transaction.sender:
         return STATUS_FAILED
 
-    price = _buyout_price(
+    price = buyout_price(
         payment_amount=loan.payment_amount,
-        quote=calculate_quote_rate(block),
+        rate=calculate_rate_fraction(block),
     )
     if price is None or price <= 0 or transaction.amount < price:
         return STATUS_FAILED

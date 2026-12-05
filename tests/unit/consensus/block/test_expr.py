@@ -11,7 +11,7 @@ if str(SRC_DIR) not in sys.path:
 
 from astreum.consensus.models.block import Block  # noqa: E402
 from astreum.consensus.block.create import create_block  # noqa: E402
-from astreum.consensus.block.rate import calculate_quote_rate  # noqa: E402
+from astreum.consensus.block.rate import calculate_rate_fraction  # noqa: E402
 from astreum.consensus.block.encoding.decode import get_block_from_storage  # noqa: E402
 from astreum.consensus.block.encoding.expr import get_block_expr  # noqa: E402
 from astreum.node import Node  # noqa: E402
@@ -190,23 +190,23 @@ class TestBlockExprColdStorage(unittest.TestCase):
         return bad_expr.hash()
 
     def test_decode_accepts_wire_statistics_sizes(self):
-        block_hash = self._put_with_statistics([7])
+        block_hash = self._put_with_statistics([9])
         b2 = get_block_from_storage(astreum_node=self.node, block_hash=block_hash)
         self.assertEqual(
-            b2.statistics, BlockStatistics(1, 2, 3, 4, 5, 6, 7)
+            b2.statistics, BlockStatistics(1, 2, 3, 4, 5, 6, 7, 8, 9)
         )
 
     def test_decode_rejects_statistics_entry_0_with_wrong_count(self):
-        for size in (2, 4, 5, 6, 8):
+        for size in (2, 4, 5, 6, 7, 8):
             with self.subTest(size=size):
                 block_hash = self._put_with_statistics([size])
                 with self.assertRaisesRegex(ValueError, "invalid statistics entry 0 length"):
                     get_block_from_storage(astreum_node=self.node, block_hash=block_hash)
 
     def test_decode_rejects_multiple_statistics_entries(self):
-        for size in (2, 4, 9):
+        for size in (2, 4, 7):
             with self.subTest(size=size):
-                block_hash = self._put_with_statistics([5, size])
+                block_hash = self._put_with_statistics([9, size])
                 with self.assertRaisesRegex(ValueError, "statistics must contain at most one entry"):
                     get_block_from_storage(astreum_node=self.node, block_hash=block_hash)
 
@@ -228,31 +228,31 @@ class TestBlockExprColdStorage(unittest.TestCase):
         return bad_expr.hash()
 
     def test_decode_accepts_wire_statistics_sizes(self):
-        block_hash = self._put_with_statistics([7])
+        block_hash = self._put_with_statistics([9])
         b2 = get_block_from_storage(astreum_node=self.node, block_hash=block_hash)
         self.assertEqual(
-            b2.statistics, BlockStatistics(1, 2, 3, 4, 5, 6, 7)
+            b2.statistics, BlockStatistics(1, 2, 3, 4, 5, 6, 7, 8, 9)
         )
 
     def test_decode_rejects_statistics_entry_0_with_wrong_count(self):
-        for size in (2, 4, 5, 6, 8):
+        for size in (2, 4, 5, 6, 7, 8):
             with self.subTest(size=size):
                 block_hash = self._put_with_statistics([size])
                 with self.assertRaisesRegex(ValueError, "invalid statistics entry 0 length"):
                     get_block_from_storage(astreum_node=self.node, block_hash=block_hash)
 
     def test_decode_rejects_multiple_statistics_entries(self):
-        for size in (2, 4, 9):
+        for size in (2, 4, 7):
             with self.subTest(size=size):
-                block_hash = self._put_with_statistics([5, size])
+                block_hash = self._put_with_statistics([9, size])
                 with self.assertRaisesRegex(ValueError, "statistics must contain at most one entry"):
                     get_block_from_storage(astreum_node=self.node, block_hash=block_hash)
 
 
 class TestBlockCounters(unittest.TestCase):
-    def test_genesis_quote_is_zero(self):
+    def test_genesis_rate_is_zero(self):
         b = _make_block(height=0, statistics=BlockStatistics(0, 1, 1, 0, 0, 0, 0))
-        self.assertEqual(calculate_quote_rate(b), Fraction(0))
+        self.assertEqual(calculate_rate_fraction(b), Fraction(0))
 
     def test_block_body_has_18_fields(self):
         b = _make_block()

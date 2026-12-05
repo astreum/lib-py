@@ -19,6 +19,8 @@ class BlockStatistics:
         total_loan_count: Loans created, ever.
         total_loaned: Principal minted, ever.
         total_written_off: Money forgiven, ever.
+        weighted_fees: Fee income with the older blocks faded.
+        weighted_balance: Total balance with the older blocks faded.
     """
 
     total_fees: int = 0
@@ -28,6 +30,8 @@ class BlockStatistics:
     total_loan_count: int = 0
     total_loaned: int = 0
     total_written_off: int = 0
+    weighted_fees: int = 0
+    weighted_balance: int = 0
 
     def __post_init__(self) -> None:
         """Reject a value that is not a non-negative integer.
@@ -86,7 +90,9 @@ class BlockStatistics:
         """Return the value after one block adds its events.
 
         The level replaces ``total_balance``; the other deltas add to their
-        counters.
+        counters. The weighted sums fade the previous value by ``self``'s
+        balance over its balance plus its fees, then add this block's own
+        fee income and supply level.
 
         Args:
             total_balance: The supply level ``S(h)`` of this block.
@@ -96,12 +102,27 @@ class BlockStatistics:
         Returns:
             The value for this block.
         """
+        weight_numerator = self.cumulative_total_balance
+        weight_denominator = self.cumulative_total_balance + self.total_fees
+        if weight_denominator == 0:
+            # The weight is one, so this block just seeds the sums.
+            weighted_fees = fee_income
+            weighted_balance = total_balance
+        else:
+            weighted_fees = (
+                self.weighted_fees * weight_numerator
+            ) // weight_denominator + fee_income
+            weighted_balance = (
+                self.weighted_balance * weight_numerator
+            ) // weight_denominator + total_balance
         return replace(
             self,
             total_fees=self.total_fees + fee_income,
             total_balance=total_balance,
             cumulative_total_balance=self.cumulative_total_balance + total_balance,
             total_claims=self.total_claims + claims,
+            weighted_fees=weighted_fees,
+            weighted_balance=weighted_balance,
         )
 
 
@@ -122,3 +143,23 @@ def all_time_rate_fraction(block: object) -> tuple[int, int] | None:
     if stats is None or stats.cumulative_total_balance <= 0:
         return None
     return stats.total_fees, stats.cumulative_total_balance
+
+
+def weighted_rate_fraction(block: object) -> tuple[int, int] | None:
+    """Return the weighted rate fraction of the previous block.
+
+    Args:
+        block: The current block, which holds ``previous_block``.
+
+    Returns:
+        The ``(weighted_fees, weighted_balance)`` fraction, or None when
+        the previous block or its statistics are missing, or the weighted
+        balance is zero.
+    """
+    previous_block = block.previous_block
+    if previous_block is None:
+        return None
+    stats = previous_block.statistics
+    if stats is None or stats.weighted_balance <= 0:
+        return None
+    return stats.weighted_fees, stats.weighted_balance

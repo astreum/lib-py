@@ -182,34 +182,32 @@ class TestStorageProfitKeys(_ConfigCase):
         self.assertIsInstance(result.storage_target_return, float)
         self.assertEqual(result.storage_claim_poll_seconds, 2)
         self.assertIs(result.storage_loan_autopay, False)
-        self.assertIsNone(result.storage_loan_runway_blocks)
-        self.assertEqual(result.storage_loan_close_horizon_blocks, 0)
+        self.assertFalse(hasattr(result, "storage_loan_runway_blocks"))
+        self.assertFalse(hasattr(result, "storage_loan_close_horizon_blocks"))
 
     def test_explicit_values_round_trip(self):
         result = self.build(
             storage_target_return="0.05",
             storage_claim_poll_seconds="5",
             storage_loan_autopay=True,
-            storage_loan_runway_blocks="100",
-            storage_loan_close_horizon_blocks="50",
         )
         self.assertEqual(result.storage_target_return, 0.05)
         self.assertIsInstance(result.storage_target_return, float)
         self.assertEqual(result.storage_claim_poll_seconds, 5)
         self.assertIsInstance(result.storage_claim_poll_seconds, int)
         self.assertIs(result.storage_loan_autopay, True)
-        self.assertEqual(result.storage_loan_runway_blocks, 100)
-        self.assertIsInstance(result.storage_loan_runway_blocks, int)
-        self.assertEqual(result.storage_loan_close_horizon_blocks, 50)
-        self.assertIsInstance(result.storage_loan_close_horizon_blocks, int)
 
     def test_rejects_values_out_of_range(self):
         with self.assertRaises(ValueError):
             self.build(storage_claim_poll_seconds=0)
-        with self.assertRaises(ValueError):
-            self.build(storage_loan_runway_blocks=0)
-        with self.assertRaises(ValueError):
-            self.build(storage_loan_close_horizon_blocks=-1)
+
+    def test_old_settings_with_the_removed_loan_keys_still_load(self):
+        result = self.build(
+            storage_loan_runway_blocks="100",
+            storage_loan_close_horizon_blocks="50",
+        )
+        self.assertFalse(hasattr(result, "storage_loan_runway_blocks"))
+        self.assertFalse(hasattr(result, "storage_loan_close_horizon_blocks"))
 
     def test_old_settings_with_min_profit_still_load(self):
         result = self.build(storage_claim_min_profit=10**9)

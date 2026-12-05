@@ -10,8 +10,10 @@ never entered.
 from __future__ import annotations
 
 import math
+from fractions import Fraction
 
 from astreum.consensus.transaction.treasury.record import LoanType
+from astreum.consensus.transaction.treasury.utils import buyout_price
 
 SECONDS_PER_DAY = 86_400
 # Last measured block interval on 2026-11-28, before the worker measures its
@@ -44,6 +46,80 @@ def update_blocks_per_day(blocks_per_day: float, observed_seconds: float | None)
     return SECONDS_PER_DAY / seconds
 
 
+def build_loan_book(
+    *,
+    loans: list,
+    head,
+    rate,
+    losses: tuple[int, int],
+    target_runway: int | None,
+) -> dict:
+    """Build the loan book from the measured state of this pass.
+
+    The target runway is measured elsewhere; this function reads the open
+    loans, their runway and their close price against the break-even. Before
+    the account has lost a lane the lifetime is unknown, so no row reports a
+    close.
+
+    Args:
+        loans: ``(loan_id, TreasuryLoanRecord)`` pairs for the account.
+        head: The latest block. Its height prices the runway.
+        rate: The block's settlement rate ``r``.
+        losses: ``(lane_losses, lane_blocks_held)`` lifetime exposure.
+        target_runway: The measured target depth, or None before the first
+            claim gap is measured.
+
+    Returns:
+        A dictionary with ``target_runway``, ``worst_runway`` and the
+        per-loan ``rows``. ``worst_runway`` is None when no loan is open.
+    """
+    lane_losses, lane_blocks_held = losses
+    expected_life = (
+        lane_blocks_held // lane_losses if lane_losses > 0 else None
+    )
+    worst_runway = None
+    rows: list[dict] = []
+    for loan_id, loan in loans:
+        if loan.loan_type != LoanType.CLAIM_COST:
+            continue
+        if loan.paid_until_block <= 0:
+            continue
+        runway = loan.paid_until_block - head.height
+        if worst_runway is None or runway < worst_runway:
+            worst_runway = runway
+        price = buyout_price(loan.payment_amount, rate)
+        premium = getattr(loan, "insurance_interval_fee", 0) or 0
+        service = loan.payment_amount + premium
+        break_even = (
+            Fraction(price, service)
+            if price is not None and service > 0
+            else None
+        )
+        rows.append(
+            {
+                "loan_id": loan_id,
+                "principal": loan.discounted_amount,
+                "payment_per_block": loan.payment_amount,
+                "paid_until_block": loan.paid_until_block,
+                "premium": premium,
+                "runway": runway,
+                "close_price": price,
+                "close_break_even": break_even,
+                "expected_life": expected_life,
+                "close": (
+                    break_even is not None
+                    and expected_life is not None
+                    and expected_life > break_even
+                ),
+            }
+        )
+    return {
+        "target_runway": target_runway,
+        "worst_runway": worst_runway,
+        "rows": rows,
+    }
+
+
 def profitability_snapshot(
     *,
     records: dict,
@@ -52,10 +128,11 @@ def profitability_snapshot(
     loans: list,
     balance: int,
     head,
-    quote,
+    rate,
     target_return: float,
     blocks_per_day: float,
     proofs_budget: int,
+    loan_book: dict | None = None,
 ) -> dict:
     """Build the profitability snapshot for one pass.
 
@@ -66,21 +143,39 @@ def profitability_snapshot(
         loans: ``(loan_id, TreasuryLoanRecord)`` pairs for the account.
         balance: The storage account's balance, measured on chain.
         head: The latest block. Its height prices the arrears.
-        quote: The block's storage quote ``r_q``.
+        rate: The block's settlement rate ``r``.
         target_return: The wanted growth, percent per day.
         blocks_per_day: The measured blocks in a day.
         proofs_budget: The PoW budget for one claim this pass.
+        loan_book: The loan book already built this pass, or None to build
+            it from ``loans``, ``head``, ``rate`` and ``losses``.
 
     Returns:
         The snapshot dictionary. Income is split by rank: a lane at rank
         three or worse is at risk of a nearer challenger.
     """
+    if loan_book is None:
+        loan_book = build_loan_book(
+            loans=loans,
+            head=head,
+            rate=rate,
+            losses=losses,
+            target_runway=None,
+        )
     lane_losses, lane_blocks_held = losses
     held = [
         (storage_id, record[0], ranks.get(storage_id, 0))
         for storage_id, record in records.items()
         if record[3]
     ]
+    avg_lane_lifetime = (
+        lane_blocks_held // lane_losses if lane_losses > 0 else 0
+    )
+    avg_lane_lifetime_seconds = (
+        round(avg_lane_lifetime * SECONDS_PER_DAY / blocks_per_day)
+        if avg_lane_lifetime > 0 and blocks_per_day > 0
+        else 0
+    )
     held_bytes = sum(size for _, size, _ in held)
     income_block = held_bytes
     stable_block = sum(size for _, size, rank in held if rank <= 2)
@@ -90,6 +185,7 @@ def profitability_snapshot(
     principal = 0
     arrears = 0
     open_loans = 0
+    buyout = 0
     for _, loan in loans:
         if loan.loan_type != LoanType.CLAIM_COST:
             continue
@@ -99,21 +195,21 @@ def profitability_snapshot(
         service_block += loan.payment_amount
         principal += loan.discounted_amount
         arrears += loan.payment_amount * max(0, head.height - loan.paid_until_block)
-
-    buyout = 0
-    if open_loans and quote and quote > 0:
-        buyout = math.ceil(principal / quote)
+        if rate and rate > 0:
+            price = buyout_price(loan.payment_amount, rate)
+            if price is not None:
+                buyout += price
 
     if balance > 0:
         growth = (income_block - service_block) * blocks_per_day / balance * 100
-        bytes_needed = math.ceil(target_return / 100 * balance)
+        target_gap = math.ceil(target_return / 100 * balance)
         if growth >= target_return:
             verdict = "hitting"
         else:
             verdict = f"short by {target_return - growth:.4f} %/day"
     else:
         growth = 0.0
-        bytes_needed = 0
+        target_gap = 0
         verdict = "no balance yet"
 
     return {
@@ -130,13 +226,17 @@ def profitability_snapshot(
         "avg_lane_lifetime": (
             lane_blocks_held // lane_losses if lane_losses > 0 else 0
         ),
+        "avg_lane_lifetime_seconds": avg_lane_lifetime_seconds,
         "balance": balance,
         "growth": growth,
         "target_return": target_return,
         "verdict": verdict,
-        "bytes_needed": bytes_needed,
+        "target_gap": target_gap,
         "principal": principal,
         "arrears": arrears,
         "buyout": buyout,
+        "target_runway": loan_book["target_runway"],
+        "worst_runway": loan_book["worst_runway"],
+        "loan_rows": loan_book["rows"],
         "proofs_budget": proofs_budget,
     }

@@ -11,7 +11,7 @@ from astreum.storage.radix import RadixTree, get_from_radix_tree, put_in_radix_t
 from astreum.consensus.constants import STORAGE_ADDRESS, TREASURY_ADDRESS
 from astreum.consensus.account import create_account
 from astreum.consensus.models.receipt import STATUS_FAILED, STATUS_SUCCESS, Receipt
-from astreum.consensus.block.rate import calculate_quote_rate, calculate_storage_fee
+from astreum.consensus.block.rate import calculate_rate_fraction, calculate_storage_fee
 from astreum.crypto.bloom_search import make_involved_variants, make_search_variants
 from astreum.consensus.transaction.code import TransactionCode
 from astreum.consensus.transaction.from_storage import get_transaction_from_storage
@@ -51,26 +51,113 @@ from astreum.consensus.transaction.fees import settle_fees
 from astreum.expression.helpers import get_expr_builtin_tag
 
 
-def _claim_fee_per_block(claim_fee: int, quote: Fraction) -> int:
+def _claim_fee_per_block(claim_fee: int, rate: Fraction) -> int:
     """Return the per-block service of a financed claim storage fee.
 
-    The service is ``ceil(claim_fee * r_q)`` with ``r_q`` the block's
-    storage quote, as the plan fixes it.
+    The service is ``ceil(claim_fee * r)`` with ``r`` the block's
+    settlement rate, as the plan fixes it.
 
     Args:
         claim_fee: The claim's storage fee ``C``.
-        quote: The block's quote ``r_q``, an exact `Fraction`.
+        rate: The block's settlement rate ``r``, an exact `Fraction`.
 
     Returns:
-        The per-block payment. Zero when the quote is zero; that branch is
-        defensive only, because a live chain raises in
-        ``calculate_storage_fee`` before a claim is applied.
+        The per-block payment. Zero when the rate or the fee is not
+        positive; the caller fails the origination when the rate is zero.
     """
-    if claim_fee <= 0 or quote <= 0:
+    if claim_fee <= 0 or rate <= 0:
         return 0
     return (
-        claim_fee * quote.numerator + quote.denominator - 1
-    ) // quote.denominator
+        claim_fee * rate.numerator + rate.denominator - 1
+    ) // rate.denominator
+
+
+# A safety bound on the fixed-point iteration. The wall guard and the
+# prepayment cap keep the real run to a handful of steps; this stops a
+# malformed value from looping.
+MAX_CLAIM_FIXED_POINT_STEPS = 4096
+
+
+def _claim_fee_shares(
+    claim_fee: int, items: list[tuple[int, int]]
+) -> list[int] | None:
+    """Split a claim's storage fee across its items by encoded weight.
+
+    Every share is ``floor(claim_fee * weight / total_weight)`` except the
+    last, which takes the remainder, so the shares sum to ``claim_fee``
+    exactly. Returns None when there are no items or their weights sum to
+    zero.
+
+    Args:
+        claim_fee: The transaction's storage fee ``C``.
+        items: ``(mode, weight)`` for every payload item, in order.
+
+    Returns:
+        One share per item, or None.
+    """
+    total_weight = sum(weight for _mode, weight in items)
+    if not items or total_weight <= 0:
+        return None
+    shares: list[int] = []
+    running = 0
+    for index, (_mode, weight) in enumerate(items):
+        if index + 1 == len(items):
+            share = claim_fee - running
+        else:
+            share = claim_fee * weight // total_weight
+        shares.append(share)
+        running += share
+    return shares
+
+
+def _claim_loan_terms(
+    *,
+    financed_total: int,
+    rate: Fraction,
+    prepay_blocks: int,
+    claim_fee: int,
+) -> tuple[int, int] | None:
+    """Return ``(principal, payment_per_block)`` for a prepaid claim loan.
+
+    The loan solves ``payment = ceil((financed_total + prepay_blocks *
+    payment) * rate)``, starting from ``ceil(financed_total * rate)``. The
+    iteration is monotone and ``prepay_blocks * rate < 1`` makes it converge.
+
+    The prepayment is rejected when it is not below the wall, when the
+    prepaid service exceeds ``claim_fee``, or when the iteration does not
+    settle. The returned principal is ``financed_total + prepay_blocks *
+    payment``.
+
+    Args:
+        financed_total: The fee share the loan finances.
+        rate: The block's settlement rate, an exact `Fraction`.
+        prepay_blocks: The service paid ahead, in blocks.
+        claim_fee: The claim's storage fee ``C``.
+
+    Returns:
+        ``(principal, payment_per_block)``, or None when the loan cannot be
+        priced or the prepayment breaks the cap.
+    """
+    if financed_total <= 0 or rate <= 0 or prepay_blocks < 0 or claim_fee <= 0:
+        return None
+    if prepay_blocks * rate >= 1:
+        return None
+    # The cap at the real-valued solution: prepaid service <= claim fee.
+    # Checked before the solver so the run is bounded.
+    if prepay_blocks * rate * (financed_total + claim_fee) > claim_fee:
+        return None
+    payment = _claim_fee_per_block(financed_total, rate)
+    if payment <= 0:
+        return None
+    for _ in range(MAX_CLAIM_FIXED_POINT_STEPS):
+        principal = financed_total + prepay_blocks * payment
+        next_payment = _claim_fee_per_block(principal, rate)
+        if next_payment == payment:
+            if prepay_blocks * payment > claim_fee:
+                return None
+            return principal, payment
+        payment = next_payment
+    return None
 
 
 def _data_nodes(data: Expr) -> list[Expr]:
@@ -142,6 +229,9 @@ def _apply_tx_effects(
     receipt_status = STATUS_SUCCESS
     # The sum of the claim payouts. The receipt shows it only for a success.
     minted = 0
+    # The claim header's prepayment and the per-item (mode, weight) list.
+    prepay_blocks = 0
+    claim_items: list[tuple[int, int]] = []
     # The sender's bid. Consensus rejects a bid below 1, so it is read as is.
     bid = transaction.base_fee
     # The base fee, plus the evaluation fee once a call has run: tx_fee already
@@ -171,11 +261,16 @@ def _apply_tx_effects(
     ):
         transfer_amount = 0
 
-    # A financed claim's fee: zero for every other transaction. Set when the
-    # receipt prices the claim, and used to suppress the fee settlement.
+    # A claim's fee split: zero for every other transaction. Set when the
+    # receipt prices the claim, and used to settle the cash share and to
+    # originate the financed loan.
     claim_fee = 0
-    claim_quote = Fraction(0)
-    financed_claim = False
+    claim_rate = Fraction(0)
+    claim_cash_total = 0
+    claim_financed = False
+    claim_principal = 0
+    claim_payment = 0
+    claim_pointer = 0
 
     # Counter guard (top-level only): a valid tx carries counter equal to the
     # sender account's counter; processing increments it. A mismatch fails the
@@ -486,18 +581,19 @@ def _apply_tx_effects(
                 pass
             else:
                 if receipt_status == STATUS_SUCCESS:
-                    minted = handle_storage_payment_contract(
-                        node=node,
-                        block=block,
-                        transaction=transaction,
-                        sender_account=sender_account,
-                        storage_account=storage_account,
-                        payload=transaction.data,
+                    minted, prepay_blocks, claim_items = (
+                        handle_storage_payment_contract(
+                            node=node,
+                            block=block,
+                            transaction=transaction,
+                            sender_account=sender_account,
+                            storage_account=storage_account,
+                            payload=transaction.data,
+                        )
                     )
                     if minted == 0:
                         receipt_status = STATUS_FAILED
-                # The amount election is applied after the receipt prices the
-                # fee: the recipient receives the remainder then.
+                # The fee split is applied after the receipt prices the fee.
 
         case TransactionCode.CODE_ACCOUNT_CREATE:
             if receipt_status == STATUS_SUCCESS:
@@ -693,27 +789,47 @@ def _apply_tx_effects(
             receipt = _build_receipt(current_storage_fee)
         current_storage_fee = receipt.storage_fee
 
-        # Claim origination: the amount field elects who pays the claim's
-        # storage fee C. The base fee is never part of C; it is paid in cash
-        # like every transaction's base fee. The election runs here, once C
-        # is final, so a failed receipt originates nothing.
+        # Claim origination: the claim items carry the payment mode, and the
+        # transaction header carries the prepayment. The fee is split by
+        # encoded weight once the receipt fixes C. The base fee is never part
+        # of C; it is paid in cash like every transaction's base fee.
         if claim_elects_fee and receipt_status == STATUS_SUCCESS:
             claim_fee = receipt.storage_fee
-            claim_quote = calculate_quote_rate(block)
-            if transaction.amount == 0:
-                # The loan finances C. The storage fee moves no cash; the
-                # base fee is still charged to the sender below.
-                financed_claim = True
-                transfer_amount = 0
-            elif transaction.amount >= claim_fee:
-                # The amount pays C; the remainder transfers.
-                transfer_amount = transaction.amount - claim_fee
-                if recipient_account is not None:
-                    recipient_account.balance += transfer_amount
-            else:
-                # No partial coverage.
+            claim_rate = calculate_rate_fraction(block)
+            if transaction.amount != 0:
                 receipt_status = STATUS_FAILED
                 transfer_amount = 0
+            elif not claim_items:
+                receipt_status = STATUS_FAILED
+                transfer_amount = 0
+            else:
+                shares = _claim_fee_shares(claim_fee, claim_items)
+                if shares is None:
+                    receipt_status = STATUS_FAILED
+                    transfer_amount = 0
+                else:
+                    claim_cash_total = sum(
+                        share
+                        for (mode, _weight), share in zip(claim_items, shares)
+                        if mode == 1
+                    )
+                    transfer_amount = 0
+                    financed_total = claim_fee - claim_cash_total
+                    if financed_total == 0 and prepay_blocks > 0:
+                        receipt_status = STATUS_FAILED
+                    elif financed_total > 0:
+                        terms = _claim_loan_terms(
+                            financed_total=financed_total,
+                            rate=claim_rate,
+                            prepay_blocks=prepay_blocks,
+                            claim_fee=claim_fee,
+                        )
+                        if terms is None:
+                            receipt_status = STATUS_FAILED
+                        else:
+                            claim_principal, claim_payment = terms
+                            claim_pointer = int(block.height) + prepay_blocks
+                            claim_financed = True
 
     # Final affordability check — top-level only. A sender that cannot pay
     # everything fails the transaction and still pays min(balance, fees).
@@ -722,10 +838,11 @@ def _apply_tx_effects(
     if not nested:
         if (
             receipt_status == STATUS_SUCCESS
-            and not financed_claim
             and sender_account.balance < (
-                tx_fee + transfer_amount + current_data_fee
-                + current_storage_fee
+                tx_fee
+                + transfer_amount
+                + current_data_fee
+                + (claim_cash_total if claim_elects_fee else current_storage_fee)
             )
         ):
             receipt_status = STATUS_FAILED
@@ -734,12 +851,15 @@ def _apply_tx_effects(
         # Point 2: a late check failed. The handler writes do not stay.
         if receipt_status != STATUS_SUCCESS and not rolled_back:
             _rollback()
-        if financed_claim:
-            # C is a book entry: the receipt keeps it for fee income and the
-            # statistics, but no balance pays it. The cash fees (base and
-            # data) are still owed.
+        if claim_elects_fee and receipt_status == STATUS_SUCCESS:
+            # Only the cash share is due. The financed share is a book entry:
+            # the receipt keeps it for fee income and the statistics.
             settlement = settle_fees(
-                sender_account.balance, tx_fee, current_data_fee, 0, 0
+                sender_account.balance,
+                tx_fee,
+                current_data_fee,
+                claim_cash_total,
+                0,
             )
         else:
             settlement = settle_fees(
@@ -754,7 +874,7 @@ def _apply_tx_effects(
                 _reject_new_sender()
             receipt_status = STATUS_FAILED
             transfer_amount = 0
-            financed_claim = False
+            claim_financed = False
             if not rolled_back:
                 # The handler writes (a claim payout) do not stay.
                 _rollback()
@@ -766,18 +886,19 @@ def _apply_tx_effects(
                     transfer_amount,
                 )
         if (
-            not financed_claim
-            and (
-                receipt.status != receipt_status
-                or settlement.transaction_fee != tx_fee
-                or settlement.data_fee != current_data_fee
-                or settlement.storage_fee != current_storage_fee
+            receipt.status != receipt_status
+            or settlement.transaction_fee != tx_fee
+            or settlement.data_fee != current_data_fee
+            or (
+                not claim_elects_fee
+                and settlement.storage_fee != current_storage_fee
             )
         ):
             # The receipt records the final status and the fees taken.
             tx_fee = settlement.transaction_fee
             current_data_fee = settlement.data_fee
-            current_storage_fee = settlement.storage_fee
+            if not claim_elects_fee:
+                current_storage_fee = settlement.storage_fee
             receipt = _build_receipt(current_storage_fee)
 
     # Operator bloom inserts and logs — top-level, with the final status.
@@ -805,7 +926,7 @@ def _apply_tx_effects(
     # once the receipt is final. The loan is bookkeeping: the fee is already
     # booked in the receipt for fee income and the statistics, and no
     # cash moved for it.
-    if not nested and financed_claim and receipt_status == STATUS_SUCCESS:
+    if not nested and claim_financed and receipt_status == STATUS_SUCCESS:
         treasury_account = block.accounts.get_account(
             address=TREASURY_ADDRESS, node=node
         )
@@ -813,14 +934,14 @@ def _apply_tx_effects(
             treasury_account = create_account()
         # One estimator prices every insured loan: the same smoothed blend of
         # the claimant's own history and the global counters, applied to the
-        # claim-cost principal C and rounded up. Earlier transactions of this
-        # block may have written the record, so read the pending exprs first.
+        # loan principal and rounded up. Earlier transactions of this block
+        # may have written the record, so read the pending exprs first.
         lookup = _PendingNodes(node, block.pending_exprs)
         borrower_record = load_user_record(
             lookup, treasury_account.data, transaction.sender, contact=block.contact
         )
         premium = insurance_interval_fee(
-            principal=claim_fee,
+            principal=claim_principal,
             loaned=borrower_record.loaned if borrower_record is not None else 0,
             defaulted=borrower_record.defaulted if borrower_record is not None else 0,
             block=block,
@@ -828,9 +949,9 @@ def _apply_tx_effects(
         loan = TreasuryLoanRecord(
             creation_block_number=int(block.height),
             loan_type=LoanType.CLAIM_COST,
-            discounted_amount=claim_fee,
-            payment_amount=_claim_fee_per_block(claim_fee, claim_quote),
-            paid_until_block=int(block.height),
+            discounted_amount=claim_principal,
+            payment_amount=claim_payment,
+            paid_until_block=claim_pointer,
             owner=TREASURY_ADDRESS,
             insurance_interval_fee=premium if premium is not None else 0,
         )

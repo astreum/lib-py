@@ -82,25 +82,25 @@ HEIGHT = 10
 
 def _build_claim_expr(claim) -> Expr:
     """Encode one claim tuple as its `Expr` link list."""
-    storage_id, slot_bytes, proof, nonce, lane = claim
+    storage_id, slot_bytes, proof, nonce, lane, mode = claim
     return link(
         bytes_(storage_id),
         link(
             bytes_(slot_bytes),
             link(
                 bytes_list_to_expr(proof),
-                link(int_(nonce), link(int_(lane), NIL)),
+                link(int_(nonce), link(int_(lane), link(int_(mode), NIL))),
             ),
         ),
     )
 
 
-def _build_claim_payload(claims) -> Expr:
+def _build_claim_payload(claims, prepay_blocks: int = 0) -> Expr:
     """Encode a list of claim tuples as the transaction data link list."""
-    payload = NIL
+    claims_expr = NIL
     for claim in reversed(claims):
-        payload = link(_build_claim_expr(claim), payload)
-    return payload
+        claims_expr = link(_build_claim_expr(claim), claims_expr)
+    return link(int_(prepay_blocks), link(claims_expr, NIL))
 
 
 def _slots(n: int = 5) -> list[Expr]:
@@ -115,6 +115,7 @@ def _claim_for(storage_id: bytes, slots: list[Expr], index: int) -> tuple:
         storage_id,
         encode_expr_to_bytes(slots[index]),
         generate_merkle_tree_proof(tree, index),
+        0,
         0,
         0,
     )
@@ -676,30 +677,32 @@ class TestClaimNetting(unittest.TestCase):
             sender,
             [(loan_id, self._loan_record(payment_amount=30, paid_until_block=4))],
         )
-        _, claim = self._seed_record_and_claim(sender, new_size=1000)
+        _, financed_claim = self._seed_record_and_claim(sender, new_size=1000)
+        # Mode 1 pays the claim's fee share in cash, so the payout is never
+        # charged for it.
+        claim = (*financed_claim[:5], 1)
         rent = 1000 * HEIGHT
         service = (HEIGHT - 4) * 30
-        amount = 10**9
 
         sender_before = self._balance(sender)
         storage_before = self._balance(STORAGE_ADDRESS)
-        self._submit_claim(sender, [claim], amount=amount)
+        self._submit_claim(sender, [claim])
 
         receipt = self.block.receipts[-1]
         self.assertEqual(receipt.status, STATUS_SUCCESS)
         self.assertGreater(receipt.storage_fee, 0)
-        # The amount pays the fee and transfers its remainder: the netting
-        # subtracts only the service, never the storage fee.
+        # The netting subtracts only the service. The cash fee is charged
+        # apart and credited to the storage account.
         self.assertEqual(
             self._balance(sender),
             sender_before
             + rent
             - service
             - receipt.base_fee
-            - amount,
+            - receipt.storage_fee,
         )
         self.assertEqual(
-            self._balance(STORAGE_ADDRESS), storage_before + amount
+            self._balance(STORAGE_ADDRESS), storage_before + receipt.storage_fee
         )
         self.assertEqual(self._balance(TREASURY_ADDRESS), service)
 

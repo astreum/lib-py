@@ -24,7 +24,8 @@ HELPERS_DIR = Path(__file__).resolve().parent
 if str(HELPERS_DIR) not in sys.path:
     sys.path.insert(0, str(HELPERS_DIR))
 
-from astreum.consensus.block.rate import calculate_quote_rate
+from astreum.consensus.block.rate import calculate_rate_fraction
+from astreum.consensus.models.statistics import BlockStatistics
 from astreum.consensus.models.statistics import BlockStatistics
 from astreum.consensus.constants import TREASURY_ADDRESS
 from astreum.consensus.models.receipt import STATUS_FAILED, STATUS_SUCCESS
@@ -48,16 +49,16 @@ from _helpers import (
     store_tx,
 )
 
-# The return rate is r = 250_000 / 1_000_000 = 1/4; the discount rate is
-# lower than that, so expected values must come from the block itself.
+# The settlement rate is r = 250_000 / 1_000_000 = 1/4, the same weighted
+# pair the previous block stores.
 STAKE = 1_000_000
 CTF = 250_000
 
 
 def expected_payment(principal: int, block) -> int:
-    """Return the per-block payment for *principal* at *block*'s discount rate."""
-    quote = calculate_quote_rate(block)
-    return (principal * quote.numerator + quote.denominator - 1) // quote.denominator
+    """Return the per-block payment for *principal* at *block*'s rate."""
+    rate = calculate_rate_fraction(block)
+    return (principal * rate.numerator + rate.denominator - 1) // rate.denominator
 
 
 def expected_insurance_interval_fee(

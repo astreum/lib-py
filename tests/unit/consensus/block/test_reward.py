@@ -54,7 +54,10 @@ class TestFeeIncome(unittest.TestCase):
         # The base reward is fee income, and the cumulative balance adds the
         # supply level of this block. The claim, tx-fee, and tx-byte counters
         # stand still.
-        self.assertEqual(statistics, BlockStatistics(8, 100, 300, 3))
+        self.assertEqual(
+            statistics,
+            BlockStatistics(8, 100, 300, 3, weighted_fees=1, weighted_balance=100),
+        )
 
     def test_fee_income_is_the_reward_plus_the_storage_fee(self):
         receipts = [

@@ -277,7 +277,7 @@ def settle_claim_payout(
     if service_total == 0:
         return payout
     if payout < service_total + premium_total:
-        # The rent is the provider's own money: it keeps the whole payout.
+        # The payout is the provider's own money: it keeps the whole payout.
         # Nothing is settled, so every pointer stays and the accrued service
         # and premium remain owed on the loans, to be collected later.
         return payout

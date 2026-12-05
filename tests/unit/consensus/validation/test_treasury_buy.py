@@ -1,9 +1,9 @@
 """Validation tests for the TREASURY_BUY (0x25) transaction code.
 
-A buyout transfers a loan's ownership for its price at the discount rate of
+A buyout transfers a loan's ownership for its price at the settlement rate of
 the buying block:
 
-    price = ceil(payment_amount / r_q)
+    price = ceil(payment_amount / r)
 
 The buyer pays the price and the ``tx.amount - price`` excess never leaves the
 buyer's account, so the buyer needs only ``price`` in balance. The price goes
@@ -26,7 +26,7 @@ if str(HELPERS_DIR) not in sys.path:
     sys.path.insert(0, str(HELPERS_DIR))
 
 from astreum.consensus.account import create_account
-from astreum.consensus.block.rate import calculate_quote_rate
+from astreum.consensus.block.rate import calculate_rate_fraction
 from astreum.consensus.transaction import apply_transaction, create_transaction
 from astreum.consensus.transaction.code import TransactionCode
 from astreum.consensus.transaction.treasury.record import (
@@ -34,7 +34,8 @@ from astreum.consensus.transaction.treasury.record import (
     TreasuryLoanRecord,
     TreasuryUserRecord,
 )
-from astreum.consensus.transaction.treasury.buy import _buyout_price, handle_treasury_buy
+from astreum.consensus.transaction.treasury.buy import handle_treasury_buy
+from astreum.consensus.transaction.treasury.utils import buyout_price
 from astreum.expression import NIL, bytes_, link
 from astreum.storage.radix import (
     RadixTree,
@@ -78,11 +79,11 @@ class TestTreasuryBuy(unittest.TestCase):
         return block
 
     def _price(self, block, payment_amount=PAYMENT):
-        """The discount-rate price at *block*: ceil(payment_amount / r_q)."""
-        quote = calculate_quote_rate(block)
+        """The rate price at *block*: ceil(payment_amount / r)."""
+        rate = calculate_rate_fraction(block)
         return (
-            payment_amount * quote.denominator + quote.numerator - 1
-        ) // quote.numerator
+            payment_amount * rate.denominator + rate.numerator - 1
+        ) // rate.numerator
 
     def _seed_loan_tx(self, borrower_pk):
         """Store a real borrow transaction; the loan is keyed by its hash.
@@ -199,12 +200,12 @@ class TestTreasuryBuy(unittest.TestCase):
             block.accounts.get_account(owner, self.node).balance, price,
         )
 
-    def test_buyout_price_rounds_the_quote_division_up(self):
+    def test_buyout_price_rounds_the_rate_division_up(self):
         self.assertEqual(
-            _buyout_price(payment_amount=100, quote=Fraction(3, 7)), 234,
+            buyout_price(payment_amount=100, rate=Fraction(3, 7)), 234,
         )
         self.assertEqual(
-            _buyout_price(payment_amount=100, quote=Fraction(1, 7)), 700,
+            buyout_price(payment_amount=100, rate=Fraction(1, 7)), 700,
         )
 
     def test_buy_refunds_the_excess_to_the_buyer(self):
@@ -353,12 +354,12 @@ class TestTreasuryBuy(unittest.TestCase):
             block.accounts.get_account(buyer_pk, self.node).balance, buyer_before,
         )
 
-    def test_buyout_price_is_undefined_without_a_positive_quote(self):
-        # ``calculate_quote_rate`` returns ``Fraction(0)`` when the previous
+    def test_buyout_price_is_undefined_without_a_positive_rate(self):
+        # ``calculate_rate_fraction`` returns ``Fraction(0)`` when the previous
         # block has no fee income, so the handler reaches the division and the
         # guard is load-bearing.
-        self.assertIsNone(_buyout_price(payment_amount=PAYMENT, quote=Fraction(0)))
-        self.assertIsNone(_buyout_price(payment_amount=0, quote=Fraction(1, 100)))
+        self.assertIsNone(buyout_price(payment_amount=PAYMENT, rate=Fraction(0)))
+        self.assertIsNone(buyout_price(payment_amount=0, rate=Fraction(1, 100)))
 
     def test_buy_recipient_not_treasury_fails(self):
         block = self._make_block(height=5)

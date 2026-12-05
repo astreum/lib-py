@@ -27,6 +27,8 @@ def _statistics_to_expr(statistics: BlockStatistics | None) -> Expr:
         statistics.total_loan_count,
         statistics.total_loaned,
         statistics.total_written_off,
+        statistics.weighted_fees,
+        statistics.weighted_balance,
     )
     entry: Expr = NIL
     for value in reversed(values):

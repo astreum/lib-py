@@ -92,14 +92,54 @@ class TestChainCounter(unittest.TestCase):
         self.assertEqual(_chain_counter(node), 0)
 
 
-def _claim(nonce, seed=0, slot_size=40, proof_len=3, lane=0):
-    """A claim: (storage_id, slot_expr_bytes, proof, nonce, lane)."""
+class TestCounterReservations(unittest.TestCase):
+    """A reservation must not outlive the transaction it was taken for."""
+
+    def setUp(self):
+        self.secret, self.public = _make_keys()
+        self.pk = _public_bytes(self.public)
+        self.node = _make_node(
+            self.pk, _AccountsStub(account=SimpleNamespace(counter=3))
+        )
+        self.node.storage_outstanding_counters = []
+        self.node.storage_counter_reserved_at = {}
+
+    def test_prune_drops_a_consumed_counter(self):
+        self.node.storage_outstanding_counters = [2, 3]
+        self.node.storage_counter_reserved_at = {2: 10, 3: 10}
+        claim_mod._prune_counters(self.node, SimpleNamespace(height=10))
+        self.assertEqual(self.node.storage_outstanding_counters, [3])
+        self.assertEqual(self.node.storage_counter_reserved_at, {3: 10})
+
+    def test_prune_releases_a_timed_out_counter(self):
+        self.node.storage_outstanding_counters = [3]
+        self.node.storage_counter_reserved_at = {3: 10}
+        claim_mod._prune_counters(
+            self.node,
+            SimpleNamespace(height=10 + claim_mod.COUNTER_RESERVATION_BLOCKS),
+        )
+        self.assertEqual(self.node.storage_outstanding_counters, [])
+        self.assertEqual(self.node.storage_counter_reserved_at, {})
+
+    def test_prune_keeps_a_recent_counter(self):
+        self.node.storage_outstanding_counters = [3]
+        self.node.storage_counter_reserved_at = {3: 10}
+        claim_mod._prune_counters(
+            self.node,
+            SimpleNamespace(height=10 + claim_mod.COUNTER_RESERVATION_BLOCKS - 1),
+        )
+        self.assertEqual(self.node.storage_outstanding_counters, [3])
+
+
+def _claim(nonce, seed=0, slot_size=40, proof_len=3, lane=0, mode=1):
+    """A claim: (storage_id, slot_expr_bytes, proof, nonce, lane, mode)."""
     return (
         bytes([seed]) * 32,
         bytes([seed + 1]) * slot_size,
         [bytes([seed, k]) * 16 for k in range(proof_len)],
         nonce,
         lane,
+        mode,
     )
 
 
@@ -128,9 +168,41 @@ class TestBuildMultiClaimTx(unittest.TestCase):
         self.assertEqual((tx1.counter, tx2.counter), (3, 4))
         self.assertNotEqual(tx1.expr().hash(), tx2.expr().hash())
 
+    def test_the_data_is_a_prepay_header_then_the_claims(self):
+        from astreum.expression import NIL, int_
+        from astreum.expression.helpers import resolve_list_exprs
+        from astreum.storage.workers.claim import _claim_expr
+
+        tx = _build_multi_claim_tx(self.node, [_claim(42)], self.secret, 0, 1)
+        header, missed = resolve_list_exprs(self.node, tx.data)
+        self.assertEqual(missed, [])
+        self.assertEqual(len(header), 2)
+        self.assertEqual(header[0].value, 0)
+        self.assertEqual(header[0].base, int_(0).base)
+        claims, missed = resolve_list_exprs(self.node, header[1])
+        self.assertEqual(missed, [])
+        self.assertEqual(len(claims), 1)
+        # The claim is six cells, and the sixth is the cash mode.
+        cells = []
+        current = claims[0]
+        while current is not None and current.base == "link" and current.head is not None:
+            cells.append(current.head)
+            current = current.tail
+        self.assertEqual(len(cells), 6)
+        self.assertEqual(cells[5].value, 1)
+        self.assertEqual(claims[0].hash(), _claim_expr(_claim(42)).hash())
+
+    def test_a_claim_without_a_mode_is_not_built(self):
+        from astreum.storage.workers.claim import _claim_expr
+
+        # The builder trusts the worker's six-cell claim; five cells would
+        # raise rather than leave the mode unset.
+        with self.assertRaises(ValueError):
+            _claim_expr(_claim(42)[:5])
+
 
 class TestSendBatch(unittest.TestCase):
-    """Send path: a batch goes out as soon as it has entries."""
+    """Send path: a batch goes out only when its payout exceeds its cost."""
 
     def setUp(self):
         self.secret, self.public = _make_keys()
@@ -146,7 +218,9 @@ class TestSendBatch(unittest.TestCase):
         with patch.object(claim_mod, "storage_fee", return_value=fee), patch(
             "astreum.consensus.transaction.send.send_transaction"
         ) as mock_send:
-            result, self.tx_bytes = _send_batch(self.node, self.head, entries, 5)
+            result, self.tx_bytes = _send_batch(
+                self.node, self.head, entries, 5, 10**9
+            )
         return result, mock_send
 
     def test_send_batch_profitable(self):
@@ -174,14 +248,56 @@ class TestSendBatch(unittest.TestCase):
         with patch.object(claim_mod, "storage_fee", return_value=10), patch(
             "astreum.consensus.transaction.send.send_transaction"
         ) as mock_send:
-            result, _ = _send_batch(self.node, self.head, self._entries(payout=1000), None)
+            result, _ = _send_batch(
+                self.node, self.head, self._entries(payout=1000), None, 10**9
+            )
         self.assertEqual(result.counter, 7)
         self.assertEqual(mock_send.call_args.args[1].counter, 7)
 
-    def test_send_batch_low_payout_still_sends(self):
+    def test_send_batch_below_cost_is_dropped(self):
         result, mock_send = self._send(self._entries(payout=1))
-        self.assertIsInstance(result, InFlight)
-        mock_send.assert_called_once()
+        self.assertIsNone(result)
+        mock_send.assert_not_called()
+
+    def test_send_batch_below_cost_releases_the_reserved_counter(self):
+        # A dropped batch is never broadcast, so its counter must go back.
+        # Holding it would make every later claim carry a counter the chain
+        # has not reached, and every one would fail validation.
+        self.node.storage_outstanding_counters = []
+        with patch.object(claim_mod, "storage_fee", return_value=10), patch(
+            "astreum.consensus.transaction.send.send_transaction"
+        ) as mock_send:
+            result, _ = _send_batch(
+                self.node, self.head, self._entries(payout=1), None, 10**9
+            )
+        self.assertIsNone(result)
+        mock_send.assert_not_called()
+        self.assertEqual(self.node.storage_outstanding_counters, [])
+
+    def test_send_batch_below_cost_releases_a_retry_counter(self):
+        # A lost-batch retry passes the original counter. A drop must free
+        # it too, or the next reservation is unreachable.
+        self.node.storage_outstanding_counters = [5]
+        with patch.object(claim_mod, "storage_fee", return_value=10), patch(
+            "astreum.consensus.transaction.send.send_transaction"
+        ):
+            result, _ = _send_batch(
+                self.node, self.head, self._entries(payout=1), 5, 10**9
+            )
+        self.assertIsNone(result)
+        self.assertEqual(self.node.storage_outstanding_counters, [])
+
+    def test_send_batch_failure_releases_a_retry_counter(self):
+        self.node.storage_outstanding_counters = [5]
+        with patch.object(claim_mod, "storage_fee", return_value=10), patch(
+            "astreum.consensus.transaction.send.send_transaction",
+            side_effect=RuntimeError("down"),
+        ):
+            result, _ = _send_batch(
+                self.node, self.head, self._entries(payout=1000), 5, 10**9
+            )
+        self.assertIsNone(result)
+        self.assertEqual(self.node.storage_outstanding_counters, [])
 
     def test_send_batch_reports_its_size(self):
         result, _ = self._send(self._entries(payout=1000))
@@ -198,7 +314,7 @@ class TestSendBatch(unittest.TestCase):
         with patch.object(claim_mod, "storage_fee", return_value=10), patch(
             "astreum.consensus.transaction.send.send_transaction", side_effect=RuntimeError("down")
         ):
-            result, _ = _send_batch(self.node, self.head, self._entries(payout=1000), 5)
+            result, _ = _send_batch(self.node, self.head, self._entries(payout=1000), 5, 10**9)
         self.assertIsNone(result)
 
 
@@ -260,7 +376,8 @@ class TestComputeClaim(unittest.TestCase):
         record = self._record()
         entries = self._run(record)
         self.assertEqual(len(entries), 1)
-        storage_id, slot_bytes, proof, nonce, lane, payout = entries[0]
+        storage_id, slot_bytes, proof, nonce, lane, mode, payout = entries[0]
+        self.assertEqual(mode, 1)
         self.assertEqual(storage_id, self.storage_id)
         self.assertEqual(lane, 0)
         self.assertEqual(payout, 100 * 5)
@@ -278,7 +395,7 @@ class TestComputeClaim(unittest.TestCase):
         from blake3 import blake3
 
         record = self._record()
-        (storage_id, slot_bytes, _proof, nonce, lane, _payout), = self._run(record, bits=8)
+        (storage_id, slot_bytes, _proof, nonce, lane, _mode, _payout), = self._run(record, bits=8)
         slot_id = self.ids[
             claim_mod._challenge_index(record.lanes[0].block_hash, storage_id, record.new_count, 0)
         ]
@@ -383,7 +500,7 @@ class TestSplitClaims(unittest.TestCase):
 
         expr = NIL
         for entry in reversed(group):
-            expr = link(claim_mod._claim_expr(entry[:5]), expr)
+            expr = link(claim_mod._claim_expr(entry[:6]), expr)
         return claim_mod._tree_bytes(expr)
 
     def test_small_claims_share_one_tx(self):
@@ -454,7 +571,7 @@ class TestClaimStep(unittest.TestCase):
         ), patch.object(
             claim_mod, "storage_record_from_storage", return_value=record
         ), patch.object(claim_mod, "fair_interval", return_value=interval), patch.object(
-            claim_mod, "calculate_quote_rate", return_value=Fraction(0)
+            claim_mod, "calculate_rate_fraction", return_value=Fraction(0)
         ), patch.object(
             claim_mod, "_build_claims", build
         ), patch(
@@ -533,7 +650,7 @@ class TestClaimStep(unittest.TestCase):
         with patch.object(claim_mod, "get_from_radix_tree_with_block", side_effect=radix), patch.object(
             claim_mod, "storage_record_from_storage", return_value=record
         ), patch.object(claim_mod, "fair_interval", return_value=50), patch.object(
-            claim_mod, "calculate_quote_rate", return_value=Fraction(0)
+            claim_mod, "calculate_rate_fraction", return_value=Fraction(0)
         ), patch.object(
             claim_mod, "_build_claims", MagicMock(return_value=[])
         ), patch(
@@ -567,7 +684,7 @@ class TestClaimStep(unittest.TestCase):
             return_value=(SimpleNamespace(hash=lambda: b"\x0e" * 32), None),
         ), patch.object(claim_mod, "storage_record_from_storage", return_value=record), patch.object(
             claim_mod, "fair_interval", return_value=50
-        ), patch.object(claim_mod, "calculate_quote_rate", return_value=Fraction(0)), patch.object(claim_mod, "_build_claims", build), patch(
+        ), patch.object(claim_mod, "calculate_rate_fraction", return_value=Fraction(0)), patch.object(claim_mod, "_build_claims", build), patch(
             "astreum.storage.workers.claim_schedule.storage_fee",
             return_value=0,
         ):
@@ -603,8 +720,9 @@ class TestClaimBid(unittest.TestCase):
         head = SimpleNamespace(height=40)
         built = {}
 
-        def build(*args):
+        def build(*args, **kwargs):
             built["base_fee"] = args[4]
+            built["prepay_blocks"] = kwargs.get("prepay_blocks")
             return SimpleNamespace(hash=b"h" * 32, expr=lambda: object())
 
         with patch.object(claim_mod, "_build_multi_claim_tx", side_effect=build), \
@@ -612,7 +730,7 @@ class TestClaimBid(unittest.TestCase):
              patch.object(claim_mod, "storage_fee", return_value=0), \
              patch("astreum.consensus.transaction.send.send_transaction"):
             in_flight, _ = _send_batch(
-                node, head, [(*_claim(42), 10)], 0
+                node, head, [(*_claim(42), 10)], 0, 0
             )
 
         self.assertIsNotNone(in_flight)

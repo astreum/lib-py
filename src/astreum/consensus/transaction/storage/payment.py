@@ -11,7 +11,7 @@ from astreum.expression.encoding import decode_expr_from_bytes
 from astreum.expression import ZERO32, NIL
 from astreum.storage.radix import get_from_radix_tree_with_block, put_in_radix_tree
 from astreum.consensus.transaction.model import Transaction
-from astreum.consensus.transaction.storage.initial import block_scope
+from astreum.consensus.transaction.storage.initial import block_scope, storage_walk_size
 from astreum.consensus.constants import PROVIDERS_PER_RECORD, TREASURY_ADDRESS
 from astreum.consensus.transaction.storage.difficulty import (
     distance_delta,
@@ -53,8 +53,9 @@ def _leading_zero_bits(buf: bytes) -> int:
     return zeros
 
 
-# A claim: (storage_id, slot_expr_bytes, proof, nonce, lane).
-Claim = tuple[bytes, bytes, list[bytes], int, int]
+# A claim: (storage_id, slot_expr_bytes, proof, nonce, lane, mode).
+# `mode` 0 finances the claim's fee share; 1 pays it in cash.
+Claim = tuple[bytes, bytes, list[bytes], int, int, int]
 
 
 def _is_nil(e: Expr | None) -> bool:
@@ -104,16 +105,17 @@ def _parse_claim(
           Link(Bytes(slot_expr_bytes),
             Link(<proof: list of Bytes(sibling hash), leaf to root>,
               Link(Int(nonce),
-                Link(Int(lane), NIL)))))
+                Link(Int(lane),
+                  Link(Int(mode), NIL))))))
 
     The proof carries no index: the challenge fixes it. The lane is 0 up to
-    ``PROVIDERS_PER_RECORD - 1``. Returns
-    ``(storage_id, slot_expr_bytes, proof, nonce, lane)``.
+    ``PROVIDERS_PER_RECORD - 1``. ``mode`` is 0 (finance) or 1 (cash).
+    Returns ``(storage_id, slot_expr_bytes, proof, nonce, lane, mode)``.
     """
-    items = _list_items(claim_expr, 5)
-    if items is None or len(items) != 5:
+    items = _list_items(claim_expr, 6)
+    if items is None or len(items) != 6:
         return None
-    storage_id_e, slot_e, proof_e, nonce_e, lane_e = items
+    storage_id_e, slot_e, proof_e, nonce_e, lane_e, mode_e = items
     if get_expr_builtin_tag(storage_id_e) != "bytes" or get_expr_builtin_tag(slot_e) != "bytes":
         return None
     try:
@@ -124,15 +126,20 @@ def _parse_claim(
         if get_expr_tag(lane_e, node, contact, block_hash) != "int":
             return None
         lane = get_expr_value(lane_e, node, contact, block_hash)
+        if get_expr_tag(mode_e, node, contact, block_hash) != "int":
+            return None
+        mode = get_expr_value(mode_e, node, contact, block_hash)
     except ValueError:
         return None
     if not 0 <= lane < PROVIDERS_PER_RECORD:
+        return None
+    if mode not in (0, 1):
         return None
     proof_items = _list_items(proof_e, MAX_PROOF_LEN)
     if proof_items is None or any(get_expr_builtin_tag(i) != "bytes" for i in proof_items):
         return None
     proof = [i.value for i in proof_items]
-    return storage_id_e.value, slot_e.value, proof, nonce, lane
+    return storage_id_e.value, slot_e.value, proof, nonce, lane, mode
 
 
 def challenge_index(
@@ -165,7 +172,7 @@ def _check_claim(
     Fetches nothing but the record: the claim carries the challenged slot and
     its proof, and the record carries the root they are checked against.
     """
-    storage_id, slot_bytes, proof, nonce, lane_number = claim
+    storage_id, slot_bytes, proof, nonce, lane_number, _mode = claim
 
     # 1. The record, from the storage trie
     record_head, record_block = get_from_radix_tree_with_block(
@@ -237,6 +244,36 @@ def _check_claim(
     return record, payout
 
 
+def _parse_header(
+    payload: Expr, node: Any, block: object
+) -> tuple[int, Expr] | None:
+    """Split the transaction data into its prepayment and its claims list.
+
+    The data is a two-item list::
+
+        Link(Int(prepay_blocks), Link(<claims list>, NIL))
+
+    Returns ``(prepay_blocks, claims_head)`` or None. A negative or
+    non-integer prepayment fails the whole transaction.
+    """
+    scope = block_scope(block)
+    header, missed = resolve_list_exprs(
+        node, payload, contact=block.contact, block_hash=scope
+    )
+    if missed or len(header) != 2:
+        return None
+    prepay_node, claims_node = header
+    try:
+        if get_expr_tag(prepay_node, node, block.contact, scope) != "int":
+            return None
+        prepay_blocks = get_expr_value(prepay_node, node, block.contact, scope)
+    except ValueError:
+        return None
+    if prepay_blocks < 0:
+        return None
+    return prepay_blocks, claims_node
+
+
 def handle_storage_payment_contract(
     *,
     node: Any,
@@ -245,43 +282,58 @@ def handle_storage_payment_contract(
     sender_account: Any,
     storage_account: Any,
     payload: Expr,
-) -> int:
+) -> tuple[int, int, list[tuple[int, int]]]:
     """Handle a storage-payment contract transaction.
 
-    ``payload`` is the transaction's ``data`` field, which is an Expr
-    representing a link list of claims.
+    ``payload`` is the transaction's ``data``: a two-item header with the
+    prepayment in blocks and the claims list. Each claim item is
+    ``(storage_id, slot_expr_bytes, proof, nonce, lane, mode)``.
 
-    Multi-claim: each claim is verified independently.  Invalid claims are
-    silently skipped.  The transaction succeeds if at least one claim is valid.
+    Multi-claim: each claim is verified independently. Invalid claims are
+    silently skipped. The transaction succeeds if at least one claim is valid.
     A valid claim pays the sender and rewrites its record at once, so a second
     claim on the same record in the same transaction no longer pays.
 
-    Settlement: a valid claim's rent nets against every accrued loan service
+    Settlement: a valid claim's payout nets against every accrued loan service
     of the sender. Each loan's owner receives its share, every settled loan's
     ``paid_until_block`` advances to this block, and the sender receives the
-    remainder. When the rent cannot cover the whole service, nothing is
-    settled and the sender keeps the whole rent; the service stays owed on
+    remainder. When the payout cannot cover the whole service, nothing is
+    settled and the sender keeps the whole payout; the service stays owed on
     the loans.
 
-    Returns the sum of the gross payouts of the valid claims. 0 means that no
-    claim was valid.
+    Returns ``(minted, prepay_blocks, items)``. ``minted`` is the sum of the
+    gross payouts of the valid claims; 0 means no claim was valid. ``items``
+    is ``(mode, weight)`` for every payload item in payload order. An item
+    that does not parse is recorded as cash, ``(1, weight)``. A malformed
+    header returns ``(0, 0, [])``, which fails the transaction.
     """
     try:
-        # Resolve the link list of claims
+        header = _parse_header(payload, node, block)
+        if header is None:
+            return 0, 0, []
+        prepay_blocks, claims_head = header
+
         claims_nodes, missed = resolve_list_exprs(
-            node, payload, contact=block.contact, block_hash=block_scope(block)
+            node, claims_head, contact=block.contact, block_hash=block_scope(block)
         )
         if missed:
-            return 0
+            return 0, prepay_blocks, []
 
         parsed_claims: list[Claim] = []
+        items: list[tuple[int, int]] = []
         for claim_node in claims_nodes:
+            weight = storage_walk_size(node, block, claim_node)
+            if weight is None:
+                return 0, prepay_blocks, []
             parsed = _parse_claim(claim_node, node, block.contact, block_scope(block))
-            if parsed is not None:
-                parsed_claims.append(parsed)
+            if parsed is None:
+                items.append((1, weight))
+                continue
+            items.append((parsed[5], weight))
+            parsed_claims.append(parsed)
 
         if not parsed_claims:
-            return 0
+            return 0, prepay_blocks, items
 
         minted = 0
         for claim in parsed_claims:
@@ -291,11 +343,11 @@ def handle_storage_payment_contract(
             record, payout = checked
             storage_id = claim[0]
 
-            # Settlement nets the claim's rent against every accrued loan
+            # Settlement nets the claim's payout against every accrued loan
             # service of the sender. Each loan's owner receives its share
-            # and every settled pointer advances to this block. A rent
+            # and every settled pointer advances to this block. A payout
             # smaller than the service pays no owner and settles nothing:
-            # the sender keeps the whole rent and the service stays owed.
+            # the sender keeps the whole payout and the service stays owed.
             treasury_account = block.accounts.get_account(TREASURY_ADDRESS, node)
             if treasury_account is None:
                 credited = payout
@@ -346,6 +398,6 @@ def handle_storage_payment_contract(
                     takeover_position(elapsed, delta), fair_interval(block.previous_block)
                 )
 
-        return minted
+        return minted, prepay_blocks, items
     except Exception:
-        return 0
+        return 0, 0, []

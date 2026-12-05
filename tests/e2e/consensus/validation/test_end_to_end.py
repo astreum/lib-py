@@ -103,7 +103,7 @@ def _slot_ids(blob):
     return [chunk for chunk in chunks if chunk != ZERO32]
 
 
-def _claim(storage_id, slots, index, nonce=0, lane=0):
+def _claim(storage_id, slots, index, nonce=0, lane=0, mode=1):
     tree = create_merkle_tree([s.hash() for s in slots])
     return link(
         bytes_(storage_id),
@@ -111,17 +111,17 @@ def _claim(storage_id, slots, index, nonce=0, lane=0):
             bytes_(encode_expr_to_bytes(slots[index])),
             link(
                 bytes_list_to_expr(generate_merkle_tree_proof(tree, index)),
-                link(int_(nonce), link(int_(lane), NIL)),
+                link(int_(nonce), link(int_(lane), link(int_(mode), NIL))),
             ),
         ),
     )
 
 
 def _claims(*claims):
-    payload = NIL
+    claims_expr = NIL
     for claim in reversed(claims):
-        payload = link(claim, payload)
-    return payload
+        claims_expr = link(claim, claims_expr)
+    return link(int_(0), link(claims_expr, NIL))
 
 
 class Fixture:
@@ -236,7 +236,7 @@ class Fixture:
                 bytes_(encode_expr_to_bytes(SEED_SLOTS[challenged])),
                 link(
                     bytes_list_to_expr(generate_merkle_tree_proof(tree, wrong_slot)),
-                    link(int_(0), link(int_(0), NIL)),
+                    link(int_(0), link(int_(0), link(int_(1), NIL))),
                 ),
             ),
         )

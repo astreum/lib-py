@@ -37,12 +37,12 @@ def payout_due(lane_height: int, new_size: int, r_you_per_block: float) -> int:
     """Return the height at which a lane's accrued payout covers its tail.
 
     A financed claim's cost is its per-block service tail. At the wanted
-    rate that tail is worth ``1 / r_you``, so the lane waits until its rent
+    rate that tail is worth ``1 / r_you``, so the lane waits until its payout
     has accrued that much.
 
     Args:
         lane_height: The height the lane's payout accrues from.
-        new_size: The record's bytes, its rent per block.
+        new_size: The record's bytes, its payout per block.
         r_you_per_block: The wanted growth per block as a fraction.
 
     Returns:
@@ -73,33 +73,33 @@ def profit_floor(new_size: int, service: int) -> int:
     """Return the blocks a lane must accrue to cover its loan service.
 
     Args:
-        new_size: The record's bytes, its rent per block.
+        new_size: The record's bytes, its payout per block.
         service: The per-block service of the new loan.
 
     Returns:
-        The first whole block count at which the rent covers the service,
+        The first whole block count at which the payout covers the service,
         never less than one.
     """
     return max(1, -(-service // new_size))
 
 
-def claim_service(cost: int, quote) -> int:
+def claim_service(cost: int, rate) -> int:
     """Return the per-block service a claim loan pays for a claim cost.
 
-    This is ``ceil(cost * r_q)``, the same ceiling ``apply.py`` writes when
-    it originates a ``CLAIM_COST`` loan. The quote is an exact `Fraction`,
+    This is ``ceil(cost * r)``, the same ceiling ``apply.py`` writes when
+    it originates a ``CLAIM_COST`` loan. The rate is an exact `Fraction`,
     so the ceiling is integer arithmetic.
 
     Args:
         cost: The claim's cash cost ``C``.
-        quote: The block's quote ``r_q``.
+        rate: The block's settlement rate ``r``.
 
     Returns:
         The per-block service. Zero when either input is not positive.
     """
-    if cost <= 0 or quote <= 0:
+    if cost <= 0 or rate <= 0:
         return 0
-    return (cost * quote.numerator + quote.denominator - 1) // quote.denominator
+    return (cost * rate.numerator + rate.denominator - 1) // rate.denominator
 
 
 def holder_due(lane_height: int, fair_interval: int | None, inclusion_delay: int) -> int:

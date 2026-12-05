@@ -10,12 +10,32 @@ sys.path.insert(0, "src")
 
 from astreum.storage.workers import claim as claim_mod
 from astreum.storage.workers.claim_flow import InFlight
+from astreum.consensus.transaction.treasury.record import LoanType
 
 A, B, C = b"\x0a" * 32, b"\x0b" * 32, b"\x0c" * 32
 
 
 def _entry(storage_id=A):
-    return (storage_id, b"slot", [b"\x00" * 32], 1, 0, 10)
+    return (storage_id, b"slot", [b"\x00" * 32], 1, 0, 1, 10)
+
+
+def _loan(
+    loan_id,
+    payment=10,
+    insurance=2,
+    paid_until=100,
+    loan_type=LoanType.CLAIM_COST,
+):
+    return (
+        loan_id,
+        SimpleNamespace(
+            loan_type=loan_type,
+            payment_amount=payment,
+            insurance_interval_fee=insurance,
+            paid_until_block=paid_until,
+            discounted_amount=payment * 100,
+        ),
+    )
 
 
 class _Steps:
@@ -71,7 +91,7 @@ class TestClaimLoop(unittest.TestCase):
         self.scan = lambda node, batch=None: iter(self.records)
         self.confirm = None
 
-    def _send(self, node, head, entries, counter):
+    def _send(self, node, head, entries, counter, balance):
         counter = self.counter if counter is None else counter
         return InFlight(counter, node.latest_block.height, entries, tx_bytes=100), 100
 
@@ -261,7 +281,7 @@ class TestClaimLoop(unittest.TestCase):
         ), patch.object(
             claim_mod, "storage_record_from_storage", MagicMock(return_value=record)
         ), patch.object(claim_mod, "fair_interval", lambda h: None), patch.object(
-            claim_mod, "calculate_quote_rate", lambda h: Fraction(0)
+            claim_mod, "calculate_rate_fraction", lambda h: Fraction(0)
         ), patch.object(claim_mod, "_build_claims", build):
             claim_mod._claim_step(
                 self.node, head, object(), [A], queue, {}, 0, lambda: False
@@ -289,7 +309,7 @@ class TestClaimLoop(unittest.TestCase):
     def test_bytes_per_claim_from_last_send(self):
         entries = [_entry(A), _entry(B), _entry(C)]
         self.step.return_value = entries
-        self.send.side_effect = lambda node, head, e, counter: (
+        self.send.side_effect = lambda node, head, e, counter, balance: (
             InFlight(self.counter if counter is None else counter, head.height, e, tx_bytes=900),
             900,
         )
@@ -301,7 +321,7 @@ class TestClaimLoop(unittest.TestCase):
     def test_bytes_per_claim_from_a_dropped_batch(self):
         entries = [_entry(A), _entry(B), _entry(C)]
         self.step.return_value = entries
-        self.send.side_effect = lambda node, head, e, counter: (None, 900)
+        self.send.side_effect = lambda node, head, e, counter, balance: (None, 900)
         self._run([self._at(10), self._at(11)])
         self.assertEqual(self.step.call_count, 2)
         self.assertEqual(self.step.call_args_list[0].args[6], 0)
@@ -330,7 +350,7 @@ class TestClaimLoop(unittest.TestCase):
 
         self.step.side_effect = step
         patches = [
-            patch.object(claim_mod, "_build_multi_claim_tx", lambda *a: SimpleNamespace(hash=b"h", expr=lambda: None)),
+            patch.object(claim_mod, "_build_multi_claim_tx", lambda *a, **kw: SimpleNamespace(hash=b"h", expr=lambda: None)),
             patch.object(claim_mod, "_tree_bytes", lambda expr: 100),
             patch.object(claim_mod, "storage_fee", lambda n: 0),
         ]
@@ -423,6 +443,327 @@ class TestClaimLoop(unittest.TestCase):
         self.assertIn((11, A), heaps[1])
         self.assertEqual(heaps[1].count((11, A)), 1)
 
+    def test_first_included_claim_sets_no_gap(self):
+        self._run([self._at(10), self._at(10, counter=1)])
+        self.assertIsNone(getattr(self.node, "storage_claim_gap", None))
+        self.assertEqual(getattr(self.node, "storage_claim_gap_count", 0), 0)
+        self.assertEqual(self.node.storage_last_claim_height, 10)
+
+    def test_included_claim_moves_the_running_mean(self):
+        self.node.storage_last_claim_height = 6
+        self.node.storage_claim_gap = 10
+        self.node.storage_claim_gap_count = 3
+        self._run([self._at(10), self._at(10, counter=1)])
+        self.assertEqual(self.node.storage_claim_gap, 8)
+        self.assertEqual(self.node.storage_claim_gap_count, 4)
+        self.assertEqual(self.node.storage_last_claim_height, 10)
+
+    def test_target_runway_is_the_gap_plus_the_delay(self):
+        self.node.storage_claim_gap = 7
+        self.node.storage_claim_inclusion_delay = 3
+        self.assertEqual(claim_mod._target_runway(self.node), 10)
+
+    def test_no_target_before_the_first_gap(self):
+        self.assertIsNone(claim_mod._target_runway(self.node))
+
+    def _built(
+        self,
+        gap=None,
+        delay=3,
+        rate=Fraction(1, 100),
+        balance=0,
+        mode=1,
+        losses=0,
+        held=0,
+        projected_rate=Fraction(1, 100),
+    ):
+        self.node.storage_secret_key = object()
+        self.node.storage_claim_bid = 1
+        self.node.config = SimpleNamespace(chain_id=1)
+        self.node.storage_claim_gap = gap
+        self.node.storage_claim_gap_count = 0 if gap is None else 1
+        self.node.storage_claim_inclusion_delay = delay
+        self.node.storage_lane_losses = losses
+        self.node.storage_lane_blocks_held = held
+        head = self._head(10)
+        self.node.latest_block = head
+        build = MagicMock(
+            return_value=SimpleNamespace(hash=b"h", expr=lambda: None)
+        )
+        entry = _entry()
+        entry = (*entry[:5], mode, entry[6])
+        with patch.object(claim_mod, "_build_multi_claim_tx", build), patch.object(
+            claim_mod, "_tree_bytes", lambda expr: 100
+        ), patch.object(claim_mod, "storage_fee", lambda n: 10), patch.object(
+            claim_mod, "calculate_rate_fraction", lambda b: rate
+        ), patch.object(
+            claim_mod,
+            "estimate_rate",
+            lambda *a, **k: (
+                None
+                if projected_rate is None
+                else {"projected_rate": projected_rate}
+            ),
+        ), patch.object(
+            claim_mod, "_loan_premium", lambda *a: 0
+        ), patch(
+            "astreum.consensus.transaction.send.send_transaction"
+        ):
+            claim_mod._send_batch(self.node, head, [entry], 0, balance)
+        return build
+
+    def _built_prepay(self, **kwargs):
+        return self._built(**kwargs).call_args.kwargs["prepay_blocks"]
+
+    def test_prepay_is_zero_for_a_cash_batch(self):
+        # A cash claim has no loan to prepay; the chain rejects a nonzero
+        # prepayment when the financed share is zero.
+        build = self._built(gap=10, balance=10**9)
+        self.assertEqual(build.call_args.kwargs["prepay_blocks"], 0)
+        self.assertEqual(build.call_args.args[1][0][5], 1)
+
+    def test_a_funded_batch_pays_cash(self):
+        build = self._built(gap=10, balance=10**9)
+        self.assertEqual([claim[5] for claim in build.call_args.args[1]], [1])
+
+    def test_an_unfunded_batch_finances(self):
+        build = self._built(gap=10, balance=0)
+        self.assertEqual([claim[5] for claim in build.call_args.args[1]], [0])
+        self.assertEqual(build.call_args.kwargs["prepay_blocks"], 13)
+
+    def test_a_retry_redecides_the_mode_from_the_balance(self):
+        # A financed retry that now has cash must not stay financed.
+        build = self._built(gap=10, balance=10**9, mode=0)
+        self.assertEqual([claim[5] for claim in build.call_args.args[1]], [1])
+        self.assertEqual(build.call_args.kwargs["prepay_blocks"], 0)
+
+    def test_prepay_is_zero_before_the_first_gap(self):
+        self.assertEqual(self._built_prepay(gap=None), 0)
+
+    def test_prepay_is_the_measured_target_for_a_financed_batch(self):
+        self.assertEqual(self._built_prepay(gap=10), 13)
+
+    def test_prepay_stops_one_block_below_the_wall(self):
+        self.assertEqual(self._built_prepay(gap=100, delay=10), 49)
+
+    def test_prepay_is_zero_at_a_zero_rate(self):
+        self.assertEqual(self._built_prepay(gap=10, rate=Fraction(0)), 0)
+
+    def test_a_loan_is_taken_when_it_is_cheaper_than_cash(self):
+        # The estimated rate is above the current rate, so the close price
+        # is below the fee and the loan costs less than paying cash.
+        build = self._built(
+            gap=10,
+            balance=10**9,
+            losses=1,
+            held=1,
+            projected_rate=Fraction(11, 100),
+        )
+        self.assertEqual([claim[5] for claim in build.call_args.args[1]], [0])
+        self.assertEqual(build.call_args.kwargs["prepay_blocks"], 13)
+
+    def test_a_loan_stays_cash_when_the_estimated_rate_is_flat(self):
+        build = self._built(
+            gap=10,
+            balance=10**9,
+            losses=1,
+            held=1,
+            projected_rate=Fraction(1, 100),
+        )
+        self.assertEqual([claim[5] for claim in build.call_args.args[1]], [1])
+
+    def test_a_loan_needs_an_estimated_rate(self):
+        build = self._built(
+            gap=10,
+            balance=10**9,
+            losses=1,
+            held=1,
+            projected_rate=None,
+        )
+        self.assertEqual([claim[5] for claim in build.call_args.args[1]], [1])
+
+    def test_a_loan_needs_a_measured_life(self):
+        build = self._built(
+            gap=10,
+            balance=10**9,
+            losses=0,
+            held=0,
+            projected_rate=Fraction(11, 100),
+        )
+        self.assertEqual([claim[5] for claim in build.call_args.args[1]], [1])
+
+    def _repay_node(self, autopay=True, height=80):
+        return SimpleNamespace(
+            config=SimpleNamespace(chain_id=1, storage_loan_autopay=autopay),
+            storage_public_key_bytes=A,
+            storage_secret_key=object(),
+            storage_claim_bid=0,
+            storage_claim_gap=50,
+            storage_claim_gap_count=1,
+            storage_claim_inclusion_delay=0,
+            storage_outstanding_counters=[],
+            logger=logging.getLogger("test_claim_loop"),
+            latest_block=self._head(height),
+        )
+
+    def _send_repays(self, node, loans, balance, book, fee=lambda n: 0):
+        sent = []
+
+        def build(node_, loan_id, amount, counter):
+            return SimpleNamespace(
+                expr=lambda: None, loan_id=loan_id, amount=amount
+            )
+
+        with patch.object(claim_mod, "_repay_tx", side_effect=build), patch.object(
+            claim_mod, "_tree_bytes", lambda expr: 100
+        ), patch.object(claim_mod, "storage_fee", fee), patch(
+            "astreum.consensus.transaction.send.send_transaction"
+        ) as send:
+            send.side_effect = lambda n, tx: sent.append(tx)
+            count = claim_mod._send_repays(
+                node, node.latest_block, loans, balance, book
+            )
+        return count, sent
+
+    def test_autopay_off_sends_nothing(self):
+        node = self._repay_node(autopay=False)
+        book = {"target_runway": 50, "worst_runway": 0, "rows": []}
+        count, sent = self._send_repays(node, [_loan(B)], 10**9, book)
+        self.assertEqual(count, 0)
+        self.assertEqual(sent, [])
+
+    def test_autopay_waits_at_half_the_target(self):
+        node = self._repay_node()
+        book = {"target_runway": 50, "worst_runway": 25, "rows": []}
+        count, sent = self._send_repays(node, [_loan(B)], 10**9, book)
+        self.assertEqual(count, 0)
+        self.assertEqual(sent, [])
+
+    def test_autopay_waits_for_the_previous_repays(self):
+        node = self._repay_node()
+        node.storage_outstanding_counters = [0]
+        book = {"target_runway": 50, "worst_runway": 0, "rows": []}
+        count, sent = self._send_repays(node, [_loan(B)], 10**9, book)
+        self.assertEqual(count, 0)
+        self.assertEqual(sent, [])
+
+    def test_autopay_repays_each_loan_most_overdue_first(self):
+        node = self._repay_node()
+        loans = [_loan(A, paid_until=90), _loan(B, paid_until=80)]
+        book = {"target_runway": 50, "worst_runway": 0, "rows": []}
+        count, sent = self._send_repays(node, loans, 10**9, book)
+        self.assertEqual(count, 2)
+        self.assertEqual([tx.loan_id for tx in sent], [B, A])
+        self.assertEqual([tx.amount for tx in sent], [500, 400])
+
+    def test_autopay_caps_the_total_by_the_balance(self):
+        node = self._repay_node()
+        loans = [_loan(A, paid_until=90), _loan(B, paid_until=80)]
+        book = {"target_runway": 50, "worst_runway": 0, "rows": []}
+        count, sent = self._send_repays(node, loans, 25, book)
+        self.assertEqual(count, 1)
+        self.assertEqual([tx.loan_id for tx in sent], [B])
+        self.assertEqual([tx.amount for tx in sent], [20])
+
+    def test_autopay_reserves_the_transaction_cost(self):
+        node = self._repay_node()
+        book = {"target_runway": 50, "worst_runway": 0, "rows": []}
+        # The cost is 200 and service is 12, so the minimum is 17 blocks and
+        # the balance funds exactly that. Without the reservation the cap
+        # would spend the cost twice and send 33 blocks.
+        count, sent = self._send_repays(
+            node, [_loan(B, paid_until=80)], 404, book, fee=lambda n: 100
+        )
+        self.assertEqual(count, 1)
+        self.assertEqual([tx.amount for tx in sent], [170])
+
+    def test_autopay_buys_enough_blocks_to_cover_the_transaction(self):
+        node = self._repay_node()
+        book = {"target_runway": 50, "worst_runway": 0, "rows": []}
+        count, sent = self._send_repays(
+            node, [_loan(B, paid_until=80)], 10**9, book, fee=lambda n: 1000
+        )
+        self.assertEqual(count, 1)
+        cost = 2000
+        self.assertGreaterEqual(sent[0].amount // 10, (cost + 11) // 12)
+
+    def _close_book(self, price=100, close=True, loan_id=B):
+        return {
+            "rows": [
+                {
+                    "loan_id": loan_id,
+                    "close": close,
+                    "close_price": price,
+                    "close_break_even": Fraction(10),
+                }
+            ]
+        }
+
+    def _send_closes(self, node, balance, book, fee=lambda n: 0):
+        sent = []
+
+        def build(node_, loan_id, amount, counter):
+            return SimpleNamespace(
+                expr=lambda: None, amount=amount, counter=counter
+            )
+
+        with patch.object(claim_mod, "_close_tx", side_effect=build), patch.object(
+            claim_mod, "_tree_bytes", lambda expr: 100
+        ), patch.object(claim_mod, "storage_fee", fee), patch(
+            "astreum.consensus.transaction.send.send_transaction"
+        ) as send:
+            send.side_effect = lambda n, tx: sent.append(tx)
+            spent = claim_mod._send_closes(
+                node, node.latest_block, balance, book
+            )
+        return spent, sent
+
+    def test_close_is_sent_when_the_loan_is_marked(self):
+        node = self._repay_node()
+        spent, sent = self._send_closes(node, 1000, self._close_book())
+        self.assertEqual(spent, 100)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0].amount, 100)
+
+    def test_close_is_off_when_autopay_is_off(self):
+        node = self._repay_node(autopay=False)
+        spent, sent = self._send_closes(node, 1000, self._close_book())
+        self.assertEqual(spent, 0)
+        self.assertEqual(sent, [])
+
+    def test_close_is_skipped_when_the_balance_is_short(self):
+        node = self._repay_node()
+        spent, sent = self._send_closes(
+            node, 50, self._close_book(), fee=lambda n: 100
+        )
+        self.assertEqual(spent, 0)
+        self.assertEqual(sent, [])
+
+    def test_close_waits_when_the_loan_is_not_marked(self):
+        node = self._repay_node()
+        spent, sent = self._send_closes(
+            node, 1000, self._close_book(close=False)
+        )
+        self.assertEqual(spent, 0)
+        self.assertEqual(sent, [])
+
+    def test_close_releases_its_counter_on_a_send_failure(self):
+        node = self._repay_node()
+        node.storage_outstanding_counters = []
+        with patch.object(claim_mod, "_close_tx", return_value=SimpleNamespace(
+            expr=lambda: None, amount=100, counter=0
+        )), patch.object(
+            claim_mod, "_tree_bytes", lambda expr: 100
+        ), patch.object(claim_mod, "storage_fee", lambda n: 0), patch(
+            "astreum.consensus.transaction.send.send_transaction",
+            side_effect=RuntimeError("down"),
+        ):
+            spent = claim_mod._send_closes(
+                node, node.latest_block, 1000, self._close_book()
+            )
+        self.assertEqual(spent, 0)
+        self.assertEqual(node.storage_outstanding_counters, [])
+
     def _record(self, *lanes, new_size=13_000):
         import types
 
@@ -439,7 +780,7 @@ class TestClaimLoop(unittest.TestCase):
         record,
         due=60,
         choice=None,
-        quote=None,
+        rate=None,
         build=None,
         fair=50,
         block=None,
@@ -483,16 +824,18 @@ class TestClaimLoop(unittest.TestCase):
             ),
             patch.object(claim_mod, "_build_claims", build),
         ]
-        if quote is not None:
+        if rate is not None:
             from fractions import Fraction
 
-            quote_value = Fraction(*quote)
+            rate_value = Fraction(*rate)
         else:
             from fractions import Fraction
 
-            quote_value = Fraction(0)
+            rate_value = Fraction(0)
         patches.append(
-            patch.object(claim_mod, "calculate_quote_rate", lambda h: quote_value)
+            patch.object(
+                claim_mod, "calculate_rate_fraction", lambda h: rate_value
+            )
         )
         for p in patches:
             p.start()
@@ -532,7 +875,7 @@ class TestClaimLoop(unittest.TestCase):
         with patch.object(claim_mod, "claim_cost", lambda *a: 1461):
             record = self._record((A, 50), new_size=1)
             entries, queue, _ = self._step_once(
-                record, due=10, choice=LaneChoice(0, 0), quote=(1, 1461), build=build
+                record, due=10, choice=LaneChoice(0, 0), rate=(1, 1461), build=build
             )
             self.assertEqual(entries, [])
             self.assertEqual(build.call_count, 0)
@@ -541,7 +884,7 @@ class TestClaimLoop(unittest.TestCase):
             record = self._record((A, 50), new_size=2)
             self.node.storage_profit_records = {}
             self._step_once(
-                record, due=10, choice=LaneChoice(0, 0), quote=(1, 1461), build=build
+                record, due=10, choice=LaneChoice(0, 0), rate=(1, 1461), build=build
             )
             self.assertEqual(build.call_count, 1)
 
@@ -552,16 +895,82 @@ class TestClaimLoop(unittest.TestCase):
         head = self._head(10)
         self.node.latest_block = head
         tx = SimpleNamespace(hash=b"h", expr=lambda: None)
-        with patch.object(claim_mod, "_build_multi_claim_tx", lambda *a: tx), \
+        with patch.object(claim_mod, "_build_multi_claim_tx", lambda *a, **kw: tx), \
              patch.object(claim_mod, "_tree_bytes", lambda expr: 100), \
              patch.object(claim_mod, "storage_fee", lambda n: 0), \
              patch("astreum.consensus.transaction.send.send_transaction") as send:
             in_flight, tx_bytes = claim_mod._send_batch(
-                self.node, head, [_entry()], 0
+                self.node, head, [_entry()], 0, 0
             )
         self.assertIsNotNone(in_flight)
         self.assertEqual(tx_bytes, 100)
         send.assert_called_once()
+
+    def _send_one(self, payout, bid=10, tx_bytes=100, fee=lambda n: 0):
+        self.node.storage_secret_key = object()
+        self.node.storage_claim_bid = bid
+        self.node.config = SimpleNamespace(chain_id=1)
+        head = self._head(10)
+        self.node.latest_block = head
+        entry = (A, b"slot", [b"\x00" * 32], 1, 0, 1, payout)
+        tx = SimpleNamespace(hash=b"h", expr=lambda: None)
+        with patch.object(
+            claim_mod, "_build_multi_claim_tx", lambda *a, **kw: tx
+        ), patch.object(
+            claim_mod, "_tree_bytes", lambda expr: tx_bytes
+        ), patch.object(
+            claim_mod, "storage_fee", fee
+        ), patch(
+            "astreum.consensus.transaction.send.send_transaction"
+        ) as send:
+            in_flight, size = claim_mod._send_batch(
+                self.node, head, [entry], 0, 10**9
+            )
+        return in_flight, size, send
+
+    def test_batch_below_its_cost_is_not_sent(self):
+        in_flight, size, send = self._send_one(payout=9, bid=10)
+        self.assertIsNone(in_flight)
+        self.assertEqual(size, 100)
+        send.assert_not_called()
+
+    def test_batch_equal_to_its_cost_is_not_sent(self):
+        in_flight, size, send = self._send_one(payout=10, bid=10)
+        self.assertIsNone(in_flight)
+        self.assertEqual(size, 100)
+        send.assert_not_called()
+
+    def test_batch_above_its_cost_is_sent(self):
+        in_flight, size, send = self._send_one(payout=11, bid=10)
+        self.assertIsNotNone(in_flight)
+        self.assertEqual(size, 100)
+        send.assert_called_once()
+
+    def test_a_dropped_batch_returns_its_entries_to_the_queue(self):
+        self.real_send = True
+        self.records = [A]
+        self.node.storage_secret_key = object()
+        self.node.storage_claim_band = 1
+        tx = SimpleNamespace(hash=b"h", expr=lambda: None)
+        patches = [
+            patch.object(
+                claim_mod, "estimate_transaction_base_fee", lambda n, h: 1000
+            ),
+            patch.object(claim_mod, "_build_multi_claim_tx", lambda *a, **kw: tx),
+            patch.object(claim_mod, "_tree_bytes", lambda expr: 100),
+            patch.object(claim_mod, "storage_fee", lambda n: 6),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        with patch(
+            "astreum.consensus.transaction.send.send_transaction"
+        ) as send:
+            self._run([self._at(10), self._at(11)])
+        send.assert_not_called()
+        self.assertEqual(self.step.call_count, 2)
+        self.assertEqual(self.step.call_args_list[0].args[3], [A])
+        self.assertIn(A, self.step.call_args_list[1].args[3])
 
     def test_snapshot_writes_the_winning_lane_height(self):
         record = self._record((A, 50), (B, 20))
@@ -582,7 +991,7 @@ class TestClaimLoop(unittest.TestCase):
         self.node.storage_public_key_bytes = A
         self.node.storage_claim_bid = 1
         with patch.object(claim_mod, "get_from_radix_tree_with_block", MagicMock(return_value=(None, None))), \
-             patch.object(claim_mod, "calculate_quote_rate", lambda h: Fraction(0)), \
+             patch.object(claim_mod, "calculate_rate_fraction", lambda h: Fraction(0)), \
              patch.object(claim_mod, "fair_interval", lambda h: None):
             claim_mod._claim_step(
                 self.node, self._head(10), object(), [A], _queue(), {}, 0, lambda: False
@@ -604,7 +1013,7 @@ class TestClaimLoop(unittest.TestCase):
         ), patch.object(
             claim_mod, "storage_record_from_storage", side_effect=read
         ), patch.object(
-            claim_mod, "calculate_quote_rate", lambda h: Fraction(0)
+            claim_mod, "calculate_rate_fraction", lambda h: Fraction(0)
         ), patch.object(claim_mod, "fair_interval", lambda h: None):
             with self.assertLogs("test_claim_loop", level="DEBUG") as logs:
                 claim_mod._claim_step(
@@ -642,7 +1051,7 @@ class TestClaimLoop(unittest.TestCase):
         head.storage_difficulty = 0
         with patch.object(claim_mod, "get_from_radix_tree_with_block", MagicMock(return_value=(_record_head(), None))), \
              patch.object(claim_mod, "storage_record_from_storage", MagicMock(return_value=record)), \
-             patch.object(claim_mod, "calculate_quote_rate", lambda h: Fraction(0)), \
+             patch.object(claim_mod, "calculate_rate_fraction", lambda h: Fraction(0)), \
              patch.object(claim_mod, "fair_interval", lambda h: None), \
              patch.object(claim_mod, "plan_record", MagicMock(return_value=(None, 60))):
             with self.assertLogs("test_claim_loop", level="INFO") as logs:
@@ -669,7 +1078,7 @@ class TestClaimLoop(unittest.TestCase):
         self.node.storage_claim_bid = 1
         self.node.storage_claim_hash_rate = 5.0
         self.node.storage_claim_inclusion_delay = 1
-        build = MagicMock(return_value=[(B, b"slot", [], 1, 0, 10)])
+        build = MagicMock(return_value=[(B, b"slot", [], 1, 0, 1, 10)])
         queue = ClaimQueue()
         with patch.object(
             claim_mod,
@@ -683,7 +1092,7 @@ class TestClaimLoop(unittest.TestCase):
             "storage_record_from_storage",
             lambda node, storage_id, **kwargs: records[storage_id],
         ), patch.object(claim_mod, "fair_interval", lambda h: 50), patch.object(
-            claim_mod, "calculate_quote_rate", lambda h: Fraction(0)
+            claim_mod, "calculate_rate_fraction", lambda h: Fraction(0)
         ), patch.object(
             claim_mod, "plan_record", MagicMock(return_value=(LaneChoice(0, 0), 10))
         ), patch.object(claim_mod, "_build_claims", build):
@@ -697,7 +1106,7 @@ class TestClaimLoop(unittest.TestCase):
 
         entries = [_entry(A), _entry(B), _entry(C)]
         self.step.return_value = entries
-        self.send.side_effect = lambda node, head, e, counter: (
+        self.send.side_effect = lambda node, head, e, counter, balance: (
             InFlight(self.counter if counter is None else counter, head.height, e, tx_bytes=900),
             900,
         )

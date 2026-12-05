@@ -85,7 +85,7 @@ def handle_treasury_claim(
     # An insured loan takes the owner-initiated insurance claim (Plan C,
     # Task 3). Initiation is permissionless: any sender may claim and pays the
     # claim's own fees, while the payout always goes to the loan's owner. The
-    # missed service is simply PAID as new money, like rent; nothing is
+    # missed service is simply PAID as new money, like a payout; nothing is
     # transferred from a treasury pot. The payout is the write-off event that
     # feeds the all-time rate, and the pointer advances to the current height.
     if loan.loan_type != LoanType.SECURED:

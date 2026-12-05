@@ -75,8 +75,6 @@ DEFAULT_STORAGE_CLAIM_FEE_SAMPLES = 64
 # equivalent of 10% per year, the long-run return on capital.
 DEFAULT_STORAGE_TARGET_RETURN = (1.10 ** (1 / 365) - 1) * 100
 DEFAULT_STORAGE_CLAIM_POLL_SECONDS = 2
-DEFAULT_STORAGE_LOAN_RUNWAY_BLOCKS = None
-DEFAULT_STORAGE_LOAN_CLOSE_HORIZON_BLOCKS = 0
 
 
 class NodeConfig:
@@ -136,8 +134,6 @@ class NodeConfig:
         storage_target_return: float = DEFAULT_STORAGE_TARGET_RETURN,
         storage_claim_poll_seconds: int = DEFAULT_STORAGE_CLAIM_POLL_SECONDS,
         storage_loan_autopay: bool = False,
-        storage_loan_runway_blocks: Optional[int] = DEFAULT_STORAGE_LOAN_RUNWAY_BLOCKS,
-        storage_loan_close_horizon_blocks: int = DEFAULT_STORAGE_LOAN_CLOSE_HORIZON_BLOCKS,
         fair_use_limit: int = DEFAULT_FAIR_USE_LIMIT_BYTES,
         fair_use_ratio: float = DEFAULT_FAIR_USE_RATIO,
         verification_max_stale_seconds: int = DEFAULT_VERIFICATION_MAX_STALE_SECONDS,
@@ -214,8 +210,6 @@ class NodeConfig:
         self.storage_target_return = storage_target_return
         self.storage_claim_poll_seconds = storage_claim_poll_seconds
         self.storage_loan_autopay = storage_loan_autopay
-        self.storage_loan_runway_blocks = storage_loan_runway_blocks
-        self.storage_loan_close_horizon_blocks = storage_loan_close_horizon_blocks
         self.fair_use_limit = fair_use_limit
         self.fair_use_ratio = fair_use_ratio
         self.verification_max_stale_seconds = verification_max_stale_seconds
@@ -692,17 +686,6 @@ def _setup_storage_claim(config: Dict) -> None:
     )
     config["storage_loan_autopay"] = _parse_bool(
         "storage_loan_autopay", config.get("storage_loan_autopay", False)
-    )
-    if config.get("storage_loan_runway_blocks") is None:
-        config["storage_loan_runway_blocks"] = None
-    else:
-        config["storage_loan_runway_blocks"] = _parse_int(
-            "storage_loan_runway_blocks", config["storage_loan_runway_blocks"], 1
-        )
-    config["storage_loan_close_horizon_blocks"] = _parse_int(
-        "storage_loan_close_horizon_blocks",
-        config.get("storage_loan_close_horizon_blocks", DEFAULT_STORAGE_LOAN_CLOSE_HORIZON_BLOCKS),
-        0,
     )
 
 

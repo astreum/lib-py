@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import ChainMap
+from fractions import Fraction
 from typing import Any
 
 from astreum.storage.radix import RadixTree, get_radix_node_expr
@@ -120,8 +121,9 @@ def insurance_interval_fee(
     ``total_written_off`` (``gd``), and ``total_loaned`` (``gl``).
 
     Args:
-        principal: The insured principal, ``L`` for a borrow or ``C`` for a
-            claim-cost loan.
+        principal: The insured principal, ``L`` for a borrow or the
+            claim-cost principal (the financed fee plus the prepaid
+            service).
         loaned: The borrower's own cumulative unsecured principal.
         defaulted: The borrower's own cumulative write-off.
         block: The block whose global counters are read.
@@ -146,6 +148,28 @@ def insurance_interval_fee(
         return None
     numerator = principal * (defaulted * gc + gd)
     return (numerator + denominator - 1) // denominator
+
+
+def buyout_price(
+    payment_amount: int,
+    rate: Fraction,
+) -> int | None:
+    """Price a perpetual loan at the settlement rate.
+
+    The formula is ``ceil(payment_amount / r)`` with ``r`` the exact
+    settlement-rate fraction from ``calculate_rate_fraction``.
+
+    Args:
+        payment_amount: The loan's per-block payment.
+        rate: The settlement rate ``r`` of the buying block.
+
+    Returns:
+        The buyout price, or ``None`` when the payment or the rate is not
+        positive.
+    """
+    if payment_amount <= 0 or rate <= 0:
+        return None
+    return (payment_amount * rate.denominator + rate.numerator - 1) // rate.numerator
 
 
 def _overdue_blocks(*, loan: TreasuryLoanRecord, current_height: int) -> int:
