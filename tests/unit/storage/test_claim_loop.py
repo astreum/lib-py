@@ -577,6 +577,7 @@ class TestClaimLoop(unittest.TestCase):
         self.assertEqual(self._built_prepay(gap=10, rate=Fraction(0)), 0)
 
     def test_a_loan_is_taken_when_it_is_cheaper_than_cash(self):
+        # The pre-ceil repayment is 22.99, so the payment is not a floor.
         # The estimated rate is above the current rate, so the close price
         # is below the fee and the loan costs less than paying cash.
         build = self._built(
@@ -585,6 +586,7 @@ class TestClaimLoop(unittest.TestCase):
             losses=1,
             held=1,
             projected_rate=Fraction(11, 100),
+            fee=1000,
         )
         self.assertEqual([claim[5] for claim in build.call_args.args[1]], [0])
         self.assertEqual(build.call_args.kwargs["prepay_blocks"], 13)
@@ -592,7 +594,7 @@ class TestClaimLoop(unittest.TestCase):
     def test_a_loan_before_the_first_gap_uses_the_half_fee_prepay(self):
         build = self._built(
             gap=None,
-            balance=10**9,
+            balance=0,
             losses=1,
             held=1,
             projected_rate=Fraction(11, 100),
@@ -626,6 +628,18 @@ class TestClaimLoop(unittest.TestCase):
             balance=10**9,
             losses=0,
             held=0,
+            projected_rate=Fraction(11, 100),
+        )
+        self.assertEqual([claim[5] for claim in build.call_args.args[1]], [1])
+
+    def test_a_rounding_floor_loan_stays_cash(self):
+        # The pre-ceil repayment is 0.33, so the payment is the one-unit
+        # floor. The projected close looks cheap; the loan is still refused.
+        build = self._built(
+            gap=10,
+            balance=10**9,
+            losses=1,
+            held=1,
             projected_rate=Fraction(11, 100),
         )
         self.assertEqual([claim[5] for claim in build.call_args.args[1]], [1])

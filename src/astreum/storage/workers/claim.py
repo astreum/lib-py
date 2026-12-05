@@ -607,6 +607,10 @@ def _loan_is_cheaper(node: Node, block, claim_fee: int) -> bool:
 
     ``(payment + premium) * expected_life + close_price < claim_fee``
 
+    A loan whose pre-ceil per-block repayment ``principal * rate`` is not
+    more than one pays the one-unit floor. Its price is then a multiple of
+    the principal, so the loan is not taken.
+
     The estimated rate is the rate projected by the recent trend over the
     measured life. With a flat rate the close price is about the principal,
     so the loan is not cheaper. The chain never projects the rate; the
@@ -645,6 +649,8 @@ def _loan_is_cheaper(node: Node, block, claim_fee: int) -> bool:
     if terms is None:
         return False
     principal, payment = terms
+    if payment <= 1:
+        return False
     close_price = buyout_price(payment, projected_rate)
     if close_price is None:
         return False
