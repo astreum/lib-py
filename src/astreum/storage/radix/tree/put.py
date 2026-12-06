@@ -159,6 +159,11 @@ def _split_and_insert(
 ) -> None:
     """Split a node and insert a new branch.
 
+    The new key either differs from the node key at ``lcp`` or it ends
+    there. When it ends, the new internal node holds *value* and the
+    re-keyed old node is its only child. When it differs, the new leaf
+    holds *value* and the old node keeps its own branch.
+
     Args:
         tree: The radix tree to update.
         node: The node to split.
@@ -170,13 +175,14 @@ def _split_and_insert(
     Returns:
         None
     """
-    max_lcp = min(node.key_len, len(key) * 8 - key_pos)
+    total_bits = len(key) * 8
+    max_lcp = min(node.key_len, total_bits - key_pos)
     lcp = 0
     while lcp < max_lcp and _bit(node.key, lcp) == _bit(key, key_pos + lcp):
         lcp += 1
 
     old_div_bit = _bit(node.key, lcp)
-    new_div_bit = _bit(key, key_pos + lcp)
+    new_key_ends = key_pos + lcp == total_bits
 
     common_bits, common_len = _bit_slice(node.key, 0, lcp)
     internal = _make_node(common_bits, common_len, None, None, None)
@@ -196,19 +202,27 @@ def _split_and_insert(
         tree.nodes.pop(old_node_hash, None)
     tree.nodes[new_node_hash] = node
 
-    new_tail_len = len(key) * 8 - (key_pos + lcp + 1)
-    new_tail_bits, _ = _bit_slice(key, key_pos + lcp + 1, new_tail_len)
-    leaf = _make_node(new_tail_bits, new_tail_len, value, None, None)
-    leaf_hash = radix_node_hash(leaf)
-    tree.nodes[leaf_hash] = leaf
-
-    # The re-keyed node is a new cell, so both pointers are plain hashes.
-    if old_div_bit:
-        internal.child_1 = new_node_hash
-        internal.child_0 = leaf_hash
+    # The re-keyed node is a new cell, so its pointer is a plain hash.
+    if new_key_ends:
+        internal.value = value
+        internal.value_block = None
+        if old_div_bit:
+            internal.child_1 = new_node_hash
+        else:
+            internal.child_0 = new_node_hash
     else:
-        internal.child_0 = new_node_hash
-        internal.child_1 = leaf_hash
+        new_tail_len = total_bits - (key_pos + lcp + 1)
+        new_tail_bits, _ = _bit_slice(key, key_pos + lcp + 1, new_tail_len)
+        leaf = _make_node(new_tail_bits, new_tail_len, value, None, None)
+        leaf_hash = radix_node_hash(leaf)
+        tree.nodes[leaf_hash] = leaf
+
+        if old_div_bit:
+            internal.child_1 = new_node_hash
+            internal.child_0 = leaf_hash
+        else:
+            internal.child_0 = new_node_hash
+            internal.child_1 = leaf_hash
 
     invalidate_radix_node_cache(internal)
     internal_hash = radix_node_hash(internal)

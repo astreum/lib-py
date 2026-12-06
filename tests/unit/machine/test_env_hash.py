@@ -34,6 +34,19 @@ class TestEnvHash(unittest.TestCase):
             env_to_radix_tree(b, None).hash(),
         )
 
+    def test_prefix_pair_binding_order(self):
+        """A long name inserted before its prefix gives the same hash."""
+        a = Env()
+        a.put("encode32", int_(1))
+        a.put("encode", int_(2))
+        b = Env()
+        b.put("encode", int_(2))
+        b.put("encode32", int_(1))
+        self.assertEqual(
+            env_to_radix_tree(a, None).hash(),
+            env_to_radix_tree(b, None).hash(),
+        )
+
     # --- distinct hash ---
 
     def test_distinct_bindings_give_distinct_hash(self):
