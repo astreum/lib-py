@@ -687,6 +687,12 @@ def make_validation_worker(
                     new_block.timestamp,
                     now,
                 )
+                # The block never propagates, so its effects never happen.
+                # The transactions were drained from the queue, so put the
+                # applied ones back. The next draw uses the build time just
+                # recorded and picks a slot that can hold the build.
+                for applied_tx in new_block.transactions or []:
+                    node._validation_transaction_queue.put(applied_tx)
                 continue
 
             spread_delay = new_block.timestamp - now
