@@ -36,6 +36,7 @@ from tests.e2e.harness import (
     STAKE,
     Network,
     account,
+    account_address,
     chain,
     genesis_with,
     height,
@@ -70,7 +71,8 @@ def _record(provider: bytes) -> StorageRecord:
 class TestStorageClaim(unittest.TestCase):
     def test_provider_claims_after_an_era(self) -> None:
         v_key, p_key = new_key(), new_key()
-        provider = public(p_key)
+        provider_key = public(p_key)
+        provider = account_address(p_key)
         record = _record(provider)
 
         def customize(node, accounts, storage):
@@ -82,7 +84,7 @@ class TestStorageClaim(unittest.TestCase):
 
         genesis = genesis_with(
             stakes={public(v_key): STAKE},
-            funds={provider: PROVIDER_FUNDS},
+            funds={provider_key: PROVIDER_FUNDS},
             start_height=START_HEIGHT,
             customize=customize,
         )

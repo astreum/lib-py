@@ -14,12 +14,14 @@ class Machine():
         Args:
             node: The Astreum Node instance.
             meter_limit: Optional metering limit for resource tracking.
-            mode: Execution mode - 'dynamic' or 'deterministic'.
+            mode: Execution mode - 'dynamic', 'deterministic', or 'auth'.
 
         Returns: None
         """
-        if mode not in ("dynamic", "deterministic"):
-            raise ValueError(f"Invalid mode: {mode!r}. Must be 'dynamic' or 'deterministic'.")
+        if mode not in ("dynamic", "deterministic", "auth"):
+            raise ValueError(
+                f"Invalid mode: {mode!r}. Must be 'dynamic', 'deterministic', or 'auth'."
+            )
         self.node = node
         self.mailboxes: Dict[str, Queue] = {}
         self.lock = threading.Lock()

@@ -7,6 +7,7 @@ from astreum.communication.node import connect_node
 from tests.e2e.harness import (
     SLOT,
     Network,
+    account_address,
     assert_chain_links,
     balance,
     block_at,
@@ -78,7 +79,7 @@ class TestValidatorOffline(unittest.TestCase):
         with Network() as net:
             online, offline, peer, nodes = self.start(net)
             stake_before = stake(online, self.key_offline)
-            balance_before = balance(online, public(self.key_offline))
+            balance_before = balance(online, account_address(self.key_offline))
 
             net.stop(offline)
             offline_height = height(offline)
@@ -90,7 +91,9 @@ class TestValidatorOffline(unittest.TestCase):
                 nodes=nodes,
             )
             self.assertLess(stake(online, self.key_offline), stake_before)
-            self.assertGreater(balance(online, public(self.key_offline)), balance_before)
+            self.assertGreater(
+                balance(online, account_address(self.key_offline)), balance_before
+            )
 
             connect_node(offline)
             net.start_validation(offline, self.key_offline, genesis=self.genesis)

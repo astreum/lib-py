@@ -38,6 +38,8 @@ BLOCK = b"\x0b" * 32
 DATA = b"\x11" * 32
 CODE = b"\x22" * 32
 CHANNELS = b"\x33" * 32
+AUTH = b"\x44" * 32
+AUTH_KEY = b"\x55" * 32
 ADDRESS = b"\xa1" * 32
 
 
@@ -90,6 +92,9 @@ class TestAccountShape(unittest.TestCase):
                     data_block=data_block,
                     code_block=code_block,
                     channels_block=channels_block,
+                    auth_algo=AUTH,
+                    auth_algo_block=data_block,
+                    auth_key=AUTH_KEY,
                 )
                 got = self._read(account)
                 self.assertIsNotNone(got)
@@ -97,6 +102,10 @@ class TestAccountShape(unittest.TestCase):
                 self.assertEqual(
                     (got.data_block, got.code_block, got.channels_block),
                     (data_block, code_block, channels_block),
+                )
+                self.assertEqual(
+                    (got.auth_algo, got.auth_algo_block, got.auth_key),
+                    (account.auth_algo, account.auth_algo_block, account.auth_key),
                 )
 
     def test_an_account_with_empty_roots_reads_from_the_exprs_alone(self):

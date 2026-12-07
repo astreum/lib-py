@@ -18,9 +18,10 @@ def handle_stack_acc_get(machine, stack, env):
         raise RuntimeError("acc.get: expected Bytes key")
     key = key_expr.value
 
-    expression_account = machine.block.accounts.get_account(machine.tx.recipient, machine.node)
+    address = machine.tx.sender if machine.mode == "auth" else machine.tx.recipient
+    expression_account = machine.block.accounts.get_account(address, machine.node)
     if expression_account is None:
-        raise RuntimeError("acc.get: expression account not found")
+        raise RuntimeError("acc.get: account not found")
 
     value = get_from_radix_tree(expression_account.data, machine.node, key)
     if value is None:

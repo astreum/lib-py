@@ -205,7 +205,32 @@ OPERATOR_LIST = frozenset(
 
 DETERMINISTIC_BLOCKED_OPERATORS = frozenset(ACTOR_OPERATORS + CONSOLE_OPERATORS + TIME_OPERATORS)
 
+# The operators a verifier may not run: they write state, spawn or message an
+# actor, read the console, read the wall clock, or write the bloom filter.
+AUTH_BLOCKED_OPERATORS = frozenset(
+    (
+        "acc.put",
+        "tx.new",
+        "tx.log",
+        "spawn",
+        "send",
+        "receive",
+        "print",
+        "println",
+        "time",
+        "clock",
+        "block.bloom.insert",
+        "block.bloom.insert?",
+        "spawn?",
+        "send?",
+        "receive?",
+    )
+)
+
 def apply_operator(machine, symbol: Expr, stack: List[Expr], env) -> List[Expr]:
+    if machine.mode == "auth" and symbol.value in AUTH_BLOCKED_OPERATORS:
+        raise RuntimeError(f"auth: operator blocked: {symbol.value}")
+
     if machine.mode == "deterministic" and symbol.value in DETERMINISTIC_BLOCKED_OPERATORS:
         machine.meter.charge_bytes(1)
         stack.append(NIL)

@@ -1,9 +1,36 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Optional
 
 from astreum.consensus.account import create_account
-from astreum.expression.helpers import get_expr_builtin_tag
+from astreum.consensus.transaction.auth import auth_program_address, load_verifier
+from astreum.expression import NIL, ZERO32, get_expr_builtin_tag, get_referenced_hash
+from astreum.expression.refs import stored_ref_target
+
+
+def _data_items(data: Any) -> Optional[list]:
+    """Return the data list items, or None when the data is malformed."""
+    items: list = []
+    node = data
+    while get_expr_builtin_tag(node) == "link":
+        if node.head is None and node.tail is None:
+            break
+        if node.head is None or node.tail is None:
+            return None
+        items.append(node.head)
+        node = node.tail
+    return items
+
+
+def _is_nil(cell: Any) -> bool:
+    """Return True when *cell* is the empty list."""
+    return (
+        get_expr_builtin_tag(cell) == "link"
+        and cell.head is None
+        and cell.tail is None
+        and getattr(cell, "head_hash", None) is None
+        and getattr(cell, "tail_hash", None) is None
+    )
 
 
 def handle_expression_account_create(
@@ -12,33 +39,77 @@ def handle_expression_account_create(
     transaction: Any,
     transaction_hash: bytes,
 ) -> bool:
-    """Create an expression account addressed by its create transaction hash."""
-    expression_address = transaction_hash
+    """Create an account addressed by its credential.
 
-    if get_expr_builtin_tag(transaction.data) != "link" or transaction.data.head is None:
+    The data holds ``(auth_ref auth_key code_ref)``. ``auth_ref`` names the
+    verifier and the block whose record holds it. The address is the hash of
+    the credential, so the sender chooses its account address by choosing its
+    key.
+
+    Args:
+        node: The node to load the verifier from.
+        block: The block that will hold the account.
+        transaction: The create transaction.
+        transaction_hash: The transaction hash. It does not address the
+            account.
+
+    Returns:
+        True when the account was created.
+    """
+    if transaction.recipient != b"":
         return False
-    data_head = transaction.data.head
-    if get_expr_builtin_tag(data_head) != "link":
+
+    items = _data_items(transaction.data)
+    if items is None or len(items) != 3:
         return False
-    # The program is named by hash, or already loaded (a transaction read from
-    # a message or fetched whole): its hash is the same.
-    if data_head.head_hash is not None:
-        program_hash = data_head.head_hash
-    elif data_head.head is not None:
-        program_hash = data_head.head.hash()
+    auth_ref, auth_key_node, code_node = items
+
+    target = stored_ref_target(auth_ref)
+    if target is None:
+        return False
+    auth_algo_block, auth_algo = target
+    if len(auth_algo) != 32:
+        return False
+
+    if get_expr_builtin_tag(auth_key_node) != "bytes":
+        return False
+    auth_key = auth_key_node.value
+    if len(auth_key) > node.config.max_auth_key_bytes:
+        return False
+
+    if auth_algo_block != ZERO32:
+        from astreum.consensus.block.encoding.decode import get_block_from_storage
+
+        try:
+            origin = get_block_from_storage(node, auth_algo_block, load_bloom=False)
+        except ValueError:
+            return False
+        if origin.height >= block.height:
+            return False
+
+    if load_verifier(node, block, auth_algo, auth_algo_block) is None:
+        return False
+
+    if _is_nil(code_node):
+        code_hash = ZERO32
+    elif get_expr_builtin_tag(code_node) == "link":
+        code_hash = get_referenced_hash(code_node)
     else:
         return False
 
-    if transaction.recipient != b"":
-        return False
-    if len(expression_address) != 32 or len(program_hash) != 32:
-        return False
-    if block.accounts.get_account(address=expression_address, node=node) is not None:
+    address = auth_program_address(auth_algo, auth_key)
+    if block.accounts.get_account(address, node) is not None:
         return False
 
-    expression_account = create_account(
-        balance=int(transaction.amount),
-        code_hash=program_hash,
+    block.accounts.set_account(
+        address,
+        create_account(
+            balance=int(transaction.amount),
+            counter=0,
+            code_hash=code_hash,
+            auth_algo=auth_algo,
+            auth_algo_block=auth_algo_block,
+            auth_key=auth_key,
+        ),
     )
-    block.accounts.set_account(expression_address, expression_account)
     return True

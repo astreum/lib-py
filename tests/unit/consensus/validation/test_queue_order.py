@@ -96,7 +96,9 @@ class TestApplyPendingTransactions(unittest.TestCase):
         node = _node()
         with mock.patch.object(
             worker_module, "apply_transaction_obj", side_effect=apply
-        ), mock.patch.object(worker_module.time, "sleep"):
+        ), mock.patch.object(worker_module.time, "sleep"), mock.patch.object(
+            worker_module, "verify_transaction", return_value=(True, 0)
+        ):
             _apply_pending_transactions(node, None, [first, second, third])
 
         requeued = []

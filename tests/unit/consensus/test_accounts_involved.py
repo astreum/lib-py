@@ -146,14 +146,20 @@ class TestComputeTotalBalanceRaises(unittest.TestCase):
 
     def test_non_int_balance_raises(self):
         expr = self._account_expr(
-            int_(1), int_(2), int_(3), int_(4), expr_bytes(os.urandom(32))
+            int_(1),
+            int_(2),
+            int_(3),
+            int_(4),
+            expr_bytes(os.urandom(32)),
+            Expr("link", head_hash=os.urandom(32)),
+            expr_bytes(os.urandom(32)),
         )
         node, accounts = self._put_expr(expr)
         with self.assertRaisesRegex(ValueError, "account balance is not an int"):
             compute_total_balance(accounts, node)
 
     def test_non_list_account_entry_raises(self):
-        """The trie only holds 5-element account lists; any other type raises."""
+        """The trie only holds seven-element account lists; any other type raises."""
         node = _FakeNode()
         accounts = Accounts()
         put_in_radix_tree(accounts._trie, node, os.urandom(32), int_(42))

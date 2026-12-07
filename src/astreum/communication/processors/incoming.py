@@ -23,6 +23,27 @@ if TYPE_CHECKING:
     from astreum.communication import Node
 
 
+def _transaction_shape_ok(transaction) -> bool:
+    """Check the proof shape a message can carry without block state.
+
+    Args:
+        transaction: The transaction from the message.
+
+    Returns:
+        True when the signature is 64 bytes, the sender is 32 bytes, and the
+        cost limit is not negative.
+    """
+    signature = transaction.signature
+    if not isinstance(signature, (bytes, bytearray)) or len(signature) != 64:
+        return False
+    if (
+        not isinstance(transaction.sender, (bytes, bytearray))
+        or len(transaction.sender) != 32
+    ):
+        return False
+    return transaction.cost_limit >= 0
+
+
 def process_incoming_messages(node: "Node") -> None:
     """Process incoming messages (placeholder).
 
@@ -207,9 +228,9 @@ def process_incoming_messages(node: "Node") -> None:
                             peer.address,
                         )
                         continue
-                    if not transaction.verify_signature():
+                    if not _transaction_shape_ok(transaction):
                         node.logger.debug(
-                            "TRANSACTION dropped from %s: invalid signature",
+                            "TRANSACTION dropped from %s: invalid shape",
                             peer.address,
                         )
                         continue

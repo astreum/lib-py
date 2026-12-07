@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from astreum.expression import Expr, NIL, ZERO32, link, int_
+from astreum.expression import Expr, NIL, ZERO32, bytes_, link, int_
 from astreum.expression.refs import pointer_item
 from astreum.expression.shape import HOLD, INT, SEND, pair
 from astreum.storage.radix import RadixTree, clone_radix_tree, get_radix_node_expr
@@ -13,13 +13,19 @@ from astreum.storage.radix import RadixTree, clone_radix_tree, get_radix_node_ex
 # wrapper is shorter. This rule sends the first three cells with their heads.
 ROOT_POINTER_SHAPE = pair(SEND, pair(SEND, pair(SEND, HOLD)))
 
-# The account expr: data root, counter, code root, channels root, balance.
-# This is the layout of ``Account.to_expr``.
+# The account expr: data root, counter, code root, channels root, balance,
+# auth root, auth key. This is the layout of ``Account.to_expr``.
 ACCOUNT_SHAPE = pair(
     ROOT_POINTER_SHAPE,
     pair(
         INT,
-        pair(ROOT_POINTER_SHAPE, pair(ROOT_POINTER_SHAPE, pair(INT, HOLD))),
+        pair(
+            ROOT_POINTER_SHAPE,
+            pair(
+                ROOT_POINTER_SHAPE,
+                pair(INT, pair(ROOT_POINTER_SHAPE, pair(SEND, HOLD))),
+            ),
+        ),
     ),
 )
 
@@ -48,6 +54,13 @@ class Account:
     channels_hash: bytes
     data: RadixTree
     channels: RadixTree
+    # Index 5: the verifier hash, written with _root_item().
+    auth_algo: bytes = ZERO32
+    # Index 6: the key material.
+    auth_key: bytes = b""
+    # The block whose record holds auth_algo. ZERO32 names the pre-genesis
+    # record. None writes a plain wrapper for a new expression.
+    auth_algo_block: Optional[bytes] = None
     # The block whose record holds the cell each root names, when it is older
     # than the block writing the account: the root is written as a stored ref
     # to that block. None for a root that is new (or ZERO32).
@@ -67,7 +80,9 @@ class Account:
         Returns:
             The expression representation of the account.
         """
-        detail: Expr = link(int_(self.balance), NIL)
+        detail: Expr = link(bytes_(self.auth_key), NIL)
+        detail = link(_root_item(self.auth_algo, self.auth_algo_block), detail)
+        detail = link(int_(self.balance), detail)
         detail = link(_root_item(self.channels_hash, self.channels_block), detail)
         detail = link(_root_item(self.code_hash, self.code_block), detail)
         detail = link(int_(self.counter), detail)
@@ -84,7 +99,14 @@ class Account:
             A tuple of the account's state fields.
         """
         return (
-            self.balance, self.counter, self.data_hash, self.code_hash, self.channels_hash,
+            self.balance,
+            self.counter,
+            self.data_hash,
+            self.code_hash,
+            self.channels_hash,
+            self.auth_algo,
+            self.auth_algo_block,
+            self.auth_key,
         )
 
     def expr(self) -> "Expr":
@@ -118,6 +140,9 @@ class Account:
             channels_hash=self.channels_hash,
             data=clone_radix_tree(self.data),
             channels=clone_radix_tree(self.channels),
+            auth_algo=self.auth_algo,
+            auth_algo_block=self.auth_algo_block,
+            auth_key=self.auth_key,
             data_block=self.data_block,
             code_block=self.code_block,
             channels_block=self.channels_block,

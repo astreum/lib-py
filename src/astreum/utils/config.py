@@ -5,6 +5,12 @@ from typing import Dict, List, Optional
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519, x25519
 
+from astreum.consensus.verification.ed25519 import ED25519_AUTH_HASH
+from astreum.expression import Expr, ZERO32, get_expr_builtin_tag
+from astreum.expression.refs import ref_expr
+from astreum.machine.parser import parse
+from astreum.machine.tokenizer import tokenize
+
 DEFAULT_HOT_STORAGE_LIMIT = 1 << 30  # 1 GiB
 DEFAULT_COLD_STORAGE_LIMIT = 10 << 30  # 10 GiB
 DEFAULT_COLD_STORAGE_SCALE = "MB"
@@ -75,6 +81,20 @@ DEFAULT_STORAGE_CLAIM_FEE_SAMPLES = 64
 # equivalent of 10% per year, the long-run return on capital.
 DEFAULT_STORAGE_TARGET_RETURN = (1.10 ** (1 / 365) - 1) * 100
 DEFAULT_STORAGE_CLAIM_POLL_SECONDS = 2
+# The most eval budget one transaction may spend on authorizing itself.
+# Peers must agree: a different value is a consensus difference.
+DEFAULT_MAX_AUTH_COST = 60_000_000
+# The most bytes an auth_key may hold. Ed25519 uses 32; the room allows
+# another algorithm without a new field.
+DEFAULT_MAX_AUTH_KEY_BYTES = 64
+# The eval budget bound for the shipped Ed25519 verifier. One verification of
+# RFC 8032 vector 1 costs 46_928_301.
+DEFAULT_ED25519_VERIFY_COST = 50_000_000
+# The stored ref of the shipped verifier: the pre-genesis record at ZERO32
+# holds it. ``(block_id expr_id ref)``, block first.
+DEFAULT_STORAGE_KEY_ALGO = ref_expr(ZERO32, ED25519_AUTH_HASH)
+DEFAULT_VALIDATION_KEY_ALGO = ref_expr(ZERO32, ED25519_AUTH_HASH)
+DEFAULT_RELAY_KEY_ALGO = ref_expr(ZERO32, ED25519_AUTH_HASH)
 
 
 class NodeConfig:
@@ -139,6 +159,12 @@ class NodeConfig:
         verification_max_stale_seconds: int = DEFAULT_VERIFICATION_MAX_STALE_SECONDS,
         verification_max_future_skew: int = DEFAULT_VERIFICATION_MAX_FUTURE_SKEW_SECONDS,
         message_timestamp_window: int = DEFAULT_MESSAGE_TIMESTAMP_WINDOW_SECONDS,
+        max_auth_cost: int = DEFAULT_MAX_AUTH_COST,
+        max_auth_key_bytes: int = DEFAULT_MAX_AUTH_KEY_BYTES,
+        ed25519_verify_cost: int = DEFAULT_ED25519_VERIFY_COST,
+        storage_key_algo: Expr = DEFAULT_STORAGE_KEY_ALGO,
+        validation_key_algo: Expr = DEFAULT_VALIDATION_KEY_ALGO,
+        relay_key_algo: Expr = DEFAULT_RELAY_KEY_ALGO,
         default_seed: Optional[str] = DEFAULT_SEED,
         additional_seeds: Optional[List[str]] = None,
         verified_up_to: Optional[str] = None,
@@ -215,6 +241,12 @@ class NodeConfig:
         self.verification_max_stale_seconds = verification_max_stale_seconds
         self.verification_max_future_skew = verification_max_future_skew
         self.message_timestamp_window = message_timestamp_window
+        self.max_auth_cost = max_auth_cost
+        self.max_auth_key_bytes = max_auth_key_bytes
+        self.ed25519_verify_cost = ed25519_verify_cost
+        self.storage_key_algo = storage_key_algo
+        self.validation_key_algo = validation_key_algo
+        self.relay_key_algo = relay_key_algo
         self.default_seed = default_seed
         self.additional_seeds = list(additional_seeds) if additional_seeds is not None else []
         self.verified_up_to = verified_up_to
@@ -718,6 +750,110 @@ def _setup_verification(config: Dict) -> None:
     )
 
 
+def _setup_auth(config: Dict) -> None:
+    """Normalize the auth budget, key size, and verifier cost keys."""
+    config["max_auth_cost"] = _parse_int(
+        "max_auth_cost", config.get("max_auth_cost", DEFAULT_MAX_AUTH_COST), 1
+    )
+    config["max_auth_key_bytes"] = _parse_int(
+        "max_auth_key_bytes",
+        config.get("max_auth_key_bytes", DEFAULT_MAX_AUTH_KEY_BYTES),
+        1,
+    )
+    config["ed25519_verify_cost"] = _parse_int(
+        "ed25519_verify_cost",
+        config.get("ed25519_verify_cost", DEFAULT_ED25519_VERIFY_COST),
+        1,
+    )
+
+
+def _key_algo_items(cell: Expr) -> list:
+    """Return the items of a fully loaded list cell, head first.
+
+    Args:
+        cell: The expression to read as a list.
+
+    Returns:
+        The items of the list, without the trailing nil.
+
+    Raises:
+        ValueError: If a cell of the list is missing or is not a list.
+    """
+    items: list = []
+    node = cell
+    while get_expr_builtin_tag(node) == "link":
+        if node.head is None and node.tail is None:
+            break
+        if node.head is None or node.tail is None:
+            raise ValueError("malformed list")
+        items.append(node.head)
+        node = node.tail
+    return items
+
+
+def _parse_key_algo(name: str, raw) -> Expr:
+    """Check one key algorithm ref and return its expression.
+
+    The only accepted shape is ``(block_id expr_id ref)``: a three-item
+    list of two 32-byte values and the ``ref`` symbol. A string is parsed.
+
+    Args:
+        name: Config key name, used in error messages.
+        raw: An ``Expr``, a string, or the default ``Expr``.
+
+    Returns:
+        The stored-ref expression.
+
+    Raises:
+        ValueError: If ``raw`` is not that shape.
+    """
+    if isinstance(raw, Expr):
+        cell = raw
+    elif isinstance(raw, str):
+        try:
+            cell, rest = parse(tokenize(raw))
+        except Exception as exc:
+            raise ValueError(f"{name} must be a stored ref: {raw!r}") from exc
+        if rest:
+            raise ValueError(f"{name} must be a stored ref: {raw!r}")
+    else:
+        raise ValueError(f"{name} must be a stored ref: {raw!r}")
+
+    try:
+        items = _key_algo_items(cell)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a stored ref: {raw!r}") from exc
+    if len(items) != 3:
+        raise ValueError(f"{name} must be a stored ref: {raw!r}")
+    block_id, expr_id, marker = items
+    if (
+        get_expr_builtin_tag(block_id) != "bytes"
+        or len(block_id.value) != 32
+        or get_expr_builtin_tag(expr_id) != "bytes"
+        or len(expr_id.value) != 32
+        or get_expr_builtin_tag(marker) != "symbol"
+        or marker.value != "ref"
+    ):
+        raise ValueError(f"{name} must be a stored ref: {raw!r}")
+    return cell
+
+
+def _setup_key_algos(config: Dict) -> None:
+    """Normalize the key algorithm refs of the node keys."""
+    config["storage_key_algo"] = _parse_key_algo(
+        "storage_key_algo",
+        config.get("storage_key_algo", DEFAULT_STORAGE_KEY_ALGO),
+    )
+    config["validation_key_algo"] = _parse_key_algo(
+        "validation_key_algo",
+        config.get("validation_key_algo", DEFAULT_VALIDATION_KEY_ALGO),
+    )
+    config["relay_key_algo"] = _parse_key_algo(
+        "relay_key_algo",
+        config.get("relay_key_algo", DEFAULT_RELAY_KEY_ALGO),
+    )
+
+
 def _setup_seeds(config: Dict) -> None:
     """Normalize seed and verified head keys."""
     if "default_seeds" in config:
@@ -901,6 +1037,8 @@ def config_setup(config: Optional[Dict] = None) -> NodeConfig:
     _setup_network(values)
     _setup_storage_requests(values)
     _setup_verification(values)
+    _setup_auth(values)
+    _setup_key_algos(values)
     _setup_seeds(values)
     _setup_keys(values)
     return _build_node_config(values)

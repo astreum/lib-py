@@ -10,6 +10,7 @@ from astreum.consensus.transaction.code import TransactionCode
 from tests.e2e.harness import (
     SLOT,
     account,
+    account_address,
     balance,
     chain,
     find_tx_block,
@@ -45,7 +46,7 @@ class TestTxRejects(_UserTestCase):
     def test_wrong_chain_id_is_not_included(self) -> None:
         wrong = create_transaction(
             chain_id=self.u.config.chain_id + 99,
-            sender=public(self.wallet),
+            sender=account_address(self.wallet),
             counter=0,
             recipient=self.recipient,
             code=TransactionCode.TRANSFER,
@@ -111,7 +112,9 @@ class TestTxBurst(_UserTestCase):
                 f"counter {counter} of {sender.hex()[:8]} failed",
             )
         for wallet in self.wallets:
-            self.assertEqual(account(self.v, public(wallet)).counter, self.PER_USER)
+            self.assertEqual(
+                account(self.v, account_address(wallet)).counter, self.PER_USER
+            )
 
 
 if __name__ == "__main__":

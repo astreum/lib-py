@@ -1,0 +1,497 @@
+; field25519 - GF(2^255 - 19)
+; Field arithmetic for Ed25519. Pure Astreum. No native operator.
+
+; --- constants -------------------------------------------------------------
+(57896044618658097711785492504343953926634992332820282019728792003956564819949 FIELD_P def)
+(57896044618658097711785492504343953926634992332820282019728792003956564819968 FIELD_B255 def)
+(115792089237316195423570985008687907853269984665640564039457584007913129639936 FIELD_T256 def)
+(57896044618658097711785492504343953926634992332820282019728792003956564819947 FIELD_INV_EXP def)
+(7237005577332262213973186563042994240829374041602535252466099000494570602494 FIELD_SQRT_EXP def)
+(19681161376707505956807079304988542015446066515923890162744021073123829784752 FIELD_SQRT_M1 def)
+(37095705934669439343138083508754565189542113879843219016388785533085940283555 FIELD_D def)
+
+; --- reduction -------------------------------------------------------------
+; One pass of x -> (x % 2^255) + 19 * (x // 2^255), applied to the accumulator.
+((drop dup FIELD_B255 % swap FIELD_B255 / 19 * +) field_red_step def)
+
+; General reduction: one pass per byte of x, then one subtraction.
+((((n bytes) n '(field_red_step eval) fold) dup FIELD_P >= int FIELD_P * -) field_reduce def)
+
+; Three passes reduce any value below 2^510, which bounds add, sub, neg, mul.
+(((0x000000 (n m +) '(field_red_step eval) fold) dup FIELD_P >= int FIELD_P * -) field_add def)
+(((0x000000 (n m - FIELD_P +) '(field_red_step eval) fold) dup FIELD_P >= int FIELD_P * -) field_sub def)
+(((0x000000 (FIELD_P n -) '(field_red_step eval) fold) dup FIELD_P >= int FIELD_P * -) field_neg def)
+(((0x000000 (n m *) '(field_red_step eval) fold) dup FIELD_P >= int FIELD_P * -) field_mul def)
+(((0x000000 (n n *) '(field_red_step eval) fold) dup FIELD_P >= int FIELD_P * -) field_square def)
+
+; --- predicates ------------------------------------------------------------
+((n 0 is_eq) field_is_zero def)
+((n m is_eq) field_eq def)
+((n 2 %) field_parity def)
+
+; --- exponentiation --------------------------------------------------------
+; One byte of the exponent, read as unsigned.
+(('(n int 0 <) '(n int 256 +) '(n int) if) field_u8 def)
+
+; One exponent bit: state is (r . (b . e)).
+(('(n m)
+   '(
+     n head n tail head n tail tail dup 2 % swap 2 / swap
+     '(x y z w)
+     '(
+        1
+        w
+        y 1 '(n m) field_sub closure apply
+        '(n m) field_mul closure apply
+        '(n m) field_add closure apply
+        x
+        '(n m) field_mul closure apply
+        y
+        '(n) field_square closure apply
+        z
+        link link)
+     closure apply)
+   closure apply)
+ field_pbit def)
+
+; One exponent byte: eight bits, least significant first.
+(('(n m)
+   '(
+     0x0000000000000000
+     n head
+     n tail head
+     m '(n) field_u8 closure apply
+     link
+     link
+     '(field_pbit eval)
+     fold)
+   closure apply)
+ field_pstep def)
+
+; a^m mod p, m >= 0.
+(((m bytes) 1 n 0 link link '(field_pstep eval) fold head) field_pow def)
+
+; --- inversion -------------------------------------------------------------
+(('(n 0 is_eq) '("field25519: inverse of zero" err)
+  '(n FIELD_INV_EXP '(n m) field_pow closure apply ok)
+  if)
+ field_inv def)
+
+; --- square root -----------------------------------------------------------
+(('(n 0 is_eq) '(0 ok)
+  '(
+     n FIELD_SQRT_EXP '(n m) field_pow closure apply
+     dup '(n) field_square closure apply n is_eq
+     '(dup) '(drop ok)
+     '(
+        drop
+        FIELD_SQRT_M1
+        '(n m) field_mul closure apply
+        dup '(n) field_square closure apply n is_eq
+        '(dup) '(drop ok) '(drop "field25519: not a square" err) if)
+     if)
+  if)
+ field_sroot def)
+
+; sqrt_mod is the square root entry point. (The name is not `sqrt`,
+; because `sqrt` is a native operator name.)
+((n '(n) field_sroot closure apply) field_sqrt_mod def)
+
+(('(m 0 is_eq) '("field25519: zero denominator" err)
+  '(
+     n
+     m FIELD_INV_EXP '(n m) field_pow closure apply
+     '(n m) field_mul closure apply
+     '(n) field_sroot closure apply)
+  if)
+ field_sqrt_ratio def)
+
+; --- canonical integers ----------------------------------------------------
+; The unsigned value of a 32-byte little-endian integer.
+(('(n int 0 <) '(n int FIELD_T256 +) '(n int) if) field_u32 def)
+
+; Input must have a length of 32 bytes.
+(('(n count 32 is_eq)
+  '(n '(n) field_u32 closure apply ok)
+  '("field25519: expected 32 bytes" err)
+  if)
+ field_unsigned32 def)
+
+(('(n 0 <) '("field25519: not canonical" err)
+  '('(n FIELD_P >=) '("field25519: not canonical" err) '(n ok) if)
+  if)
+ field_canonical def)
+
+; --- boundary encoding -----------------------------------------------------
+; One byte: state is (v . acc).
+(('(n m)
+   '(
+     n head n tail '(x y) '(x 256 / y x 256 % bytes 0 index concat link) closure apply)
+   closure apply)
+ field_enc_step def)
+
+(('(n 0 <) '("field25519: out of range" err)
+  '('(n FIELD_T256 >=) '("field25519: out of range" err)
+    '(0x0000000000000000000000000000000000000000000000000000000000000000
+      n 0x link '(field_enc_step eval) fold tail ok)
+    if)
+  if)
+ field_encode_u32 def)
+
+(('(n count 32 is_eq)
+  '('(n '(n) field_u32 closure apply FIELD_P >=) '("field25519: not canonical" err)
+    '(n '(n) field_u32 closure apply ok) if)
+  '("field25519: expected 32 bytes" err)
+  if)
+ field_decode32 def)
+
+(('(n 0 <) '("field25519: not canonical" err)
+  '('(n FIELD_P >=) '("field25519: not canonical" err)
+    '(n '(n) field_encode_u32 closure apply) if)
+  if)
+ field_encode32 def)
+
+
+; scalar25519.aex - Ed25519 scalar arithmetic modulo L (verification only)
+
+; --- Constants -------------------------------------------------------------
+(7237005577332262213973186563042994240857116359379907606001950938285454250989 SCALAR_L def)
+(115792089237316195423570985008687907853269984665640564039457584007913129639936 SCALAR_RADIX_256 def)
+(13407807929942597099574024998205846127479365820592393377723561443721764030073546976801874298166903427690031858186486050853753882811946569946433649006084096 SCALAR_RADIX_512 def)
+
+; --- Unsigned decoding -----------------------------------------------------
+; int() decodes little-endian signed; add the radix when the top bit is set.
+((n int 'uv def uv 0 < '(uv SCALAR_RADIX_256 +) '(uv) if) scalar_unsigned32 def)
+((n int 'uv def uv 0 < '(uv SCALAR_RADIX_512 +) '(uv) if) scalar_unsigned64 def)
+
+; --- decode32 --------------------------------------------------------------
+((n
+  n count 32 is_eq
+  '(n scalar_unsigned32 eval 'u def u SCALAR_L < '(u ok) '("scalar25519: not canonical" err) if)
+  '("scalar25519: bad length" err)
+  if)
+ scalar_decode32 def)
+
+; --- encode32 --------------------------------------------------------------
+; Build 32 little-endian 8-bit digits. Fold acc is the pair (acc_bytes . rest).
+((n
+  n 0 < n SCALAR_L >= |
+  '("scalar25519: out of range" err)
+  '('(n m)
+    '(n head
+      n tail dup 256 % 'v def
+      256 / 'rest2 def
+      v bytes 0 index concat
+      rest2 link)
+    closure 'stp def
+   0x0000000000000000000000000000000000000000000000000000000000000000
+   "" bytes n link
+   '((stp) apply) fold
+   head ok)
+  if)
+ scalar_encode32 def)
+
+; --- is_canonical ----------------------------------------------------------
+((n
+  n count 32 is_eq
+  '(n scalar_unsigned32 eval 'u def u SCALAR_L < ok)
+  '("scalar25519: bad length" err)
+  if)
+ scalar_is_canonical def)
+
+; --- compare ---------------------------------------------------------------
+((n m < '(-1) '(n m > '(1) '(0) if) if) scalar_compare def)
+
+; --- is_zero / equality ----------------------------------------------------
+((n 0 is_eq) scalar_is_zero def)
+((n m is_eq) scalar_equality def)
+
+; --- reduce64 --------------------------------------------------------------
+((n
+  n count 64 is_eq
+  '(n scalar_unsigned64 eval 'u def u SCALAR_L % ok)
+  '("scalar25519: bad length" err)
+  if)
+ scalar_reduce64 def)
+
+
+; SHA-512 in pure Astreum.  One message in, one 64-byte digest out.
+; Words are canonical integers in [0, 2^64).  Big-endian at block edges.
+
+; --- named constants -------------------------------------------------------
+(42535295865117307932921825928971026431 SHA512_MAX_INPUT_BYTES def)
+(128 SHA512_BLOCK_BYTES def)
+(8 SHA512_WORD_BYTES def)
+(64 SHA512_WORD_BITS def)
+(80 SHA512_ROUNDS def)
+(64 SHA512_DIGEST_BYTES def)
+(16 SHA512_LENGTH_BYTES def)
+(18446744073709551616 SHA512_WRAP def)
+(18446744073709551615 SHA512_MASK64 def)
+('(7640891576956012808 13503953896175478587 4354685564936845355 11912009170470909681 5840696475078001361 11170449401992604703 2270897969802886507 6620516959819538809) SHA512_H def)
+('(4794697086780616226 8158064640168781261 13096744586834688815 16840607885511220156 4131703408338449720 6480981068601479193 10538285296894168987 12329834152419229976 15566598209576043074 1334009975649890238 2608012711638119052 6128411473006802146 8268148722764581231 9286055187155687089 11230858885718282805 13951009754708518548 16472876342353939154 17275323862435702243 1135362057144423861 2597628984639134821 3308224258029322869 5365058923640841347 6679025012923562964 8573033837759648693 10970295158949994411 12119686244451234320 12683024718118986047 13788192230050041572 14330467153632333762 15395433587784984357 489312712824947311 1452737877330783856 2861767655752347644 3322285676063803686 5560940570517711597 5996557281743188959 7280758554555802590 8532644243296465576 9350256976987008742 10552545826968843579 11727347734174303076 12113106623233404929 14000437183269869457 14369950271660146224 15101387698204529176 15463397548674623760 17586052441742319658 1182934255886127544 1847814050463011016 2177327727835720531 2830643537854262169 3796741975233480872 4115178125766777443 5681478168544905931 6601373596472566643 7507060721942968483 8399075790359081724 8693463985226723168 9568029438360202098 10144078919501101548 10430055236837252648 11840083180663258601 13761210420658862357 14299343276471374635 14566680578165727644 15097957966210449927 16922976911328602910 17689382322260857208 500013540394364858 748580250866718886 1242879168328830382 1977374033974150939 2944078676154940804 3659926193048069267 4368137639120453308 4836135668995329356 5532061633213252278 6448918945643986474 6902733635092675308 7801388544844847127) SHA512_K def)
+
+; --- 64-bit helpers --------------------------------------------------------
+((n m + SHA512_WRAP %) sha_add64 def)
+((n (1 m <<) /) sha_shr64 def)
+((n (1 m <<) / n (1 m <<) % (1 (64 m -) <<) * + SHA512_WRAP %) sha_rotr64 def)
+((n bytes 0x0000000000000000 concat 8 split head) sha_le64 def)
+((n 0x0000000000000000 concat 8 split head) sha_norm8 def)
+((n int SHA512_WRAP %) sha_u64mod def)
+((n bytes 0x0000000000000000 concat 8 split head m bytes 0x0000000000000000 concat 8 split head ^ 0x0000000000000000 concat 8 split head int SHA512_WRAP %) sha_xor64 def)
+((n bytes 0x0000000000000000 concat 8 split head m bytes 0x0000000000000000 concat 8 split head & 0x0000000000000000 concat 8 split head int SHA512_WRAP %) sha_and64 def)
+((n bytes 0x0000000000000000 concat 8 split head ~ int SHA512_WRAP %) sha_not64 def)
+((n reverse sha_u64mod '(n) link 'dyn link apply) sha_be64_read def)
+((n sha_le64 '(n) link 'dyn link apply reverse) sha_be64_write def)
+
+; --- round functions -------------------------------------------------------
+((n m sha_and64 '(n m) link 'dyn link apply n sha_not64 '(n) link 'dyn link apply o sha_and64 '(n m) link 'dyn link apply sha_xor64 '(n m) link 'dyn link apply) sha_Ch def)
+((n m sha_and64 '(n m) link 'dyn link apply n o sha_and64 '(n m) link 'dyn link apply sha_xor64 '(n m) link 'dyn link apply m o sha_and64 '(n m) link 'dyn link apply sha_xor64 '(n m) link 'dyn link apply) sha_Maj def)
+((n 28 sha_rotr64 '(n m) link 'dyn link apply n 34 sha_rotr64 '(n m) link 'dyn link apply sha_xor64 '(n m) link 'dyn link apply n 39 sha_rotr64 '(n m) link 'dyn link apply sha_xor64 '(n m) link 'dyn link apply) sha_Sigma0 def)
+((n 14 sha_rotr64 '(n m) link 'dyn link apply n 18 sha_rotr64 '(n m) link 'dyn link apply sha_xor64 '(n m) link 'dyn link apply n 41 sha_rotr64 '(n m) link 'dyn link apply sha_xor64 '(n m) link 'dyn link apply) sha_Sigma1 def)
+((n 1 sha_rotr64 '(n m) link 'dyn link apply n 8 sha_rotr64 '(n m) link 'dyn link apply sha_xor64 '(n m) link 'dyn link apply n 7 sha_shr64 '(n m) link 'dyn link apply sha_xor64 '(n m) link 'dyn link apply) sha_sigma0 def)
+((n 19 sha_rotr64 '(n m) link 'dyn link apply n 61 sha_rotr64 '(n m) link 'dyn link apply sha_xor64 '(n m) link 'dyn link apply n 6 sha_shr64 '(n m) link 'dyn link apply sha_xor64 '(n m) link 'dyn link apply) sha_sigma1 def)
+
+; --- padding ---------------------------------------------------------------
+((n 0 index 1 - n 1 index 0x00 concat () link link) sha_zero_step def)
+((n 0x () link link '(dup 0 index 0 is_eq) '(dup drop) '(sha_zero_step '(n) link 'dyn link apply) '(dup drop) rec 1 index) sha_zeros def)
+((n 0x80 concat (n count 111 swap - 128 % sha_zeros '(n) link 'dyn link apply) concat (n count 8 * SHA512_WRAP / sha_be64_write '(n) link 'dyn link apply) concat (n count 8 * SHA512_WRAP % sha_be64_write '(n) link 'dyn link apply) concat) sha_padding def)
+
+; --- block split -----------------------------------------------------------
+((n 0 index 128 split tail n 0 index 128 split head n 1 index link () link link) sha_blocks_step def)
+((n () () link link '(dup 0 index count 0 is_eq) '(dup drop) '(sha_blocks_step '(n) link 'dyn link apply) '(dup drop) rec 1 index reverse) sha_blocks def)
+
+; --- message schedule ------------------------------------------------------
+((n 0 index 8 split tail n 0 index 8 split head sha_be64_read '(n) link 'dyn link apply n 1 index link () link link) sha_block_words_step def)
+((n () () link link '(dup 0 index count 0 is_eq) '(dup drop) '(sha_block_words_step '(n) link 'dyn link apply) '(dup drop) rec 1 index) sha_first_words def)
+((n 0 index 1 + n 1 index 1 index sha_sigma1 '(n) link 'dyn link apply n 1 index 6 index sha_add64 '(n m) link 'dyn link apply n 1 index 14 index sha_sigma0 '(n) link 'dyn link apply n 1 index 15 index sha_add64 '(n m) link 'dyn link apply sha_add64 '(n m) link 'dyn link apply n 1 index link () link link) sha_schedule_step def)
+((n sha_first_words '(n) link 'dyn link apply 16 swap () link link '(dup 0 index 80 >=) '(dup drop) '(sha_schedule_step '(n) link 'dyn link apply) '(dup drop) rec 1 index reverse) sha_schedule def)
+
+; --- compression round -----------------------------------------------------
+((n 8 index n 5 index sha_Sigma1 '(n) link 'dyn link apply sha_add64 '(n m) link 'dyn link apply n 5 index n 6 index n 7 index sha_Ch '(n m o) link 'dyn link apply sha_add64 '(n m) link 'dyn link apply n 10 index head sha_add64 '(n m) link 'dyn link apply n 9 index head sha_add64 '(n m) link 'dyn link apply 't1 def n 1 index sha_Sigma0 '(n) link 'dyn link apply n 1 index n 2 index n 3 index sha_Maj '(n m o) link 'dyn link apply sha_add64 '(n m) link 'dyn link apply 't2 def t1 t2 sha_add64 '(n m) link 'dyn link apply 'newa def n 4 index t1 sha_add64 '(n m) link 'dyn link apply 'newe def n 0 index 1 + newa n 1 index n 2 index n 3 index newe n 5 index n 6 index n 7 index n 9 index tail n 10 index tail () link link link link link link link link link link link) sha_round_step def)
+
+; --- block compression -----------------------------------------------------
+((n sha_schedule '(n) link 'dyn link apply 'w def SHA512_K eval 'k def 0 m 0 index m 1 index m 2 index m 3 index m 4 index m 5 index m 6 index m 7 index w k () link link link link link link link link link link link '(dup 0 index 80 >=) '(dup drop) '(sha_round_step '(n) link 'dyn link apply) '(dup drop) rec 's def s 1 index m 0 index swap sha_add64 '(n m) link 'dyn link apply s 2 index m 1 index swap sha_add64 '(n m) link 'dyn link apply s 3 index m 2 index swap sha_add64 '(n m) link 'dyn link apply s 4 index m 3 index swap sha_add64 '(n m) link 'dyn link apply s 5 index m 4 index swap sha_add64 '(n m) link 'dyn link apply s 6 index m 5 index swap sha_add64 '(n m) link 'dyn link apply s 7 index m 6 index swap sha_add64 '(n m) link 'dyn link apply s 8 index m 7 index swap sha_add64 '(n m) link 'dyn link apply () link link link link link link link link) sha_compress def)
+
+; --- digest ----------------------------------------------------------------
+((n sha_padding '(n) link 'dyn link apply sha_blocks '(n) link 'dyn link apply SHA512_H eval '(swap sha_compress '(n m) link 'dyn link apply) fold 'h def h 0 index sha_be64_write '(n) link 'dyn link apply h 1 index sha_be64_write '(n) link 'dyn link apply concat h 2 index sha_be64_write '(n) link 'dyn link apply concat h 3 index sha_be64_write '(n) link 'dyn link apply concat h 4 index sha_be64_write '(n) link 'dyn link apply concat h 5 index sha_be64_write '(n) link 'dyn link apply concat h 6 index sha_be64_write '(n) link 'dyn link apply concat h 7 index sha_be64_write '(n) link 'dyn link apply concat) sha_digest def)
+
+; --- entry point -----------------------------------------------------------
+((n type 'bytes is_eq (n count SHA512_MAX_INPUT_BYTES > ("sha512: input too long" err) (n sha_digest '(n) link 'dyn link apply ok) if) ("sha512: expected bytes" err) if) sha_hash def)
+
+
+; edwards25519 - Edwards25519 group and Ed25519 verification (pure Astreum)
+; Calls field25519, scalar25519, and sha512; defines no field, scalar, or
+; hash helper of its own.
+
+(37095705934669439343138083508754565189542113879843219016388785533085940283555 EDWARDS_D def)
+(16295367250680780974490674513165176452449235426866156013048779062215315747161 EDWARDS_D2 def)
+(7237005577332262213973186563042994240857116359379907606001950938285454250989 EDWARDS_L def)
+(253 EDWARDS_SCALAR_BITS def)
+((15112221349535400772501151409588531511454012693041857206046113283949847762202 46316835694926478169428394003475163141307993866256225615783033603165251855960 1 46827403850823179245072216630277197565144205554125654976674165829533817101731 () link link link link) EDWARDS_BASE def)
+((0 1 1 0 () link link link link) EDWARDS_IDENTITY def)
+
+((0 1 1 0 () link link link link) ed_identity def)
+
+((n head 0 is_eq
+  '(n tail head n tail tail head is_eq '0x01 '0x00 if)
+  '0x00 if) ed_is_identity def)
+
+((n head m tail tail head field_mul '(n m) link 'dyn link apply
+  m head n tail tail head field_mul '(n m) link 'dyn link apply is_eq
+  '(n tail head m tail tail head field_mul '(n m) link 'dyn link apply
+    m tail head n tail tail head field_mul '(n m) link 'dyn link apply is_eq '0x01 '0x00 if)
+  '0x00 if) ed_eq def)
+
+((n head field_neg '(n) link 'dyn link apply
+  n tail head
+  n tail tail head
+  n tail tail tail head field_neg '(n) link 'dyn link apply
+  () link link link link) ed_negate def)
+
+; add(P, Q)
+((n head 'x1 def
+  n tail head 'y1 def
+  n tail tail head 'z1 def
+  n tail tail tail head 't1 def
+  m head 'x2 def
+  m tail head 'y2 def
+  m tail tail head 'z2 def
+  m tail tail tail head 't2 def
+  x1 field_neg '(n) link 'dyn link apply 'nx1 def
+  x2 field_neg '(n) link 'dyn link apply 'nx2 def
+  y1 x1 field_sub '(n m) link 'dyn link apply y2 x2 field_sub '(n m) link 'dyn link apply field_mul '(n m) link 'dyn link apply 'A def
+  y1 nx1 field_sub '(n m) link 'dyn link apply y2 nx2 field_sub '(n m) link 'dyn link apply field_mul '(n m) link 'dyn link apply 'B def
+  t1 EDWARDS_D2 field_mul '(n m) link 'dyn link apply t2 field_mul '(n m) link 'dyn link apply 'C def
+  2 z1 field_mul '(n m) link 'dyn link apply z2 field_mul '(n m) link 'dyn link apply 'D def
+  B A field_sub '(n m) link 'dyn link apply 'E def
+  D C field_sub '(n m) link 'dyn link apply 'F def
+  C field_neg '(n) link 'dyn link apply 'nC def
+  D nC field_sub '(n m) link 'dyn link apply 'G def
+  A field_neg '(n) link 'dyn link apply 'nA def
+  B nA field_sub '(n m) link 'dyn link apply 'H def
+  E F field_mul '(n m) link 'dyn link apply
+  G H field_mul '(n m) link 'dyn link apply
+  F G field_mul '(n m) link 'dyn link apply
+  E H field_mul '(n m) link 'dyn link apply
+  () link link link link) ed_add def)
+
+; double(P)
+((n head 'x1 def
+  n tail head 'y1 def
+  n tail tail head 'z1 def
+  x1 x1 field_mul '(n m) link 'dyn link apply 'A def
+  y1 y1 field_mul '(n m) link 'dyn link apply 'B def
+  z1 z1 field_mul '(n m) link 'dyn link apply 'z2 def
+  2 z2 field_mul '(n m) link 'dyn link apply 'C def
+  A field_neg '(n) link 'dyn link apply 'D def
+  y1 field_neg '(n) link 'dyn link apply 'ny1 def
+  x1 ny1 field_sub '(n m) link 'dyn link apply 's def
+  s s field_mul '(n m) link 'dyn link apply A field_sub '(n m) link 'dyn link apply B field_sub '(n m) link 'dyn link apply 'E def
+  B field_neg '(n) link 'dyn link apply 'nB def
+  D nB field_sub '(n m) link 'dyn link apply 'G def
+  G C field_sub '(n m) link 'dyn link apply 'F def
+  D B field_sub '(n m) link 'dyn link apply 'H def
+  E F field_mul '(n m) link 'dyn link apply
+  G H field_mul '(n m) link 'dyn link apply
+  F G field_mul '(n m) link 'dyn link apply
+  E H field_mul '(n m) link 'dyn link apply
+  () link link link link) ed_double def)
+
+((n tail tail head 0 is_eq
+  '("edwards25519: point at infinity" err)
+  '(n tail tail head field_inv '(n) link 'dyn link apply result 'iz def
+    n head iz field_mul '(n m) link 'dyn link apply
+    n tail head iz field_mul '(n m) link 'dyn link apply
+    () link link ok)
+  if) ed_to_affine def)
+
+; from_affine(x, y)
+((n field_canonical '(n) link 'dyn link apply 'ok
+  '('x def
+    m field_canonical '(n) link 'dyn link apply 'ok
+    '('y def
+      x y field_mul '(n m) link 'dyn link apply 'xy def
+      EDWARDS_D xy xy field_mul '(n m) link 'dyn link apply field_mul '(n m) link 'dyn link apply 't def
+      t field_neg '(n) link 'dyn link apply 'nt def
+      1 nt field_sub '(n m) link 'dyn link apply 'rhs def
+      y y field_mul '(n m) link 'dyn link apply x x field_mul '(n m) link 'dyn link apply field_sub '(n m) link 'dyn link apply 'lhs def
+      lhs rhs is_eq
+      '(x y 1 xy () link link link link)
+      '("edwards25519: off curve" err)
+      if)
+    '(dup drop) match)
+  '(dup drop) match) ed_from_affine def)
+
+; decode(bytes)
+((n count 32 is_eq
+  '(n field_unsigned32 '(n) link 'dyn link apply 'ok
+    '('u def
+      (u 0 255 - <<) 'sign def
+      (u 1 255 << %) 'y def
+      y field_canonical '(n) link 'dyn link apply 'ok
+      '('y def
+        y y field_mul '(n m) link 'dyn link apply 'y2 def
+        y2 1 field_sub '(n m) link 'dyn link apply 'num def
+        EDWARDS_D y2 field_mul '(n m) link 'dyn link apply 'dy2 def
+        1 field_neg '(n) link 'dyn link apply 'n1 def
+        dy2 n1 field_sub '(n m) link 'dyn link apply 'den def
+        num den field_sqrt_ratio '(n m) link 'dyn link apply 'ok
+        '('x def
+          x 0 is_eq
+          '(sign 1 is_eq '(0x01) '(0x00) if)
+          '(0x00) if
+          '("edwards25519: invalid sign" err)
+          '(x field_parity '(n) link 'dyn link apply sign is_eq
+             '(x)
+             '(x field_neg '(n) link 'dyn link apply)
+             if
+             'x2 def
+             x2 y 1 x2 y field_mul '(n m) link 'dyn link apply () link link link link ok)
+          if)
+        '(dup drop) match)
+      '(dup drop) match)
+    '(dup drop) match)
+  '("edwards25519: expected 32 bytes" err)
+  if) ed_decode def)
+
+; encode(point)
+((n ed_to_affine '(n) link 'dyn link apply 'ok
+  '('p def
+    p head 'x def
+    p tail head 'y def
+    x field_parity '(n) link 'dyn link apply 1 255 << * 'pt def
+    pt field_neg '(n) link 'dyn link apply 'npt def
+    y npt field_sub '(n m) link 'dyn link apply field_encode_u32 '(n) link 'dyn link apply)
+  '(dup drop) match) ed_encode def)
+
+((n ed_double '(n) link 'dyn link apply
+  ed_double '(n) link 'dyn link apply
+  ed_double '(n) link 'dyn link apply
+  ed_is_identity '(n) link 'dyn link apply) ed_has_small_order def)
+
+; scalar_mult(k, P)
+(('(252 251 250 249 248 247 246 245 244 243 242 241 240 239 238 237 236 235 234 233 232 231 230 229 228 227 226 225 224 223 222 221 220 219 218 217 216 215 214 213 212 211 210 209 208 207 206 205 204 203 202 201 200 199 198 197 196 195 194 193 192 191 190 189 188 187 186 185 184 183 182 181 180 179 178 177 176 175 174 173 172 171 170 169 168 167 166 165 164 163 162 161 160 159 158 157 156 155 154 153 152 151 150 149 148 147 146 145 144 143 142 141 140 139 138 137 136 135 134 133 132 131 130 129 128 127 126 125 124 123 122 121 120 119 118 117 116 115 114 113 112 111 110 109 108 107 106 105 104 103 102 101 100 99 98 97 96 95 94 93 92 91 90 89 88 87 86 85 84 83 82 81 80 79 78 77 76 75 74 73 72 71 70 69 68 67 66 65 64 63 62 61 60 59 58 57 56 55 54 53 52 51 50 49 48 47 46 45 44 43 42 41 40 39 38 37 36 35 34 33 32 31 30 29 28 27 26 25 24 23 22 21 20 19 18 17 16 15 14 13 12 11 10 9 8 7 6 5 4 3 2 1 0)
+  (EDWARDS_IDENTITY eval)
+  '('(r i) '(r ed_double '(n) link 'dyn link apply
+            (n 0 i - << 2 %)
+            '(m ed_add '(n m) link 'dyn link apply)
+            '(dup drop) if) closure apply)
+  fold) ed_scalar_mult def)
+
+((n (EDWARDS_BASE eval) ed_scalar_mult '(n m) link 'dyn link apply) ed_scalar_mult_base def)
+
+; double_scalar_mult(s, k, P)
+((o 't1 def
+  (EDWARDS_BASE eval) 't2 def
+  (t2 t1 ed_add '(n m) link 'dyn link apply) 't3 def
+  '(252 251 250 249 248 247 246 245 244 243 242 241 240 239 238 237 236 235 234 233 232 231 230 229 228 227 226 225 224 223 222 221 220 219 218 217 216 215 214 213 212 211 210 209 208 207 206 205 204 203 202 201 200 199 198 197 196 195 194 193 192 191 190 189 188 187 186 185 184 183 182 181 180 179 178 177 176 175 174 173 172 171 170 169 168 167 166 165 164 163 162 161 160 159 158 157 156 155 154 153 152 151 150 149 148 147 146 145 144 143 142 141 140 139 138 137 136 135 134 133 132 131 130 129 128 127 126 125 124 123 122 121 120 119 118 117 116 115 114 113 112 111 110 109 108 107 106 105 104 103 102 101 100 99 98 97 96 95 94 93 92 91 90 89 88 87 86 85 84 83 82 81 80 79 78 77 76 75 74 73 72 71 70 69 68 67 66 65 64 63 62 61 60 59 58 57 56 55 54 53 52 51 50 49 48 47 46 45 44 43 42 41 40 39 38 37 36 35 34 33 32 31 30 29 28 27 26 25 24 23 22 21 20 19 18 17 16 15 14 13 12 11 10 9 8 7 6 5 4 3 2 1 0)
+  (EDWARDS_IDENTITY eval)
+  '('(r i) '(r ed_double '(n) link 'dyn link apply
+            ((n 0 i - << 2 %) 2 * (m 0 i - << 2 %) +) 'idx def
+            idx 0 is_eq '(dup drop)
+            '(idx 1 is_eq
+               '(t1 ed_add '(n m) link 'dyn link apply)
+               '(idx 2 is_eq
+                  '(t2 ed_add '(n m) link 'dyn link apply)
+                  '(t3 ed_add '(n m) link 'dyn link apply)
+                  if) if) if) closure apply)
+  fold) ed_double_scalar_mult def)
+
+; verify(public_key, message, signature)
+((n count 32 is_eq
+  '(o count 64 is_eq
+    '(n ed_decode '(n) link 'dyn link apply 'ok
+      '('A def
+        o 32 split head ed_decode '(n) link 'dyn link apply 'ok
+        '('R def
+          o 32 split tail scalar_decode32 '(n) link 'dyn link apply 'ok
+          '('S def
+            A ed_has_small_order '(n) link 'dyn link apply 0x00 is_eq
+            '(R ed_has_small_order '(n) link 'dyn link apply 0x00 is_eq
+               '(o 32 split head n concat m concat sha_hash '(n) link 'dyn link apply 'ok
+                 '('d def
+                   d scalar_reduce64 '(n) link 'dyn link apply 'ok
+                   '('k def
+                     A ed_negate '(n) link 'dyn link apply 'Q def
+                     S k Q ed_double_scalar_mult '(n m o) link 'dyn link apply R ed_eq '(n m) link 'dyn link apply ok)
+                   '(dup drop) match)
+                 '(dup drop) match)
+               '(0x00 ok) if)
+            '(0x00 ok) if)
+        '(dup drop) match)
+      '(dup drop) match)
+    '(dup drop) match)
+    '("edwards25519: expected 64 bytes" err) if)
+  '("edwards25519: expected 32 bytes" err) if) ed_verify def)
+
+
+; --- ed25519 auth ABI wrapper ----------------------------------------------
+; Stack in: body_hash proof auth_key (auth_key on top), bound here to n m o.
+; Output: 0x01 for a valid signature, 0x00 for an invalid signature.
+((n m o
+  o n m ed_verify '(n m o) link 'dyn link apply
+  'ok
+  '('v def v)
+  '(drop 0x00)
+  match) ed25519_auth def)

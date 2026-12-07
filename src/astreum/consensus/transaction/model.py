@@ -3,8 +3,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, List, Optional
 
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-
 from astreum.expression import Expr, NIL, link, int_, bytes_, symbol, ZERO32
 from astreum.consensus.transaction.code import TransactionCode
 
@@ -42,37 +40,25 @@ class Transaction:
         body = link(int_(self.amount), body)
         return body
 
+    def signing_hash(self) -> bytes:
+        """Return the hash the account verifier signs.
+
+        The hash is built from the fields. The stored ``body_hash`` is not
+        trusted.
+
+        Returns:
+            The 32-byte body hash.
+        """
+        return self._body().hash()
+
     def sign(self, private_key: Any) -> bytes:
         """Sign the transaction detail list head and store the signature."""
-        body_hash = self._body().hash()
+        body_hash = self.signing_hash()
         self.signature = private_key.sign(body_hash)
         self.body_hash = body_hash
         self.expr_id = None
         self.hash = None
         return body_hash
-
-    def verify_signature(self) -> bool:
-        """Check that the sender signed the transaction fields.
-
-        The body hash is built again from the fields. The stored
-        ``body_hash`` is not trusted.
-
-        Returns:
-            True if ``signature`` is a valid Ed25519 signature of the body
-            hash by the key in ``sender``. False for a missing signature, a
-            wrong length, or a signature that does not match.
-        """
-        signature = self.signature
-        if not isinstance(signature, (bytes, bytearray)) or len(signature) != 64:
-            return False
-        if not isinstance(self.sender, (bytes, bytearray)) or len(self.sender) != 32:
-            return False
-        try:
-            public_key = Ed25519PublicKey.from_public_bytes(bytes(self.sender))
-            public_key.verify(bytes(signature), self._body().hash())
-        except Exception:
-            return False
-        return True
 
     def to_expr(self) -> Expr:
         body = self._body()

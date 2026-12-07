@@ -20,6 +20,10 @@ from astreum.consensus.block.encoding.decode import (
     get_previous_block_hash_local,
 )
 from astreum.consensus.transaction import Transaction, apply_transaction_obj
+from astreum.consensus.transaction.auth import (
+    validator_account_address,
+    verify_transaction,
+)
 from astreum.consensus.account.model import ACCOUNT_SHAPE
 from astreum.consensus.block.verify.transactions import _fetch_new_nodes
 from astreum.consensus.transaction.storage.difficulty import next_storage_difficulty
@@ -79,28 +83,47 @@ def _store_block_cells(
     return failed
 
 
-def _next_signed_transaction(node: Any) -> Transaction:
-    """Take the next transaction with a valid signature from the queue.
+def _transaction_shape_ok(transaction: Any) -> bool:
+    """Check the parts of a transaction the queue can check without state.
 
-    A transaction with an invalid signature, or with a base fee below 1, is
-    dropped.
+    Args:
+        transaction: The transaction to check.
+
+    Returns:
+        True when the proof and the sender have their fixed sizes and the
+        base fee is at least 1.
+    """
+    signature = transaction.signature
+    if not isinstance(signature, (bytes, bytearray)) or len(signature) != 64:
+        return False
+    if (
+        not isinstance(transaction.sender, (bytes, bytearray))
+        or len(transaction.sender) != 32
+    ):
+        return False
+    return transaction.base_fee >= 1
+
+
+def _next_signed_transaction(node: Any) -> Transaction:
+    """Take the next transaction with a well-formed proof from the queue.
+
+    A transaction whose proof or sender has the wrong size, or whose base fee
+    is below 1, is dropped. The proof itself needs block state, so the block
+    verifier and the block producer are the ones that check it.
 
     Args:
         node: The node that holds the transaction queue.
 
     Returns:
-        The next valid transaction.
+        The next well-formed transaction.
 
     Raises:
-        queue.Empty: If the queue holds no valid transaction.
+        queue.Empty: If the queue holds no well-formed transaction.
     """
     while True:
         transaction = node._validation_transaction_queue.get_nowait()
-        if not transaction.verify_signature():
-            node.logger.debug("Dropped queued transaction: invalid signature")
-            continue
-        if transaction.base_fee < 1:
-            node.logger.debug("Dropped queued transaction: base fee below 1")
+        if not _transaction_shape_ok(transaction):
+            node.logger.debug("Dropped queued transaction: invalid shape")
             continue
         return transaction
 
@@ -131,8 +154,9 @@ def _apply_pending_transactions(
 ) -> None:
     """Apply the drained transactions in order.
 
-    On NotImplementedError, the current transaction and the unapplied tail go
-    back to the queue, in order.
+    A transaction whose account verifier does not return 0x01 is dropped
+    without effects. On NotImplementedError, the current transaction and the
+    unapplied tail go back to the queue, in order.
 
     Args:
         node: The node that holds the queue.
@@ -144,6 +168,12 @@ def _apply_pending_transactions(
     """
     for index, current_tx in enumerate(pending):
         try:
+            valid, _auth_eval = verify_transaction(node, block, current_tx)
+            if not valid:
+                node.logger.debug(
+                    "Dropped queued transaction: authorization failed",
+                )
+                continue
             apply_transaction_obj(node, block, current_tx)
         except NotImplementedError:
             tx_hex = current_tx.hash
@@ -299,9 +329,10 @@ def make_validation_worker(
                     "Skipping validator reward; accounts snapshot or key missing"
                 )
                 return
+            validator_address = validator_account_address(validator_key)
             try:
                 validator_account = accounts.get_account(
-                    address=validator_key, node=node
+                    address=validator_address, node=node
                 )
             except Exception:
                 node.logger.exception("Unable to load validator account for reward")
@@ -309,7 +340,7 @@ def make_validation_worker(
             if validator_account is None:
                 validator_account = create_account()
             validator_account.balance += reward_amount
-            accounts.set_account(validator_key, validator_account)
+            accounts.set_account(validator_address, validator_account)
 
         def step_back(failed_hash: bytes, last_good: bytes | None) -> None:
             """Walk back from a head whose state cannot be loaded, and log it."""

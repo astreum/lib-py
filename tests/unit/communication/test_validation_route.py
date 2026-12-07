@@ -152,7 +152,9 @@ class TestNodeKeepsRoute(unittest.TestCase):
             "port": port,
             "default_seed": None,
             "additional_seeds": [],
-            "cold_storage_path": directory.name,
+            # The genesis record holds the verifier cells; writing them to the
+            # cold store is slow and this test only checks the route.
+            "cold_storage_path": None,
             "cold_storage_scale": "KB",
             "logging_enabled": False,
             "verbose": False,

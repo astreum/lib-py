@@ -11,7 +11,7 @@ for path in (ROOT, ROOT / "src"):
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from tests.unit.consensus.transaction.test_signature import TestBlockVerify, _signed
+from tests.unit.consensus.test_block_verify_auth import TestBlockVerify, _signed
 
 
 class TestBidFloor(unittest.TestCase):

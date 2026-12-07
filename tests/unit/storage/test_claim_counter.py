@@ -9,6 +9,7 @@ sys.path.insert(0, "src")
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
 
+from astreum.consensus.transaction.auth import validator_account_address
 from astreum.consensus.transaction.code import TransactionCode
 from astreum.consensus.transaction.storage.model import StorageLane, StorageRecord
 from astreum.expression import ZERO32
@@ -147,6 +148,7 @@ class TestBuildMultiClaimTx(unittest.TestCase):
     def setUp(self):
         self.secret, self.public = _make_keys()
         self.pk = _public_bytes(self.public)
+        self.me = validator_account_address(self.pk)
         self.node = _make_node(self.pk, _AccountsStub())
         self.node.storage_secret_key = self.secret
 
@@ -158,7 +160,7 @@ class TestBuildMultiClaimTx(unittest.TestCase):
         tx = _build_multi_claim_tx(self.node, [_claim(42)], self.secret, 0, 1)
         self.assertEqual(tx.code, TransactionCode.STORAGE_PAYMENT)
         self.assertEqual(tx.base_fee, 1)
-        self.assertEqual(tx.sender, self.pk)
+        self.assertEqual(tx.sender, self.me)
         self.assertTrue(tx.signature)
         self.assertEqual(tx.recipient, b"\x00" * 32)
 
@@ -326,6 +328,7 @@ class TestComputeClaim(unittest.TestCase):
         from astreum.crypto.merkle import create_merkle_tree
 
         self.pk = _public_bytes(_make_keys()[1])
+        self.me = validator_account_address(self.pk)
         self.storage_id = b"\x21" * 32
         self.slots = [bytes_(bytes([i]) * 20) for i in range(7)]
         self.ids = [s.hash() for s in self.slots]
@@ -340,7 +343,7 @@ class TestComputeClaim(unittest.TestCase):
         fields = dict(
             lanes=(
                 # incumbent: no work needed
-                StorageLane(block_hash=b"\x11" * 32, height=0, winner=self.pk),
+                StorageLane(block_hash=b"\x11" * 32, height=0, winner=self.me),
                 StorageLane(block_hash=b"\x12" * 32, height=0, winner=ZERO32),
             ),
             new_count=len(self.slots),
@@ -400,7 +403,7 @@ class TestComputeClaim(unittest.TestCase):
             claim_mod._challenge_index(record.lanes[0].block_hash, storage_id, record.new_count, 0)
         ]
         work = blake3(
-            record.lanes[0].block_hash + self.pk + storage_id + slot_id + slot_bytes
+            record.lanes[0].block_hash + self.me + storage_id + slot_id + slot_bytes
             + _encode_int(nonce) + bytes([lane])
         ).digest()
         self.assertGreaterEqual(_leading_zero_bits(work), 8)
@@ -527,6 +530,7 @@ class TestSplitClaims(unittest.TestCase):
 class TestClaimStep(unittest.TestCase):
     def setUp(self):
         self.pk = _public_bytes(_make_keys()[1])
+        self.me = validator_account_address(self.pk)
         self.other_a = b"\x02" * 32
         self.other_b = b"\x03" * 32
         self.storage_id = b"\x0c" * 32
@@ -591,14 +595,14 @@ class TestClaimStep(unittest.TestCase):
         return entries, build
 
     def test_step_holder_not_due_pushed(self):
-        record = self._record(self.pk, self.other_a, height0=30)
+        record = self._record(self.me, self.other_a, height0=30)
         entries, build = self._step(record)
         self.assertEqual(entries, [])
         self.assertEqual(self.queue.heap, [(79, self.storage_id)])
         build.assert_not_called()
 
     def test_step_builds_due_claim(self):
-        record = self._record(self.pk, self.other_a)
+        record = self._record(self.me, self.other_a)
         entry = (self.storage_id, b"s", [b"p"], 3, 0, 6000)
         entries, build = self._step(record, build=MagicMock(return_value=[entry]))
         self.assertEqual(entries, [entry])
@@ -608,7 +612,7 @@ class TestClaimStep(unittest.TestCase):
         self.assertEqual(plans, [(self.storage_id, record, LaneChoice(0, 0))])
 
     def test_step_claims_a_due_lane_without_a_cash_floor(self):
-        record = self._record(self.pk, self.other_a)
+        record = self._record(self.me, self.other_a)
         entries, build = self._step(record)
         self.assertEqual(entries, [])
         build.assert_called_once()
@@ -623,8 +627,8 @@ class TestClaimStep(unittest.TestCase):
     def test_step_records_held_lane(self):
         from astreum.consensus.transaction.storage.difficulty import shared_prefix_bits
 
-        self._step(self._record(self.pk, self.other_a, height0=30))
-        self.assertEqual(self.held[self.storage_id], (100, shared_prefix_bits(self.pk, self.storage_id)))
+        self._step(self._record(self.me, self.other_a, height0=30))
+        self.assertEqual(self.held[self.storage_id], (100, shared_prefix_bits(self.me, self.storage_id)))
 
     def test_step_missing_record_pushed_back(self):
         entries, build = self._step(None, radix=False)
@@ -639,7 +643,7 @@ class TestClaimStep(unittest.TestCase):
 
     def test_step_read_failure_pushed_back_and_others_handled(self):
         failing = b"\x0d" * 32
-        record = self._record(self.pk, self.other_a, height0=30)
+        record = self._record(self.me, self.other_a, height0=30)
         self.held[failing] = (100, 3)
 
         def radix(tree, node, storage_id):
@@ -674,7 +678,7 @@ class TestClaimStep(unittest.TestCase):
 
     def test_step_one_budget_for_the_whole_step(self):
         other_id = b"\x0d" * 32
-        record = self._record(self.pk, self.other_a)
+        record = self._record(self.me, self.other_a)
         entry_a = (self.storage_id, b"s", [b"p"], 3, 0, 6000)
         entry_b = (other_id, b"s", [b"p"], 4, 0, 6000)
         build = MagicMock(return_value=[entry_a, entry_b])
@@ -705,7 +709,7 @@ class TestClaimStep(unittest.TestCase):
         self.assertEqual(self.queue.heap, [])
 
     def test_step_unbuilt_claim_pushed_back(self):
-        record = self._record(self.pk, self.other_a)
+        record = self._record(self.me, self.other_a)
         entries, build = self._step(record)
         self.assertEqual(entries, [])
         build.assert_called_once()

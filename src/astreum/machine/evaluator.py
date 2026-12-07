@@ -20,7 +20,7 @@ def evaluation(machine, expr: Expr, stack: List[Expr] = [], env: Env = Env()) ->
     """
 
     if expr.base == "symbol":
-        if machine.mode == "deterministic":
+        if machine.mode in ("deterministic", "auth"):
             if expr.value in OPERATOR_LIST:
                 try:
                     stack = apply_operator(machine, expr, stack, env)

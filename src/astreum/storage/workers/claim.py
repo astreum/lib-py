@@ -29,6 +29,7 @@ from astreum.consensus.transaction.apply import _claim_loan_terms
 from astreum.consensus.transaction import create_transaction
 from astreum.consensus.transaction.code import TransactionCode
 from astreum.consensus.transaction.storage.model import StorageRecord, storage_record_from_storage
+from astreum.consensus.transaction.auth import validator_account_address
 from astreum.consensus.transaction.storage.initial import _single_cell
 from astreum.consensus.transaction.storage.difficulty import fair_interval, shared_prefix_bits
 from astreum.consensus.transaction.storage.payment import (
@@ -214,7 +215,7 @@ def _build_claims(
     if missing:
         slots.update(get_exprs_from_cold_storage(node, missing))
 
-    me = node.storage_public_key_bytes
+    me = validator_account_address(node.storage_public_key_bytes)
     entries: list[Entry] = []
     for storage_id, record, choice, tree, index, slot_id in ready:
         data_expr = slots.get(slot_id)
@@ -253,7 +254,8 @@ def _chain_counter(node: Node, block=None) -> int:
         return 0
     try:
         account = latest_block.accounts.get_account(
-            address=node.storage_public_key_bytes, node=node
+            address=validator_account_address(node.storage_public_key_bytes),
+            node=node,
         )
         return account.counter if account is not None else 0
     except Exception:
@@ -499,7 +501,7 @@ def _loan_premium(node: Node, block, principal: int) -> int:
         record = load_user_record(
             node,
             treasury.data,
-            node.storage_public_key_bytes,
+            validator_account_address(node.storage_public_key_bytes),
             contact=block.contact,
         )
         loaned = record.loaned if record is not None else 0
@@ -672,7 +674,7 @@ def _repay_tx(node: Node, loan_id: bytes, amount: int, counter: int):
     """
     return create_transaction(
         chain_id=node.config.chain_id,
-        sender=node.storage_public_key_bytes,
+        sender=validator_account_address(node.storage_public_key_bytes),
         counter=counter,
         recipient=TREASURY_ADDRESS,
         code=TransactionCode.TREASURY_REPAY,
@@ -821,7 +823,7 @@ def _close_tx(node: Node, loan_id: bytes, amount: int, counter: int):
     """
     return create_transaction(
         chain_id=node.config.chain_id,
-        sender=node.storage_public_key_bytes,
+        sender=validator_account_address(node.storage_public_key_bytes),
         counter=counter,
         recipient=TREASURY_ADDRESS,
         code=TransactionCode.TREASURY_CLOSE,
@@ -1025,7 +1027,7 @@ def _build_multi_claim_tx(
 
     return create_transaction(
         chain_id=node.config.chain_id,
-        sender=node.storage_public_key_bytes,
+        sender=validator_account_address(node.storage_public_key_bytes),
         counter=counter,
         recipient=b"\x00" * 32,
         code=TransactionCode.STORAGE_PAYMENT,
@@ -1207,7 +1209,7 @@ def _claim_step(
     Returns:
         The claim entries built.
     """
-    me = node.storage_public_key_bytes
+    me = validator_account_address(node.storage_public_key_bytes)
     band = node.storage_claim_band
     interval = fair_interval(head)
     retry = head.height + (interval or 1)
@@ -1427,7 +1429,9 @@ def claim_storage(node: Node) -> None:
                         loans = load_user_loans(
                             node=node,
                             treasury_account=treasury,
-                            borrower=node.storage_public_key_bytes,
+                            borrower=validator_account_address(
+                                node.storage_public_key_bytes
+                            ),
                         )
                 except Exception:
                     node.logger.debug(
@@ -1435,7 +1439,8 @@ def claim_storage(node: Node) -> None:
                     )
                 try:
                     own = head.accounts.get_account(
-                        node.storage_public_key_bytes, node
+                        validator_account_address(node.storage_public_key_bytes),
+                        node,
                     )
                     balance = own.balance if own is not None else 0
                 except Exception:
@@ -1449,6 +1454,9 @@ def claim_storage(node: Node) -> None:
             if scan is not None:
                 try:
                     for storage_id in scan:
+                        if storage_id == ZERO32:
+                            # The pre-genesis record has no lane to claim.
+                            continue
                         queue_add(queue, storage_id, head.height)
                     scan = None
                 except Exception as exc:

@@ -12,9 +12,10 @@ def handle_stack_acc_balance(machine, stack, env):
 
     Returns: None
     """
-    expression_account = machine.block.accounts.get_account(machine.tx.recipient, machine.node)
+    address = machine.tx.sender if machine.mode == "auth" else machine.tx.recipient
+    expression_account = machine.block.accounts.get_account(address, machine.node)
     if expression_account is None:
-        raise RuntimeError("acc.balance: expression account not found")
+        raise RuntimeError("acc.balance: account not found")
     stack.append(int_(expression_account.balance))
     machine.meter.charge_bytes(1)
 

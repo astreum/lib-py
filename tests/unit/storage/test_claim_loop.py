@@ -10,9 +10,14 @@ sys.path.insert(0, "src")
 
 from astreum.storage.workers import claim as claim_mod
 from astreum.storage.workers.claim_flow import InFlight
+from astreum.consensus.transaction.auth import validator_account_address
 from astreum.consensus.transaction.treasury.record import LoanType
 
 A, B, C = b"\x0a" * 32, b"\x0b" * 32, b"\x0c" * 32
+
+# The node's account address. The fixtures keep ``storage_public_key_bytes``
+# at the raw key A and name the node's lanes with the derived address.
+ME = validator_account_address(A)
 
 
 def _entry(storage_id=A):
@@ -244,7 +249,7 @@ class TestClaimLoop(unittest.TestCase):
     def test_due_claim_bids_double_the_estimate(self):
         from astreum.storage.workers.claim_schedule import LaneChoice
 
-        record = self._record((A, 5), new_size=13_000)
+        record = self._record((ME, 5), new_size=13_000)
         with patch.object(claim_mod, "estimate_transaction_base_fee", lambda n, h: 100):
             self._step_once(record, due=10, choice=LaneChoice(0, 0))
         self.assertEqual(self.node.storage_claim_bid, 200)
@@ -252,7 +257,7 @@ class TestClaimLoop(unittest.TestCase):
     def test_slack_claim_bids_the_estimate(self):
         from astreum.storage.workers.claim_schedule import LaneChoice
 
-        record = self._record((A, 5), new_size=1_000_000_000)
+        record = self._record((ME, 5), new_size=1_000_000_000)
         with patch.object(claim_mod, "estimate_transaction_base_fee", lambda n, h: 100):
             self._step_once(record, due=10, choice=LaneChoice(0, 0), fair=None)
         self.assertEqual(self.node.storage_claim_bid, 100)
@@ -260,7 +265,7 @@ class TestClaimLoop(unittest.TestCase):
     def test_bootstrap_due_follows_the_target_return(self):
         import math
 
-        record = self._record((A, 5), new_size=13_000)
+        record = self._record((ME, 5), new_size=13_000)
         self.node.storage_public_key_bytes = A
         self.node.storage_profit_records = {}
         self.node.storage_claim_bid = 1
@@ -900,7 +905,7 @@ class TestClaimLoop(unittest.TestCase):
     def test_record_read_uses_the_block_that_holds_it(self):
         from astreum.storage.workers.claim_schedule import LaneChoice
 
-        record = self._record((A, 5), new_size=13_000)
+        record = self._record((ME, 5), new_size=13_000)
         block = b"\x11" * 32
         entry = _entry()
 
@@ -925,7 +930,7 @@ class TestClaimLoop(unittest.TestCase):
 
         build = MagicMock(return_value=[])
         with patch.object(claim_mod, "claim_cost", lambda *a: 1461):
-            record = self._record((A, 50), new_size=1)
+            record = self._record((ME, 50), new_size=1)
             entries, queue, _ = self._step_once(
                 record, due=10, choice=LaneChoice(0, 0), rate=(1, 1461), build=build
             )
@@ -933,7 +938,7 @@ class TestClaimLoop(unittest.TestCase):
             self.assertEqual(build.call_count, 0)
             self.assertIn((60, A), queue.heap)
 
-            record = self._record((A, 50), new_size=2)
+            record = self._record((ME, 50), new_size=2)
             self.node.storage_profit_records = {}
             self._step_once(
                 record, due=10, choice=LaneChoice(0, 0), rate=(1, 1461), build=build
@@ -1025,7 +1030,7 @@ class TestClaimLoop(unittest.TestCase):
         self.assertIn(A, self.step.call_args_list[1].args[3])
 
     def test_snapshot_writes_the_winning_lane_height(self):
-        record = self._record((A, 50), (B, 20))
+        record = self._record((ME, 50), (B, 20))
         self._step_once(record, due=60)
         self.assertEqual(
             self.node.storage_profit_records[A], (13_000, 50, 60, True)
@@ -1087,7 +1092,7 @@ class TestClaimLoop(unittest.TestCase):
         self.assertNotIn(A, self.node.storage_profit_records)
 
     def test_empty_record_drops_its_snapshot_entry(self):
-        record = self._record((A, 50), new_size=0)
+        record = self._record((ME, 50), new_size=0)
         self.node.storage_profit_records = {A: (1, 1, 1, True)}
         self._step_once(record, due=60)
         self.assertNotIn(A, self.node.storage_profit_records)
@@ -1120,8 +1125,8 @@ class TestClaimLoop(unittest.TestCase):
         from astreum.storage.workers.claim_schedule import ClaimQueue, LaneChoice
 
         records = {
-            A: self._record((A, 5), new_size=100),
-            B: self._record((A, 5), new_size=300),
+            A: self._record((ME, 5), new_size=100),
+            B: self._record((ME, 5), new_size=300),
         }
         head = self._head(10)
         head.storage_difficulty = 0

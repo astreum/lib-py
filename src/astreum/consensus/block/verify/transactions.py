@@ -5,6 +5,7 @@ from typing import Any, List, Optional
 from astreum.expression import Expr, RESOLUTION_FULL, link_list_to_expr
 from astreum.consensus.transaction.storage.model import STORAGE_RECORD_SHAPE, storage_record_to_expr
 from astreum.storage.exprs import (
+    get_expr,
     get_expr_list,
     get_radix_all_from_network,
     prefetch_exprs_from_network,
@@ -20,6 +21,10 @@ from astreum.consensus.models.receipt import Receipt
 from astreum.consensus.block.create import create_block
 from astreum.consensus.block.encoding.expr import get_block_expr
 from astreum.consensus.transaction import apply_transaction_obj
+from astreum.consensus.transaction.auth import (
+    validator_account_address,
+    verify_transaction,
+)
 from astreum.consensus.transaction.from_storage import get_transaction_from_storage
 from astreum.consensus.transaction.storage.difficulty import next_storage_difficulty
 from astreum.consensus.transaction.storage.initial import (
@@ -29,6 +34,7 @@ from astreum.consensus.transaction.storage.initial import (
 from astreum.consensus.account import create_account
 from astreum.consensus.constants import STORAGE_ADDRESS, TREASURY_ADDRESS
 from astreum.consensus.validation.validator import current_validator
+from astreum.consensus.verification.ed25519 import ED25519_AUTH_HASH
 from astreum.crypto.bloom_search import ERA_SIZE
 from astreum.crypto.bloom_tree import BloomTree
 from astreum.expression.helpers import get_expr_builtin_tag
@@ -226,6 +232,20 @@ def verify_block_transactions(node: Any, block: Any) -> tuple[bool, Optional[str
                 _hex(block.expr_id),
             )
             return False, "genesis missing storage account"
+        storage_record = get_from_radix_tree(storage_account.data, node, ZERO32)
+        if storage_record is None:
+            node.logger.debug(
+                "Block verify genesis missing pre-genesis record block=%s",
+                _hex(block.expr_id),
+            )
+            return False, "genesis missing pre-genesis record"
+        verifier = get_expr(node, ED25519_AUTH_HASH, block_hash=None)
+        if verifier is None:
+            node.logger.debug(
+                "Block verify genesis missing verifier expression block=%s",
+                _hex(block.expr_id),
+            )
+            return False, "genesis missing verifier expression"
         if block.storage_difficulty != 0:
             node.logger.debug(
                 "Block verify genesis storage difficulty mismatch block=%s",
@@ -393,12 +413,13 @@ def verify_block_transactions(node: Any, block: Any) -> tuple[bool, Optional[str
         transaction = get_transaction_from_storage(
             node, tx_hash, contact=block.contact, block_hash=block.expr_id
         )
-        if not transaction.verify_signature():
+        valid, _auth_eval = verify_transaction(node, work_block, transaction)
+        if not valid:
             node.logger.debug(
-                "Block verify invalid transaction signature block=%s tx=%s",
+                "Block verify invalid transaction block=%s tx=%s",
                 _hex(block.expr_id), _hex(tx_hash),
             )
-            return False, f"invalid transaction signature tx={_hex(tx_hash)}"
+            return False, f"invalid transaction tx={_hex(tx_hash)}"
         if transaction.base_fee < 1:
             node.logger.debug(
                 "Block verify invalid base fee block=%s tx=%s",
@@ -420,9 +441,10 @@ def verify_block_transactions(node: Any, block: Any) -> tuple[bool, Optional[str
     reward_amount = validator_reward(work_block.receipts)
     validator_key = block.validator_public_key_bytes
     if validator_key:
+        validator_address = validator_account_address(validator_key)
         try:
             validator_account = work_block.accounts.get_account(
-                address=validator_key, node=node
+                address=validator_address, node=node
             )
         except Exception:
             node.logger.exception("Unable to load validator account for reward")
@@ -430,7 +452,7 @@ def verify_block_transactions(node: Any, block: Any) -> tuple[bool, Optional[str
         if validator_account is None:
             validator_account = create_account()
         validator_account.balance += reward_amount
-        work_block.accounts.set_account(validator_key, validator_account)
+        work_block.accounts.set_account(validator_address, validator_account)
     work_block.total_balance += reward_amount
 
     # The bloom tree the transactions built must be the one the header names.

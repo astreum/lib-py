@@ -57,6 +57,9 @@ def check_block(machine, name: str, block_id: bytes) -> None:
     block = getattr(machine, "block", None)
     if block is None:
         return
+    if block_id == ZERO32:
+        machine.meter.charge_bytes(BLOCK_CHECK_BYTES)
+        return
     machine.meter.charge_bytes(BLOCK_CHECK_BYTES)
     storage_account = block.accounts.get_account(STORAGE_ADDRESS, machine.node)
     if (
@@ -67,7 +70,18 @@ def check_block(machine, name: str, block_id: bytes) -> None:
 
 
 def fetch(machine, name: str, block_id: bytes, expr_id: bytes) -> Expr:
-    resolved = get_expr(machine.node, expr_id, block_hash=block_id)
+    """Return the cell *expr_id* names, in *block_id* or the pre-genesis one.
+
+    ZERO32 names the pre-genesis record. Its cells are content addressed and
+    every node holds them from genesis, so the read needs no block routing:
+    local storage first, then an unscoped fetch.
+    """
+    if block_id == ZERO32:
+        resolved = get_expr(machine.node, expr_id, local=True)
+        if resolved is None:
+            resolved = get_expr(machine.node, expr_id)
+    else:
+        resolved = get_expr(machine.node, expr_id, block_hash=block_id)
     if resolved is None:
         raise OpError(f"{name}: expression not found")
     return resolved

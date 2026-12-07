@@ -32,18 +32,39 @@ from astreum.consensus.models.accounts import Accounts  # noqa: E402
 from astreum.consensus.models.statistics import BlockStatistics  # noqa: E402
 from astreum.consensus.models.receipt import Receipt  # noqa: E402
 from astreum.consensus.transaction import create_transaction  # noqa: E402
+from astreum.consensus.transaction.auth import (  # noqa: E402
+    validator_account_address,
+)
 from astreum.consensus.transaction.code import TransactionCode  # noqa: E402
+from astreum.consensus.transaction.storage.initial import (  # noqa: E402
+    build_genesis_storage_record,
+)
+from astreum.consensus.transaction.storage.model import (  # noqa: E402
+    storage_record_cells,
+    storage_record_to_expr,
+)
 from astreum.consensus.transaction.treasury.record import (  # noqa: E402
     TreasuryUserRecord,
     load_user_record,
 )
 from astreum.consensus.validation import node as validation_node  # noqa: E402
 from astreum.consensus.validation.node import validate_blockchain  # noqa: E402
+from astreum.consensus.verification.ed25519 import (  # noqa: E402
+    ED25519_AUTH_HASH,
+    ED25519_VERIFIER,
+    ed25519_verifier_cells,
+)
 from astreum.consensus.verification.node import verify_blockchain  # noqa: E402
 from astreum.expression import ZERO32, resolve_inner_exprs  # noqa: E402
 from astreum.node import Node  # noqa: E402
+from astreum.storage.cold import put_expr_in_cold_storage  # noqa: E402
 from astreum.storage.exprs import put_expr_in_hot_storage  # noqa: E402
-from astreum.storage.radix import RadixTree, get_from_radix_tree, put_in_radix_tree  # noqa: E402
+from astreum.storage.radix import (  # noqa: E402
+    RadixTree,
+    get_from_radix_tree,
+    get_radix_node_expr,
+    put_in_radix_tree,
+)
 
 # ``block_spacing`` is 2 s (validation/node.py), but measured block time is
 # about 3 s: the worker sleeps in 0.5 s steps and timestamps are whole seconds.
@@ -67,6 +88,11 @@ def new_key() -> Ed25519PrivateKey:
 def public(key: Ed25519PrivateKey) -> bytes:
     """Return the 32-byte public key of ``key``."""
     return key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+
+
+def account_address(key: Ed25519PrivateKey) -> bytes:
+    """Return the account address of an Ed25519 key."""
+    return validator_account_address(public(key))
 
 
 def address(node: Node) -> str:
@@ -152,8 +178,10 @@ def genesis_with(
     with the same function build the same genesis hash.
 
     Args:
-        stakes: Public key -> stake in the treasury trie.
-        funds: Address -> balance of a plain account.
+        stakes: Public key -> stake in the treasury trie. The stake trie keeps
+            the public key; the account sits at the derived address.
+        funds: Public key -> balance of a plain account. The account sits at
+            the derived address and holds the key as its credential.
         start_height: Height of the first block. Genesis is detected by
             ``previous_block_hash == ZERO32``, not by height.
         timestamp: Block timestamp. Fixed at call time when ``None``.
@@ -179,23 +207,67 @@ def genesis_with(
         funds_total = sum(funds.values())
         stake_root = stake_trie.root_hash or ZERO32
 
-        treasury = create_account(balance=total, data_hash=stake_root, counter=0)
+        treasury = create_account(
+            balance=total,
+            data_hash=stake_root,
+            counter=0,
+            auth_algo=ZERO32,
+            auth_algo_block=ZERO32,
+            auth_key=b"",
+        )
         treasury.data = stake_trie
         treasury.data_hash = stake_root
-        storage = create_account(balance=0, data_hash=ZERO32, counter=0)
+        storage = create_account(
+            balance=0,
+            data_hash=ZERO32,
+            counter=0,
+            auth_algo=ZERO32,
+            auth_algo_block=ZERO32,
+            auth_key=b"",
+        )
+        record = build_genesis_storage_record(node, ED25519_VERIFIER)
+        put_in_radix_tree(storage.data, node, ZERO32, storage_record_to_expr(record))
+        storage.data_hash = storage.data.root_hash or ZERO32
+        accounts.pending_exprs.extend(ed25519_verifier_cells())
+        accounts.pending_exprs.append(ED25519_VERIFIER)
+        accounts.pending_exprs.extend(storage_record_cells(record))
+        accounts.pending_exprs.extend(
+            get_radix_node_expr(trie_node)
+            for trie_node in storage.data.nodes.values()
+        )
         if customize is not None:
             customize(node, accounts, storage)
 
         accounts.set_account(TREASURY_ADDRESS, treasury)
         accounts.set_account(STORAGE_ADDRESS, storage)
         for key, _ in stake_items:
-            accounts.set_account(key, create_account(balance=0, data_hash=ZERO32, counter=0))
-        for addr, balance in funds.items():
-            accounts.set_account(addr, create_account(balance=balance))
+            accounts.set_account(
+                validator_account_address(key),
+                create_account(
+                    balance=0,
+                    data_hash=ZERO32,
+                    counter=0,
+                    auth_algo=ED25519_AUTH_HASH,
+                    auth_algo_block=ZERO32,
+                    auth_key=key,
+                ),
+            )
+        for key, balance in funds.items():
+            accounts.set_account(
+                validator_account_address(key),
+                create_account(
+                    balance=balance,
+                    auth_algo=ED25519_AUTH_HASH,
+                    auth_algo_block=ZERO32,
+                    auth_key=key,
+                ),
+            )
 
         root = accounts.update_trie(node)
         for expr in accounts.pending_exprs:
             put_expr_in_hot_storage(node, expr)
+            if node.config.cold_storage_path:
+                put_expr_in_cold_storage(node, expr)
 
         return create_block(
             chain_id=chain_id,
@@ -452,7 +524,7 @@ def transfer(node: Node, key: Ed25519PrivateKey, counter: int, to: bytes, amount
     """Build a signed TRANSFER transaction with its hash cached."""
     tx = create_transaction(
         chain_id=node.config.chain_id,
-        sender=public(key),
+        sender=account_address(key),
         counter=counter,
         recipient=to,
         code=TransactionCode.TRANSFER,

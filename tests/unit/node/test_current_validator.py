@@ -27,6 +27,7 @@ from astreum.consensus.block.nonce import generate_block_nonce
 from astreum.consensus.block.encoding.expr import get_block_expr
 from tests.e2e.harness import genesis_with
 from astreum.consensus.transaction.treasury.record import load_user_record
+from astreum.consensus.transaction.auth import validator_account_address
 
 
 class TestNodeValidator(unittest.TestCase):
@@ -139,7 +140,11 @@ class TestMultiSlotHalving(unittest.TestCase):
             put_expr_in_hot_storage(self.node, e)
         treasury = accounts.get_account(TREASURY_ADDRESS, self.node)
         record = load_user_record(self.node, treasury.data, self.key)
-        return treasury, record, accounts.get_account(self.key, self.node)
+        # The stake trie keeps the raw key; the account sits at the credential.
+        validator = accounts.get_account(
+            validator_account_address(self.key), self.node
+        )
+        return treasury, record, validator
 
     def test_the_stake_record_halves_once_for_each_slot(self) -> None:
         for slots in range(1, 6):

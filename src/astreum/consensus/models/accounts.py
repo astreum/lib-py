@@ -59,9 +59,9 @@ def compute_total_balance(accounts: "Accounts", node: Any) -> int:
                 "unable to resolve account expression for supply scan "
                 f"(missed={[h.hex()[:8] for h in missed]})"
             )
-        if len(nodes) != 5:
+        if len(nodes) != 7:
             raise ValueError(
-                f"invalid account entry length (got={len(nodes)}, expected=5)"
+                f"invalid account entry length (got={len(nodes)}, expected=7)"
             )
         balance_node = nodes[4]
         if (
@@ -146,19 +146,30 @@ class Accounts:
         nodes, missed = resolve_list_exprs(
             node, account_expr, contact=self.contact, block_hash=value_block
         )
-        if missed or len(nodes) != 5:
+        if missed or len(nodes) != 7:
             return None
 
-        data_node, counter_node, code_node, channels_node, balance_node = nodes
+        (
+            data_node,
+            counter_node,
+            code_node,
+            channels_node,
+            balance_node,
+            auth_algo_node,
+            auth_key_node,
+        ) = nodes
 
         data = read_field(node, data_node, value_block, self.contact)
         code = read_field(node, code_node, value_block, self.contact)
         channels = read_field(node, channels_node, value_block, self.contact)
-        if data is None or code is None or channels is None:
+        auth = read_field(node, auth_algo_node, value_block, self.contact)
+        if data is None or code is None or channels is None or auth is None:
             return None
         if not get_expr_tag(counter_node, node, self.contact, value_block) == "int":
             return None
         if not get_expr_tag(balance_node, node, self.contact, value_block) == "int":
+            return None
+        if not get_expr_tag(auth_key_node, node, self.contact, value_block) == "bytes":
             return None
 
         account = create_account(
@@ -171,6 +182,11 @@ class Accounts:
             data_block=data[1],
             code_block=code[1],
             channels_block=channels[1],
+            auth_algo=auth[0],
+            auth_algo_block=auth[1],
+            auth_key=get_expr_value(
+                auth_key_node, node, self.contact, value_block
+            ),
         )
         account._loaded = account.state_key()
         self._cache[address] = account

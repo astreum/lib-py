@@ -351,6 +351,34 @@ def walk_record_slots(
     return slot_hashes, found_exprs, total_new_size
 
 
+def build_genesis_storage_record(node: Any, expr: Expr) -> StorageRecord:
+    """Build the record that holds the pre-genesis verifier cells.
+
+    The record is not a block in the height sequence. Its slots are the
+    cells below *expr*, in walk order. No fee is charged.
+
+    Args:
+        node: The node that holds the cells.
+        expr: The verifier expression.
+
+    Returns:
+        The pre-genesis storage record.
+    """
+    collected: dict[bytes, Expr] = {}
+    slot_hashes, _, _ = walk_record_slots(node, expr, RadixTree(), collected=collected)
+    new_size = sum(_flat_size(cell, node, None) for cell in collected.values())
+    return StorageRecord(
+        creation_block_hash=ZERO32,
+        lanes=tuple(
+            StorageLane(block_hash=ZERO32, height=0, winner=ZERO32)
+            for _ in range(PROVIDERS_PER_RECORD)
+        ),
+        new_size=new_size,
+        new_count=len(slot_hashes),
+        slots_root=create_merkle_tree(slot_hashes).root,
+    )
+
+
 def handle_storage_initial_contract(
     *,
     node: Any,

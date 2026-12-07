@@ -10,6 +10,9 @@ SRC_DIR = ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from astreum.consensus.verification.ed25519 import ED25519_AUTH_HASH
+from astreum.expression import ZERO32
+from astreum.expression.refs import stored_ref_target
 from astreum.node import Node
 from astreum.utils import config as config_module
 from astreum.utils.config import config_setup
@@ -32,6 +35,9 @@ INT_KEYS = [
     ("verification_max_stale_seconds", 0, config_module.DEFAULT_VERIFICATION_MAX_STALE_SECONDS),
     ("verification_max_future_skew", 0, config_module.DEFAULT_VERIFICATION_MAX_FUTURE_SKEW_SECONDS),
     ("message_timestamp_window", 0, config_module.DEFAULT_MESSAGE_TIMESTAMP_WINDOW_SECONDS),
+    ("max_auth_cost", 1, config_module.DEFAULT_MAX_AUTH_COST),
+    ("max_auth_key_bytes", 1, config_module.DEFAULT_MAX_AUTH_KEY_BYTES),
+    ("ed25519_verify_cost", 1, config_module.DEFAULT_ED25519_VERIFY_COST),
 ]
 
 # (key, allow_zero, default)
@@ -370,6 +376,47 @@ class TestStorageFoundMaxBytes(_ConfigCase):
                 with self.assertRaises(ValueError) as ctx:
                     self.build(storage_found_max_bytes=value)
                 self.assertIn("storage_found_max_bytes", str(ctx.exception))
+
+
+class TestKeyAlgoRefs(_ConfigCase):
+    KEY_FIELDS = ("storage_key_algo", "validation_key_algo", "relay_key_algo")
+
+    def test_a_valid_ref_round_trips(self):
+        block_id = b"\x11" * 32
+        expr_id = b"\x22" * 32
+        raw = f"(0x{block_id.hex()} 0x{expr_id.hex()} ref)"
+        config = self.build(
+            storage_key_algo=raw,
+            validation_key_algo=raw,
+            relay_key_algo=raw,
+        )
+        for name in self.KEY_FIELDS:
+            with self.subTest(name=name):
+                self.assertEqual(
+                    stored_ref_target(getattr(config, name)),
+                    (block_id, expr_id),
+                )
+
+    def test_a_two_item_ref_is_rejected(self):
+        block_id, expr_id = b"\x11" * 32, b"\x22" * 32
+        raw = f"(0x{block_id.hex()} 0x{expr_id.hex()})"
+        with self.assertRaises(ValueError):
+            self.build(storage_key_algo=raw)
+
+    def test_a_ref_with_a_non_ref_marker_is_rejected(self):
+        block_id, expr_id = b"\x11" * 32, b"\x22" * 32
+        raw = f"(0x{block_id.hex()} 0x{expr_id.hex()} notref)"
+        with self.assertRaises(ValueError):
+            self.build(storage_key_algo=raw)
+
+    def test_the_default_resolves_to_the_shipped_verifier(self):
+        config = self.build()
+        for name in self.KEY_FIELDS:
+            with self.subTest(name=name):
+                self.assertEqual(
+                    stored_ref_target(getattr(config, name)),
+                    (ZERO32, ED25519_AUTH_HASH),
+                )
 
 
 class TestParsers(unittest.TestCase):

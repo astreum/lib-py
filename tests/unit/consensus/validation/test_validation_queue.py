@@ -12,6 +12,7 @@ import time
 import unittest
 import os
 from pathlib import Path
+from unittest import mock
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
@@ -29,6 +30,12 @@ from astreum.communication.node import connect_node
 from astreum.communication.disconnect import disconnect_node
 from astreum.consensus.account import create_account
 from astreum.expression import resolve_inner_exprs, ZERO32
+from astreum.consensus.transaction.auth import auth_program_address
+from astreum.consensus.verification.ed25519 import (
+    ED25519_AUTH_HASH,
+    ED25519_VERIFIER,
+    ed25519_verifier_cells,
+)
 from astreum.consensus.validation.genesis import create_genesis_block
 from astreum.consensus.models.accounts import extract_accounts_exprs
 from astreum.storage.exprs import put_expr_in_hot_storage
@@ -64,9 +71,21 @@ class TestValidationQueue(unittest.TestCase):
             # --- custom genesis with a pre-funded validator ----------------
             genesis = create_genesis_block(node, validator_pk, chain_id=0)
 
-            validator_account = genesis.accounts.get_account(validator_pk, node)
-            validator_account.balance = 1_000_000
-            genesis.accounts.set_account(validator_pk, validator_account)
+            # An account authorizes with a verifier, so it sits at the hash of
+            # its credential, not at its raw key.
+            sender = auth_program_address(ED25519_AUTH_HASH, validator_pk)
+            validator_account = create_account(
+                balance=100_000_000,
+                auth_algo=ED25519_AUTH_HASH,
+                auth_algo_block=ZERO32,
+                auth_key=validator_pk,
+            )
+            genesis.accounts.set_account(sender, validator_account)
+
+            # The verifier is content addressed and held from genesis.
+            put_expr_in_hot_storage(node, ED25519_VERIFIER)
+            for cell in ed25519_verifier_cells():
+                put_expr_in_hot_storage(node, cell)
 
             # Inflate the cumulative fee so the storage-fee denominator
             # keeps storage fees near zero, and seed the demand pair so
@@ -92,8 +111,9 @@ class TestValidationQueue(unittest.TestCase):
                 amount=1,
                 code=TransactionCode.TRANSFER,
                 counter=0,
+                cost_limit=50_000_000,
                 recipient=recipient,
-                sender=validator_pk,
+                sender=sender,
             )
             tx.sign(secret_key)
             tx_hash = tx.expr().hash()
@@ -104,6 +124,17 @@ class TestValidationQueue(unittest.TestCase):
                 put_expr_in_hot_storage(node, expr)
 
             # --- start validation & enqueue --------------------------------
+            # The real auth run costs about 47M eval units (~minutes here).
+            # This test proves the queue path: enqueue, drain, include, receipt.
+            # The verifier itself is covered in
+            # tests/unit/consensus/transaction/test_auth.py.
+            patcher = mock.patch(
+                "astreum.consensus.validation.worker.verify_transaction",
+                return_value=(True, 0),
+            )
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
             validate_blockchain(node, secret_key)
             node.enqueue_transaction_hash(tx_hash)
 

@@ -1,6 +1,6 @@
 [project]
 name = "astreum"
-version = "0.67.5"
+version = "0.68.0"
 authors = [
   { name="Roy R. O. Okello", email="roy@stelar.xyz" },
 ]
@@ -20,3 +20,6 @@ dependencies = [
 [project.urls]
 Homepage = "https://github.com/astreum/lib-py"
 Issues = "https://github.com/astreum/lib-py/issues"
+
+[tool.setuptools.package-data]
+"astreum.consensus.verification" = ["*.aex"]

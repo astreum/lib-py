@@ -3,9 +3,11 @@ from __future__ import annotations
 from typing import Optional, Union
 
 from astreum.expression import Expr, NIL, bytes_, int_, link
+from astreum.expression.refs import stored_ref_target
 from astreum.consensus.transaction.code import TransactionCode
 from astreum.consensus.transaction.model import Transaction
 from astreum.consensus.transaction.treasury.record import LoanType
+from astreum.utils.config import DEFAULT_MAX_AUTH_KEY_BYTES
 
 RECIPIENT_SIZE = 32
 SIGNATURE_SIZE = 64
@@ -36,6 +38,8 @@ def create_transaction(
     channel_close_op: bool = False,
     expr_list_id: Optional[bytes] = None,
     program_hash: Optional[bytes] = None,
+    auth_ref: Optional[Expr] = None,
+    auth_key: Optional[bytes] = None,
     data: Expr = NIL,
 ) -> Transaction:
     _validate_params(
@@ -51,6 +55,8 @@ def create_transaction(
         payer=payer,
         expr_list_id=expr_list_id,
         program_hash=program_hash,
+        auth_ref=auth_ref,
+        auth_key=auth_key,
     )
 
     data = _build_data_expr(
@@ -66,6 +72,8 @@ def create_transaction(
         channel_close_op=channel_close_op,
         expr_list_id=expr_list_id,
         program_hash=program_hash,
+        auth_ref=auth_ref,
+        auth_key=auth_key,
     )
 
     tx = Transaction(
@@ -100,6 +108,8 @@ def _validate_params(
     payer: Optional[bytes] = None,
     expr_list_id: Optional[bytes] = None,
     program_hash: Optional[bytes] = None,
+    auth_ref: Optional[Expr] = None,
+    auth_key: Optional[bytes] = None,
 ) -> None:
     match code:
         case TransactionCode.TRANSFER:
@@ -159,8 +169,19 @@ def _validate_params(
                 raise ValueError("STORAGE_CREATE requires expr_list_id (32 bytes)")
 
         case TransactionCode.CODE_ACCOUNT_CREATE:
-            if program_hash is None or len(program_hash) != PROGRAM_HASH_SIZE:
-                raise ValueError("CODE_ACCOUNT_CREATE requires program_hash (32 bytes)")
+            if auth_ref is None or stored_ref_target(auth_ref) is None:
+                raise ValueError(
+                    "CODE_ACCOUNT_CREATE requires auth_ref (auth_algo_block auth_algo ref)"
+                )
+            if not isinstance(auth_key, (bytes, bytearray)) or not auth_key:
+                raise ValueError("CODE_ACCOUNT_CREATE requires auth_key bytes")
+            if len(auth_key) > DEFAULT_MAX_AUTH_KEY_BYTES:
+                raise ValueError(
+                    "CODE_ACCOUNT_CREATE auth_key is longer than "
+                    f"{DEFAULT_MAX_AUTH_KEY_BYTES} bytes"
+                )
+            if program_hash is not None and len(program_hash) != PROGRAM_HASH_SIZE:
+                raise ValueError("CODE_ACCOUNT_CREATE program_hash must be 32 bytes")
 
         case TransactionCode.CODE_ACCOUNT_CALL:
             if recipient is None:
@@ -181,6 +202,8 @@ def _build_data_expr(
     channel_close_op: bool = False,
     expr_list_id: Optional[bytes] = None,
     program_hash: Optional[bytes] = None,
+    auth_ref: Optional[Expr] = None,
+    auth_key: Optional[bytes] = None,
 ) -> Expr:
     match code:
         case TransactionCode.CHANNEL_UPDATE:
@@ -211,7 +234,10 @@ def _build_data_expr(
             return link(Expr("link", head_hash=expr_list_id), NIL)
 
         case TransactionCode.CODE_ACCOUNT_CREATE:
-            return link(Expr("link", head_hash=program_hash), NIL)
+            code_ref = (
+                NIL if program_hash is None else Expr("link", head_hash=program_hash)
+            )
+            return link(auth_ref, link(bytes_(auth_key), link(code_ref, NIL)))
 
         case TransactionCode.STORAGE_PAYMENT | TransactionCode.CODE_ACCOUNT_CALL:
             return data

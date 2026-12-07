@@ -1,3 +1,5 @@
+from astreum.consensus.verification.ed25519 import ED25519_AUTH_HASH
+
 TREASURY_ADDRESS = b"\xff" * 32
 STORAGE_ADDRESS = b"\x00" * 32
 

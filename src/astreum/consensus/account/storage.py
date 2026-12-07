@@ -4,6 +4,7 @@ from typing import Any
 
 from astreum.expression import Expr, get_referenced_hash, resolve_list_exprs
 from astreum.storage.exprs import get_expr_list
+from astreum.storage.pointers import read_field
 from astreum.consensus.account.create import create_account
 from astreum.consensus.account.model import Account
 from astreum.expression.helpers import get_expr_builtin_tag
@@ -34,12 +35,20 @@ def get_account_from_storage(node: Any, expr_id: bytes, contact=None) -> Account
         raise ValueError(
             f"unable to resolve account (missed={[h.hex()[:8] for h in missed]})"
         )
-    if len(header_nodes) != 5:
+    if len(header_nodes) != 7:
         raise ValueError(
-            f"malformed account length (got={len(header_nodes)}, expected=5)"
+            f"malformed account length (got={len(header_nodes)}, expected=7)"
         )
 
-    data_node, counter_node, code_node, channels_node, balance_node = header_nodes
+    (
+        data_node,
+        counter_node,
+        code_node,
+        channels_node,
+        balance_node,
+        auth_algo_node,
+        auth_key_node,
+    ) = header_nodes
 
     if not get_expr_builtin_tag(data_node) == "link":
         raise ValueError("expected Link for data_hash")
@@ -51,6 +60,14 @@ def get_account_from_storage(node: Any, expr_id: bytes, contact=None) -> Account
         raise ValueError("expected Link for channels_hash")
     if not get_expr_builtin_tag(balance_node) == "int":
         raise ValueError("expected Int for balance")
+    if not get_expr_builtin_tag(auth_algo_node) == "link":
+        raise ValueError("expected Link for auth_algo")
+    if not get_expr_builtin_tag(auth_key_node) == "bytes":
+        raise ValueError("expected Bytes for auth_key")
+
+    auth = read_field(node, auth_algo_node, None, contact)
+    if auth is None:
+        raise ValueError("expected a pointer for auth_algo")
 
     account = create_account(
         balance=balance_node.value,
@@ -59,6 +76,9 @@ def get_account_from_storage(node: Any, expr_id: bytes, contact=None) -> Account
         counter=counter_node.value,
         code_hash=get_referenced_hash(code_node),
         contact=contact,
+        auth_algo=auth[0],
+        auth_algo_block=auth[1],
+        auth_key=auth_key_node.value,
     )
     account._expr = header
     return account

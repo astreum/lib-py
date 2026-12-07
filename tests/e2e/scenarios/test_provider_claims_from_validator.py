@@ -21,6 +21,7 @@ from tests.e2e.harness import (
     STAKE,
     Network,
     account,
+    account_address,
     block_at,
     chain,
     genesis_with,
@@ -38,9 +39,10 @@ PROVIDER_FUNDS = 10_000_000
 class TestProviderClaimsFromValidator(unittest.TestCase):
     def test_provider_stores_a_record_and_the_validator_pays_the_claim(self) -> None:
         v_key, p_key = new_key(), new_key()
-        provider_id = public(p_key)
+        provider_key = public(p_key)
+        provider_id = account_address(p_key)
         genesis = genesis_with(
-            stakes={public(v_key): STAKE}, funds={provider_id: PROVIDER_FUNDS}
+            stakes={public(v_key): STAKE}, funds={provider_key: PROVIDER_FUNDS}
         )
 
         with Network() as net:
