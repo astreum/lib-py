@@ -287,7 +287,7 @@ class Fork:
             return False
 
         node.logger.debug("Fork verify heavy pass head=%s anchor=%s", _hex(self.head), _hex(anchor_hash))
-        current_validator = node.config.validation_public_key_bytes
+        current_validator = node.config.validation_address
 
         def skip_slow_pass(block: Block) -> bool:
             """Check if slow pass can be skipped.
@@ -301,7 +301,7 @@ class Fork:
             if not current_validator:
                 return False
             return (
-                block.validator_public_key_bytes == current_validator
+                block.validator_address == current_validator
             )
 
         heavy_cursor = self.head

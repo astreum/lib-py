@@ -46,10 +46,11 @@ def create_genesis_block(
     if len(validator_pk) != 32:
         raise ValueError("validator_public_key must be 32 bytes")
 
+    validator_address = auth_program_address(ED25519_AUTH_HASH, validator_pk)
     stake_trie = RadixTree()
     treasury_record = TreasuryUserRecord(balance=1)
     treasury_record_head = treasury_record.expr()
-    put_in_radix_tree(stake_trie, node, validator_pk, treasury_record_head)
+    put_in_radix_tree(stake_trie, node, validator_address, treasury_record_head)
     stake_root = stake_trie.root_hash or ZERO32
 
     treasury_account = create_account(
@@ -74,7 +75,6 @@ def create_genesis_block(
     put_in_radix_tree(storage_account.data, node, ZERO32, storage_record_to_expr(record))
     storage_account.data_hash = storage_account.data.root_hash or ZERO32
 
-    validator_address = auth_program_address(ED25519_AUTH_HASH, validator_pk)
     validator_account = create_account(
         balance=0,
         data_hash=ZERO32,
@@ -128,7 +128,7 @@ def create_genesis_block(
         receipts_hash=ZERO32,
         validation_difficulty=0,
         storage_difficulty=0,
-        validator_public_key_bytes=validator_pk,
+        validator_address=validator_address,
         nonce=0,
         signature=b"",
         accounts=accounts,

@@ -47,7 +47,7 @@ def _make_block(**overrides):
         transactions_hash=b"t" * 32,
         receipts_hash=b"r" * 32,
         validation_difficulty=1,
-        validator_public_key_bytes=b"v" * 32,
+        validator_address=b"v" * 32,
         signature=b"sig",
         accounts=None,
         transactions=None,
@@ -74,7 +74,7 @@ def _assert_block_fields(test_case: unittest.TestCase, b: Block):
     test_case.assertEqual(b.transactions_hash, b"t" * 32)
     test_case.assertEqual(b.receipts_hash, b"r" * 32)
     test_case.assertEqual(b.validation_difficulty, 1)
-    test_case.assertEqual(b.validator_public_key_bytes, b"v" * 32)
+    test_case.assertEqual(b.validator_address, b"v" * 32)
     test_case.assertEqual(b.signature, b"sig")
     test_case.assertIsInstance(b.body_hash, (bytes, bytearray))
     test_case.assertTrue(b.body_hash)

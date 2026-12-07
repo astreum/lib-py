@@ -26,7 +26,7 @@ class TestTwoValidators(unittest.TestCase):
             nodes = {"a": a, "b": b}
 
             def signers():
-                return {blk.validator_public_key_bytes for blk in assert_chain_links(self, a)[1:]}
+                return {blk.validator_address for blk in assert_chain_links(self, a)[1:]}
 
             # With two stakes the scheduler skips slots until it draws a
             # validator that is online, so blocks come every 10 to 30 s.

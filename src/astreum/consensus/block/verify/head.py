@@ -2,10 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-
-from astreum.expression import ZERO32
+from astreum.expression import ZERO32, get_expr_builtin_tag
 from astreum.utils.required import required_fields
 from astreum.consensus.models.block import Block
 from astreum.consensus.block.difficulty import calculate_block_difficulty
@@ -84,7 +81,7 @@ def verify_block_head(node: Any, block: Any) -> bool:
     extra_required = [
         "body_hash",
         "signature",
-        "validator_public_key_bytes",
+        "validator_address",
         "validation_difficulty",
     ]
     try:
@@ -95,8 +92,8 @@ def verify_block_head(node: Any, block: Any) -> bool:
 
     body_hash = block.body_hash
     signature = block.signature
-    validator_public_key_bytes = block.validator_public_key_bytes
-    if not body_hash or not signature or not validator_public_key_bytes:
+    validator_address = block.validator_address
+    if not body_hash or not signature or not validator_address:
         node.logger.debug("Block head verify failed missing body/signature/validator block=%s", _hex(block_hash))
         return False
 
@@ -115,14 +112,64 @@ def verify_block_head(node: Any, block: Any) -> bool:
         node.logger.debug("Block head verify failed timestamp block=%s ts=%s previous_ts=%s", _hex(block_hash), timestamp, previous_ts)
         return False
 
+    # Imported here: the transaction package imports the communication package,
+    # which imports this module. A top-level import would be circular.
+    from astreum.consensus.transaction.auth import load_verifier, run_verifier
+    from astreum.machine.main import Machine
+
+    accounts = previous_block.accounts
     try:
-        pub = Ed25519PublicKey.from_public_bytes(validator_public_key_bytes)
-        pub.verify(signature, body_hash)  # type: ignore[arg-type]
-    except InvalidSignature:
-        node.logger.debug("Block head verify failed signature block=%s", _hex(block_hash))
-        return False
+        account = (
+            accounts.get_account(validator_address, node)
+            if accounts is not None
+            else None
+        )
     except Exception:
-        node.logger.debug("Block head verify failed signature error block=%s", _hex(block_hash))
+        node.logger.debug(
+            "Block head verify failed loading validator account block=%s",
+            _hex(block_hash),
+        )
+        return False
+    if account is None:
+        node.logger.debug(
+            "Block head verify failed missing validator account block=%s",
+            _hex(block_hash),
+        )
+        return False
+
+    verifier = load_verifier(
+        node, previous_block, account.auth_algo, account.auth_algo_block
+    )
+    if verifier is None:
+        node.logger.debug(
+            "Block head verify failed missing verifier block=%s", _hex(block_hash)
+        )
+        return False
+
+    machine = Machine(
+        node=node,
+        mode="auth",
+        meter_limit=node.config.max_auth_cost,
+    )
+    machine.block = previous_block
+    try:
+        result = run_verifier(
+            machine,
+            verifier,
+            body_hash,
+            signature,
+            account.auth_key,
+        )
+    except Exception:
+        node.logger.debug(
+            "Block head verify failed verifier error block=%s", _hex(block_hash)
+        )
+        return False
+
+    if get_expr_builtin_tag(result) != "bytes" or result.value != b"\x01":
+        node.logger.debug(
+            "Block head verify failed verifier proof block=%s", _hex(block_hash)
+        )
         return False
 
     expected_diff = calculate_block_difficulty(

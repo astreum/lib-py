@@ -65,7 +65,7 @@ class TestValidatorOffline(unittest.TestCase):
             blocks = assert_chain_links(self, online, signers=None)
             for block in blocks:
                 if block.height > start_height:
-                    self.assertEqual(block.validator_public_key_bytes, public(self.key_online))
+                    self.assertEqual(block.validator_address, public(self.key_online))
 
             wait_until(
                 lambda: height(peer) >= target,
@@ -115,7 +115,7 @@ class TestValidatorOffline(unittest.TestCase):
 
             def offline_signed_again() -> bool:
                 return any(
-                    block.validator_public_key_bytes == public(self.key_offline)
+                    block.validator_address == public(self.key_offline)
                     for block in assert_chain_links(self, online)
                     if block.height > restart_height
                 )

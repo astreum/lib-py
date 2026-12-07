@@ -52,6 +52,15 @@ from astreum.consensus.transaction.storage.model import (  # noqa: E402
 )
 from astreum.consensus.transaction.storage.payment import challenge_index  # noqa: E402
 from astreum.consensus.transaction.treasury.record import TreasuryUserRecord  # noqa: E402
+from astreum.consensus.transaction.auth import auth_program_address  # noqa: E402
+from astreum.consensus.transaction.storage.initial import (  # noqa: E402
+    build_genesis_storage_record,
+)
+from astreum.consensus.verification.ed25519 import (  # noqa: E402
+    ED25519_AUTH_HASH,
+    ED25519_VERIFIER,
+    ed25519_verifier_cells,
+)
 from astreum.consensus.validation import node as validation_node  # noqa: E402
 from astreum.consensus.validation.node import validate_blockchain  # noqa: E402
 from astreum.query import find_transactions  # noqa: E402
@@ -71,6 +80,7 @@ from astreum.storage.radix import (  # noqa: E402
     get_all_from_radix_tree,
     get_from_radix_tree,
     get_from_radix_tree_with_block,
+    get_radix_node_expr,
     put_in_radix_tree,
 )
 from astreum.storage.records import fetch_and_store_record, get_record_from_cold_storage  # noqa: E402
@@ -141,10 +151,13 @@ class Fixture:
 
     def genesis(self, node, validator_public_key, chain_id=0):
         accounts = Accounts()
+        validator_address = auth_program_address(
+            ED25519_AUTH_HASH, validator_public_key
+        )
 
         stake_trie = RadixTree()
         stake_record = TreasuryUserRecord(balance=STAKE)
-        put_in_radix_tree(stake_trie, node, validator_public_key, stake_record.expr())
+        put_in_radix_tree(stake_trie, node, validator_address, stake_record.expr())
         treasury = create_account(balance=STAKE, data_hash=stake_trie.root_hash, counter=0)
         treasury.data = stake_trie
         treasury.data_hash = stake_trie.root_hash
@@ -165,14 +178,35 @@ class Fixture:
         )
         storage = create_account(balance=0, data_hash=ZERO32, counter=0)
         put_in_radix_tree(storage.data, node, SEED_ID, storage_record_to_expr(record))
+        verifier_record = build_genesis_storage_record(node, ED25519_VERIFIER)
+        put_in_radix_tree(
+            storage.data, node, ZERO32, storage_record_to_expr(verifier_record)
+        )
         storage.data_hash = storage.data.root_hash
         accounts.pending_exprs.extend(storage_record_cells(record))
+        accounts.pending_exprs.extend(ed25519_verifier_cells())
+        accounts.pending_exprs.append(ED25519_VERIFIER)
+        accounts.pending_exprs.extend(storage_record_cells(verifier_record))
+        accounts.pending_exprs.extend(
+            get_radix_node_expr(trie_node)
+            for trie_node in storage.data.nodes.values()
+        )
         self.seed_record = record
 
         accounts.pending_exprs.extend(resolve_inner_exprs(node, self.program)[0])
         accounts.set_account(TREASURY_ADDRESS, treasury)
         accounts.set_account(STORAGE_ADDRESS, storage)
-        accounts.set_account(validator_public_key, create_account(balance=0, data_hash=ZERO32, counter=0))
+        accounts.set_account(
+            validator_address,
+            create_account(
+                balance=0,
+                data_hash=ZERO32,
+                counter=0,
+                auth_algo=ED25519_AUTH_HASH,
+                auth_algo_block=ZERO32,
+                auth_key=validator_public_key,
+            ),
+        )
         accounts.set_account(self.sender, create_account(balance=10_000_000))
         accounts.set_account(self.friend, create_account(balance=5))
         accounts.set_account(self.code_account, create_account(balance=0, code_hash=self.code_hash))
@@ -197,7 +231,7 @@ class Fixture:
             transactions_hash=ZERO32,
             receipts_hash=ZERO32,
             validation_difficulty=0,
-            validator_public_key_bytes=validator_public_key,
+            validator_address=validator_address,
             nonce=0,
             signature=b"",
             accounts=accounts,
@@ -638,7 +672,7 @@ class TestEndToEnd(unittest.TestCase):
     def test_the_validator_is_paid_the_transaction_and_data_fees(self) -> None:
         for parent, block in zip(self.chain, self.chain[1:]):
             reward, _ = self._fees(block)
-            key = block.validator_public_key_bytes
+            key = block.validator_address
             # The halving moves the returned stake from the treasury to the validator.
             returned = balance(self.node, TREASURY_ADDRESS, parent) - balance(
                 self.node, TREASURY_ADDRESS, block

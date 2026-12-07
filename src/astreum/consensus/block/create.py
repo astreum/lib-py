@@ -26,7 +26,7 @@ def create_block(
     transactions_hash: Optional[bytes],
     receipts_hash: Optional[bytes],
     validation_difficulty: Optional[int],
-    validator_public_key_bytes: Optional[bytes],
+    validator_address: Optional[bytes],
     storage_difficulty: int = 0,
     nonce: Optional[int] = None,
     bloom_hash: Optional[bytes] = None,
@@ -52,7 +52,7 @@ def create_block(
     body_hash = body_hash or ZERO32
     expr_id = expr_id or ZERO32
     signature = signature or ZERO32
-    validator_public_key_bytes = validator_public_key_bytes or ZERO32
+    validator_address = validator_address or ZERO32
     nonce = nonce or 0
 
     if accounts is None and accounts_hash and accounts_hash != ZERO32:
@@ -76,7 +76,7 @@ def create_block(
         receipts_hash=receipts_hash,
         validation_difficulty=validation_difficulty,
         storage_difficulty=storage_difficulty,
-        validator_public_key_bytes=validator_public_key_bytes,
+        validator_address=validator_address,
         nonce=nonce,
         bloom_hash=bloom_hash,
         previous_era_hash=previous_era_hash,

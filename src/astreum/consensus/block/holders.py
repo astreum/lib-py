@@ -134,10 +134,10 @@ def get_ping_holder(
     holder = block_holder(node, block_hash)
     if holder is not None:
         return holder
-    own_key = node.config.validation_public_key_bytes
-    if block is None or not own_key:
+    own_address = node.config.validation_address
+    if block is None or not own_address:
         return None
-    if block.validator_public_key_bytes != own_key:
+    if block.validator_address != own_address:
         return None
     relay_key = node.config.relay_public_key_bytes
     host = node.relay_ip_address

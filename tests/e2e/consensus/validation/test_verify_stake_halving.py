@@ -42,6 +42,19 @@ from astreum.consensus.block.verify.transactions import verify_block_transaction
 from astreum.consensus.constants import STORAGE_ADDRESS, TREASURY_ADDRESS  # noqa: E402
 from astreum.consensus.models.accounts import Accounts  # noqa: E402
 from astreum.consensus.transaction.treasury.record import TreasuryUserRecord  # noqa: E402
+from astreum.consensus.transaction.auth import auth_program_address  # noqa: E402
+from astreum.consensus.transaction.storage.initial import (  # noqa: E402
+    build_genesis_storage_record,
+)
+from astreum.consensus.transaction.storage.model import (  # noqa: E402
+    storage_record_cells,
+    storage_record_to_expr,
+)
+from astreum.consensus.verification.ed25519 import (  # noqa: E402
+    ED25519_AUTH_HASH,
+    ED25519_VERIFIER,
+    ed25519_verifier_cells,
+)
 from astreum.consensus.validation import node as validation_node  # noqa: E402
 from astreum.consensus.validation.node import validate_blockchain  # noqa: E402
 from astreum.consensus.validation.validator import SLOT_DURATION_SECONDS  # noqa: E402
@@ -51,7 +64,11 @@ from astreum.crypto.merkle import create_merkle_tree  # noqa: E402
 from astreum.storage.records import get_record_from_cold_storage  # noqa: E402
 from astreum.storage.exprs import get_expr_from_local_storage, put_expr_in_hot_storage  # noqa: E402
 from astreum.node import Node  # noqa: E402
-from astreum.storage.radix import RadixTree, put_in_radix_tree  # noqa: E402
+from astreum.storage.radix import (  # noqa: E402
+    RadixTree,
+    get_radix_node_expr,
+    put_in_radix_tree,
+)
 from tests.e2e.harness import setup_statistics  # noqa: E402
 
 STAKE = 8
@@ -59,24 +76,44 @@ STAKE = 8
 
 def _genesis_with_stake(node, validator_public_key, chain_id=0):
     """Same as ``create_genesis_block`` but with a stake of ``STAKE``."""
+    validator_address = auth_program_address(ED25519_AUTH_HASH, validator_public_key)
     stake_trie = RadixTree()
     treasury_record = TreasuryUserRecord(balance=STAKE)
     treasury_record_head = treasury_record.expr()
-    put_in_radix_tree(stake_trie, node, validator_public_key, treasury_record_head)
+    put_in_radix_tree(stake_trie, node, validator_address, treasury_record_head)
     stake_root = stake_trie.root_hash or ZERO32
 
     treasury_account = create_account(balance=STAKE, data_hash=stake_root, counter=0)
     treasury_account.data = stake_trie
     treasury_account.data_hash = stake_root
     storage_account = create_account(balance=0, data_hash=ZERO32, counter=0)
-    validator_account = create_account(balance=0, data_hash=ZERO32, counter=0)
+    record = build_genesis_storage_record(node, ED25519_VERIFIER)
+    put_in_radix_tree(
+        storage_account.data, node, ZERO32, storage_record_to_expr(record)
+    )
+    storage_account.data_hash = storage_account.data.root_hash or ZERO32
+    validator_account = create_account(
+        balance=0,
+        data_hash=ZERO32,
+        counter=0,
+        auth_algo=ED25519_AUTH_HASH,
+        auth_algo_block=ZERO32,
+        auth_key=validator_public_key,
+    )
 
     accounts = Accounts()
     record_exprs, _ = resolve_inner_exprs(node, treasury_record.expr())
     accounts.pending_exprs.extend(record_exprs)
+    accounts.pending_exprs.extend(ed25519_verifier_cells())
+    accounts.pending_exprs.append(ED25519_VERIFIER)
+    accounts.pending_exprs.extend(storage_record_cells(record))
+    accounts.pending_exprs.extend(
+        get_radix_node_expr(trie_node)
+        for trie_node in storage_account.data.nodes.values()
+    )
     accounts.set_account(TREASURY_ADDRESS, treasury_account)
     accounts.set_account(STORAGE_ADDRESS, storage_account)
-    accounts.set_account(validator_public_key, validator_account)
+    accounts.set_account(validator_address, validator_account)
 
     accounts_root = accounts.update_trie(node)
     block = create_block(
@@ -94,7 +131,7 @@ def _genesis_with_stake(node, validator_public_key, chain_id=0):
         transactions_hash=ZERO32,
         receipts_hash=ZERO32,
         validation_difficulty=0,
-        validator_public_key_bytes=validator_public_key,
+        validator_address=validator_address,
         nonce=0,
         signature=b"",
         accounts=accounts,
@@ -261,7 +298,7 @@ class TestVerifyStakeHalving(unittest.TestCase):
 
     def test_unscheduled_validator_is_rejected(self) -> None:
         forged = copy.copy(self.chain[0])
-        forged.validator_public_key_bytes = bytes(
+        forged.validator_address = bytes(
             Ed25519PrivateKey.generate().public_key().public_bytes(
                 Encoding.Raw, PublicFormat.Raw
             )
@@ -277,7 +314,7 @@ class TestVerifyStakeHalving(unittest.TestCase):
 
         def plain(node, prev_hash, target_time=None, contact=None):
             return (
-                first.validator_public_key_bytes,
+                first.validator_address,
                 Accounts(root_hash=first.previous_block.accounts_hash),
             )
 

@@ -42,7 +42,7 @@ class TestVerifyBatch(unittest.TestCase):
             accounts_hash=os.urandom(32),
             previous_block_hash=prev_block.expr_id,
             previous_block=prev_block,
-            validator_public_key_bytes=os.urandom(32),
+            validator_address=os.urandom(32),
             chain_id=0,
             height=4,
             timestamp=1234,
@@ -78,7 +78,7 @@ class TestVerifyBatch(unittest.TestCase):
             calls.validator(*args, **kwargs)
             if validator_error is not None:
                 raise validator_error
-            return block.validator_public_key_bytes, accounts
+            return block.validator_address, accounts
 
         def record(*args, **kwargs):
             calls.record()

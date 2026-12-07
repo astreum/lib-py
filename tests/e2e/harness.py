@@ -179,7 +179,7 @@ def genesis_with(
 
     Args:
         stakes: Public key -> stake in the treasury trie. The stake trie keeps
-            the public key; the account sits at the derived address.
+            the credential address derived from the key.
         funds: Public key -> balance of a plain account. The account sits at
             the derived address and holds the key as its credential.
         start_height: Height of the first block. Genesis is detected by
@@ -201,7 +201,9 @@ def genesis_with(
         stake_trie = RadixTree()
         for key, amount in stake_items:
             record = TreasuryUserRecord(balance=amount)
-            put_in_radix_tree(stake_trie, node, key, record.expr())
+            put_in_radix_tree(
+                stake_trie, node, validator_account_address(key), record.expr()
+            )
             accounts.pending_exprs.extend(resolve_inner_exprs(node, record.expr())[0])
         total = sum(amount for _, amount in stake_items)
         funds_total = sum(funds.values())
@@ -284,7 +286,7 @@ def genesis_with(
             transactions_hash=ZERO32,
             receipts_hash=ZERO32,
             validation_difficulty=0,
-            validator_public_key_bytes=first_validator,
+            validator_address=validator_account_address(first_validator),
             nonce=0,
             signature=b"",
             accounts=accounts,
@@ -497,7 +499,7 @@ def assert_chain_links(test, node: Node, signers: set[bytes] | None = None) -> l
         test.assertEqual(block.previous_block_hash, previous.expr_id)
         test.assertGreater(block.timestamp, previous.timestamp)
         if signers is not None:
-            test.assertIn(block.validator_public_key_bytes, signers)
+            test.assertIn(block.validator_address, signers)
     return blocks
 
 

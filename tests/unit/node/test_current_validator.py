@@ -60,7 +60,7 @@ class TestNodeValidator(unittest.TestCase):
             target_time=block.timestamp + 1,
         )
 
-        self.assertEqual(validator_key, validator_public_key)
+        self.assertEqual(validator_key, validator_account_address(validator_public_key))
 
 
 class TestTwoValidators(unittest.TestCase):
@@ -72,6 +72,8 @@ class TestTwoValidators(unittest.TestCase):
         self.node = Node()
         self.key_a = b"\x0a" * 32
         self.key_b = b"\x0b" * 32
+        self.address_a = validator_account_address(self.key_a)
+        self.address_b = validator_account_address(self.key_b)
         block = genesis_with(
             stakes={self.key_a: 1 << 20, self.key_b: 1 << 20},
             timestamp=self.TIMESTAMP,
@@ -107,7 +109,7 @@ class TestTwoValidators(unittest.TestCase):
         drawn = {
             self._draw(target_time=self.TIMESTAMP + 2 * slots) for slots in range(1, 12)
         }
-        self.assertEqual(drawn, {self.key_a, self.key_b})
+        self.assertEqual(drawn, {self.address_a, self.address_b})
         self.assertIn(first, drawn)
 
 
@@ -139,11 +141,9 @@ class TestMultiSlotHalving(unittest.TestCase):
         for e in accounts.pending_exprs:
             put_expr_in_hot_storage(self.node, e)
         treasury = accounts.get_account(TREASURY_ADDRESS, self.node)
-        record = load_user_record(self.node, treasury.data, self.key)
-        # The stake trie keeps the raw key; the account sits at the credential.
-        validator = accounts.get_account(
-            validator_account_address(self.key), self.node
-        )
+        address = validator_account_address(self.key)
+        record = load_user_record(self.node, treasury.data, address)
+        validator = accounts.get_account(address, self.node)
         return treasury, record, validator
 
     def test_the_stake_record_halves_once_for_each_slot(self) -> None:

@@ -39,7 +39,7 @@ def _make_block(**overrides):
         transactions_hash=b"t" * 32,
         receipts_hash=b"r" * 32,
         validation_difficulty=1,
-        validator_public_key_bytes=b"v" * 32,
+        validator_address=b"v" * 32,
         signature=b"sig",
         accounts=None,
         transactions=None,

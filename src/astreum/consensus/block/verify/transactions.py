@@ -21,10 +21,7 @@ from astreum.consensus.models.receipt import Receipt
 from astreum.consensus.block.create import create_block
 from astreum.consensus.block.encoding.expr import get_block_expr
 from astreum.consensus.transaction import apply_transaction_obj
-from astreum.consensus.transaction.auth import (
-    validator_account_address,
-    verify_transaction,
-)
+from astreum.consensus.transaction.auth import verify_transaction
 from astreum.consensus.transaction.from_storage import get_transaction_from_storage
 from astreum.consensus.transaction.storage.difficulty import next_storage_difficulty
 from astreum.consensus.transaction.storage.initial import (
@@ -316,12 +313,12 @@ def verify_block_transactions(node: Any, block: Any) -> tuple[bool, Optional[str
             exc,
         )
         return False, f"failed deriving scheduled validator: {exc}"
-    if scheduled_validator != block.validator_public_key_bytes:
+    if scheduled_validator != block.validator_address:
         node.logger.debug(
             "Block verify unscheduled validator block=%s expected=%s actual=%s",
             _hex(block.expr_id),
             _hex(scheduled_validator),
-            _hex(block.validator_public_key_bytes),
+            _hex(block.validator_address),
         )
         return False, "unscheduled validator"
 
@@ -343,7 +340,7 @@ def verify_block_transactions(node: Any, block: Any) -> tuple[bool, Optional[str
         transactions_hash=None,
         receipts_hash=None,
         validation_difficulty=block.validation_difficulty,
-        validator_public_key_bytes=block.validator_public_key_bytes,
+        validator_address=block.validator_address,
         nonce=0,
         signature=None,
         accounts=accounts_snapshot,
@@ -439,9 +436,8 @@ def verify_block_transactions(node: Any, block: Any) -> tuple[bool, Optional[str
 
     # Award validator reward (replicating block builder)
     reward_amount = validator_reward(work_block.receipts)
-    validator_key = block.validator_public_key_bytes
-    if validator_key:
-        validator_address = validator_account_address(validator_key)
+    validator_address = block.validator_address
+    if validator_address:
         try:
             validator_account = work_block.accounts.get_account(
                 address=validator_address, node=node

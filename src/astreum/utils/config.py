@@ -175,6 +175,7 @@ class NodeConfig:
         validation_secret_key: Optional[ed25519.Ed25519PrivateKey] = None,
         validation_public_key: Optional[ed25519.Ed25519PublicKey] = None,
         validation_public_key_bytes: Optional[bytes] = None,
+        validation_address: Optional[bytes] = None,
         relay_secret_key: Optional[str] = None,
         relay_public_key: Optional[x25519.X25519PublicKey] = None,
         relay_public_key_bytes: Optional[bytes] = None,
@@ -257,6 +258,7 @@ class NodeConfig:
         self.validation_secret_key = validation_secret_key
         self.validation_public_key = validation_public_key
         self.validation_public_key_bytes = validation_public_key_bytes
+        self.validation_address = validation_address
         self.relay_secret_key = relay_secret_key
         self.relay_public_key = relay_public_key
         self.relay_public_key_bytes = relay_public_key_bytes
@@ -988,6 +990,7 @@ _UNSET_BY_SETUP = (
     "latest_block_hash",
     "relay_public_key",
     "relay_public_key_bytes",
+    "validation_address",
 )
 
 

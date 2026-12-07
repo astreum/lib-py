@@ -32,7 +32,7 @@ class TestBlockNonce(unittest.TestCase):
             transactions_hash=None,
             receipts_hash=None,
             validation_difficulty=1,
-            validator_public_key_bytes=None,
+            validator_address=None,
             nonce=0,
         )
 

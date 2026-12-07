@@ -10,7 +10,6 @@ from astreum.expression import resolve_inner_exprs
 from astreum.storage.radix import get_all_from_radix_tree_with_blocks, put_in_radix_tree
 from astreum.consensus.constants import TREASURY_ADDRESS
 from astreum.consensus.account import create_account
-from astreum.consensus.transaction.auth import validator_account_address
 from astreum.consensus.transaction.treasury.loans import (
     apply_treasury_loan_payments_from_stake_return,
 )
@@ -203,7 +202,7 @@ def current_validator(
             treasury_account.data_hash = stake_trie.root_hash or ZERO32
             treasury_account.balance -= returned_amount
 
-            account_address = validator_account_address(validator_key)
+            account_address = validator_key
             validator_account = accounts.get_account(account_address, node)
             if validator_account is None:
                 validator_account = create_account()
@@ -212,7 +211,7 @@ def current_validator(
             stakes[validator_key] = new_amount
             treasury_user_records[validator_key] = updated_record
         else:
-            account_address = validator_account_address(validator_key)
+            account_address = validator_key
             if not apply_treasury_loan_payments_from_stake_return(
                 node=node,
                 accounts=accounts,

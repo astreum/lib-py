@@ -178,7 +178,7 @@ def make_previous_block(
         transactions_hash=ZERO32,
         receipts_hash=ZERO32,
         validation_difficulty=validation_difficulty,
-        validator_public_key_bytes=os.urandom(32),
+        validator_address=os.urandom(32),
         statistics=BlockStatistics(
             cumulative_fee,
             total_balance,
@@ -212,7 +212,7 @@ def make_block(
         transactions_hash=ZERO32,
         receipts_hash=ZERO32,
         validation_difficulty=1,
-        validator_public_key_bytes=os.urandom(32),
+        validator_address=os.urandom(32),
         statistics=prev_block.statistics,
     )
     block.accounts = Accounts()

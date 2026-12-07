@@ -23,6 +23,8 @@ from astreum.consensus.block.nonce import generate_block_nonce  # noqa: E402
 from astreum.consensus.transaction.storage.model import STORAGE_RECORD_SHAPE  # noqa: E402
 from astreum.consensus.validation import worker as worker_module  # noqa: E402
 from astreum.consensus.validation.genesis import create_genesis_block  # noqa: E402
+from astreum.consensus.transaction.auth import auth_program_address  # noqa: E402
+from astreum.consensus.verification.ed25519 import ED25519_AUTH_HASH  # noqa: E402
 from astreum.consensus.validation.worker import (  # noqa: E402
     _walk_back,
     make_validation_worker,
@@ -110,12 +112,13 @@ class TestWorkerLoop(unittest.TestCase):
     """Run the worker loop until its first pass ends."""
 
     KEY = b"\x07" * 32
+    ADDRESS = auth_program_address(ED25519_AUTH_HASH, KEY)
 
     def _run(self, *, validator_side_effect, head=_h(2), last_good=_h(1), previous_hash=None):
         """Start with ``last_good`` as the head. The first pass moves it to ``head``."""
         node = _node(head=last_good)
         node.config = SimpleNamespace(
-            validation_public_key_bytes=self.KEY,
+            validation_address=self.ADDRESS,
             chain_id=0,
         )
         node._validation_stop_event = threading.Event()
@@ -174,6 +177,7 @@ class TestWorkerBatchFetch(unittest.TestCase):
     """The worker fetches the new nodes of the head in batches before it reads them."""
 
     KEY = b"\x07" * 32
+    ADDRESS = auth_program_address(ED25519_AUTH_HASH, KEY)
     ACCOUNTS_ROOT = _h(0x0A)
     STORAGE_ROOT = _h(0x0B)
     STORAGE_BLOCK = _h(0x0C)
@@ -190,7 +194,7 @@ class TestWorkerBatchFetch(unittest.TestCase):
         node = _node(head=head)
         node.nonce_time_ms = 500
         node.config = SimpleNamespace(
-            validation_public_key_bytes=self.KEY,
+            validation_address=self.ADDRESS,
             chain_id=0,
         )
         node._validation_stop_event = threading.Event()
@@ -229,7 +233,7 @@ class TestWorkerBatchFetch(unittest.TestCase):
         def draw(*args, **kwargs):
             calls.append(("draw", args))
             self.draw_kwargs = kwargs
-            return self.KEY, new_block.accounts
+            return self.ADDRESS, new_block.accounts
 
         def walk(*args, **kwargs):
             calls.append(("walk", args))
@@ -306,6 +310,7 @@ class TestWorkerBuildTime(unittest.TestCase):
     """The worker measures each build and uses the measure for the next block time."""
 
     KEY = b"\x07" * 32
+    ADDRESS = auth_program_address(ED25519_AUTH_HASH, KEY)
     BUILD_SECONDS = 20
 
     def _run(self, *, passes=1, scheduled=None, build_time_ms=0, previous_build_time_ms=0):
@@ -322,7 +327,7 @@ class TestWorkerBuildTime(unittest.TestCase):
         node.build_time_ms = build_time_ms
         node.previous_build_time_ms = previous_build_time_ms
         node.config = SimpleNamespace(
-            validation_public_key_bytes=self.KEY,
+            validation_address=self.ADDRESS,
             validation_secret_key=mock.Mock(),
             chain_id=0,
         )
@@ -351,7 +356,7 @@ class TestWorkerBuildTime(unittest.TestCase):
             nonce=0,
             bloom_hash=ZERO32,
             storage_claim_count=0,
-            validator_public_key_bytes=self.KEY,
+            validator_address=self.ADDRESS,
             storage_votes=0,
             total_balance=1,
             statistics=None,
@@ -395,7 +400,7 @@ class TestWorkerBuildTime(unittest.TestCase):
 
         def draw(*args, **kwargs):
             targets.append(kwargs["target_time"])
-            return (scheduled or self.KEY), new_block.accounts
+            return (scheduled or self.ADDRESS), new_block.accounts
 
         def search(**kwargs):
             clock[0] += self.BUILD_SECONDS

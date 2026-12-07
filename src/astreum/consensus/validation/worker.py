@@ -20,10 +20,7 @@ from astreum.consensus.block.encoding.decode import (
     get_previous_block_hash_local,
 )
 from astreum.consensus.transaction import Transaction, apply_transaction_obj
-from astreum.consensus.transaction.auth import (
-    validator_account_address,
-    verify_transaction,
-)
+from astreum.consensus.transaction.auth import verify_transaction
 from astreum.consensus.account.model import ACCOUNT_SHAPE
 from astreum.consensus.block.verify.transactions import _fetch_new_nodes
 from astreum.consensus.transaction.storage.difficulty import next_storage_difficulty
@@ -323,13 +320,12 @@ def make_validation_worker(
             if reward_amount <= 0:
                 return
             accounts = block.accounts
-            validator_key = block.validator_public_key_bytes
-            if accounts is None or not validator_key:
+            validator_address = block.validator_address
+            if accounts is None or not validator_address:
                 node.logger.debug(
-                    "Skipping validator reward; accounts snapshot or key missing"
+                    "Skipping validator reward; accounts snapshot or address missing"
                 )
                 return
-            validator_address = validator_account_address(validator_key)
             try:
                 validator_account = accounts.get_account(
                     address=validator_address, node=node
@@ -362,10 +358,10 @@ def make_validation_worker(
             except Exception:
                 node.logger.exception("Unable to advertise committed records")
 
-            validation_public_key = node.config.validation_public_key_bytes
-            
-            if not validation_public_key:
-                node.logger.debug("Validation public key unavailable; sleeping")
+            validation_address = node.config.validation_address
+
+            if not validation_address:
+                node.logger.debug("Validation address unavailable; sleeping")
                 time.sleep(0.5)
                 continue
 
@@ -424,7 +420,7 @@ def make_validation_worker(
                 time.sleep(0.5)
                 continue
 
-            if scheduled_validator != validation_public_key:
+            if scheduled_validator != validation_address:
                 node.logger.debug("Current validator mismatch; expected %s", scheduled_validator.hex() if isinstance(scheduled_validator, bytes) else scheduled_validator)
                 time.sleep(0.5)
                 continue
@@ -452,7 +448,7 @@ def make_validation_worker(
                 transactions_hash=None,
                 receipts_hash=None,
                 validation_difficulty=None,
-                validator_public_key_bytes=validation_public_key,
+                validator_address=validation_address,
                 nonce=0,
                 signature=None,
                 accounts=accounts_snapshot,

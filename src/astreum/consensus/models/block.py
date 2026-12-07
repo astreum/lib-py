@@ -31,7 +31,7 @@ class Block:
     storage_difficulty: int
     storage_votes: int
     storage_claim_count: int
-    validator_public_key_bytes: Optional[bytes]
+    validator_address: Optional[bytes]
     nonce: Optional[int]
     bloom_hash: Optional[bytes]
     previous_era_hash: Optional[bytes]
@@ -67,7 +67,7 @@ class Block:
         transactions_hash: Optional[bytes],
         receipts_hash: Optional[bytes],
         validation_difficulty: Optional[int],
-        validator_public_key_bytes: Optional[bytes],
+        validator_address: Optional[bytes],
         storage_difficulty: int = 0,
         nonce: Optional[int] = None,
         bloom_hash: Optional[bytes] = None,
@@ -106,7 +106,7 @@ class Block:
         self.receipts_hash = receipts_hash
         self.validation_difficulty = validation_difficulty
         self.storage_difficulty = storage_difficulty
-        self.validator_public_key_bytes = validator_public_key_bytes
+        self.validator_address = validator_address
         self.nonce = nonce
         self.bloom_hash = bloom_hash
         self.previous_era_hash = previous_era_hash

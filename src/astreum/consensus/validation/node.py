@@ -13,6 +13,8 @@ from astreum.consensus.block.holders import get_ping_holder
 from astreum.communication.difficulty import message_difficulty
 from astreum.communication.outgoing_queue import enqueue_outgoing
 from astreum.consensus.validation.genesis import create_genesis_block
+from astreum.consensus.transaction.auth import auth_program_address
+from astreum.consensus.verification.ed25519 import ED25519_AUTH_HASH
 from astreum.consensus.block.encoding.decode import get_block_from_storage
 from astreum.consensus.validation.worker import make_validation_worker
 from astreum.consensus.verification.node import verify_blockchain
@@ -40,8 +42,11 @@ def validate_blockchain(self, validation_secret_key: Ed25519PrivateKey):
     )
     self.config.validation_public_key = validation_public_key_obj
     self.config.validation_public_key_bytes = validation_public_key_bytes
+    self.config.validation_address = auth_program_address(
+        ED25519_AUTH_HASH, validation_public_key_bytes
+    )
     self.logger.debug(
-        "Derived validator public key %s", validation_public_key_bytes.hex()
+        "Derived validator address %s", self.config.validation_address.hex()
     )
 
     connect_node(self)

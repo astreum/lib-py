@@ -89,7 +89,7 @@ class TestBlockVerify(unittest.TestCase):
             accounts_hash=os.urandom(32),
             previous_block_hash=prev_block.expr_id,
             previous_block=prev_block,
-            validator_public_key_bytes=validator,
+            validator_address=validator,
             chain_id=0,
             height=4,
             timestamp=0,

@@ -266,7 +266,7 @@ def _block(**overrides):
         transactions_hash=ZERO32,
         receipts_hash=ZERO32,
         validation_difficulty=1,
-        validator_public_key_bytes=b"\x02" * 32,
+        validator_address=b"\x02" * 32,
         signature=b"\x03" * 64,
     )
     kwargs.update(overrides)

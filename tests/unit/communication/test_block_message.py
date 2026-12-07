@@ -43,6 +43,9 @@ from astreum.consensus.block.message import (  # noqa: E402
     encode_block_message,
 )
 from astreum.consensus.block.nonce import generate_block_nonce  # noqa: E402
+from astreum.consensus.transaction import auth as auth_module  # noqa: E402
+from astreum.consensus.transaction.auth import auth_program_address  # noqa: E402
+from astreum.consensus.verification.ed25519 import ED25519_AUTH_HASH  # noqa: E402
 from astreum.consensus.block.utils.bits import count_leading_zero_bits  # noqa: E402
 from astreum.consensus.validation import worker as validation_worker  # noqa: E402
 from astreum.expression import NIL, ZERO32, bytes_, link  # noqa: E402
@@ -63,6 +66,17 @@ def _pub(key: Ed25519PrivateKey) -> bytes:
     return key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
 
 
+def _address(key: Ed25519PrivateKey) -> bytes:
+    return auth_program_address(ED25519_AUTH_HASH, _pub(key))
+
+
+FAKE_ACCOUNT = SimpleNamespace(
+    auth_algo=b"\x01" * 32,
+    auth_algo_block=ZERO32,
+    auth_key=b"\x02" * 32,
+)
+
+
 def _mined_block(previous, key, *, sign=True, pow_ok=True, height=None):
     """A block on *previous*, signed by *key* and mined at difficulty 1."""
     timestamp = previous.timestamp + 2
@@ -81,7 +95,7 @@ def _mined_block(previous, key, *, sign=True, pow_ok=True, height=None):
         transactions_hash=ZERO32,
         receipts_hash=ZERO32,
         validation_difficulty=calculate_block_difficulty(previous.timestamp, timestamp, previous.validation_difficulty),
-        validator_public_key_bytes=_pub(key),
+        validator_address=_address(key),
     )
     signer = key.sign if sign else (lambda body_hash: b"\x00" * 64)
     nonce = 0
@@ -114,9 +128,10 @@ def _genesis_like(key):
         transactions_hash=ZERO32,
         receipts_hash=ZERO32,
         validation_difficulty=1,
-        validator_public_key_bytes=_pub(key),
+        validator_address=_address(key),
     )
     generate_block_nonce(block=block, difficulty=1, sign=key.sign)
+    block.accounts = SimpleNamespace(get_account=lambda address, node: FAKE_ACCOUNT)
     return block
 
 
@@ -215,7 +230,7 @@ class TestBlockCodec(_Chain):
         loaded = get_block_from_storage(scratch, self.block_hash, load_bloom=False)
         self.assertEqual(loaded.height, self.block.height)
         self.assertEqual(loaded.timestamp, self.block.timestamp)
-        self.assertEqual(loaded.validator_public_key_bytes, self.block.validator_public_key_bytes)
+        self.assertEqual(loaded.validator_address, self.block.validator_address)
         self.assertEqual(loaded.signature, self.block.signature)
 
     def test_rejects_a_bad_provider_payload(self):
@@ -252,10 +267,16 @@ class TestBlockHolders(unittest.TestCase):
 
 
 class TestBlockHandler(_Chain):
-    def _handle(self, node, payload=None, sender=None, validators=None):
+    def _handle(
+        self, node, payload=None, sender=None, validators=None, proof_valid=True
+    ):
         sender = sender or _peer(1)
-        with _Relay(validators if validators is not None else {}) as relay:
-            block_handler.handle_block(node, sender, payload or self.payload)
+        proof = bytes_(b"\x01" if proof_valid else b"\x00")
+        with patch.object(auth_module, "load_verifier", return_value=object()), \
+             patch.object(auth_module, "run_verifier", return_value=proof), \
+             patch("astreum.machine.main.Machine"):
+            with _Relay(validators if validators is not None else {}) as relay:
+                block_handler.handle_block(node, sender, payload or self.payload)
         return relay
 
     def _untouched(self, node, relay):
@@ -318,6 +339,7 @@ class TestBlockHandler(_Chain):
             node,
             payload=encode_block_message(PROVIDER, get_block_expr(bad)),
             validators={_peer(2).public_key_bytes: _peer(2)},
+            proof_valid=False,
         )
         self._untouched(node, relay)
 

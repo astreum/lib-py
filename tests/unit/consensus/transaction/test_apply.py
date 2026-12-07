@@ -119,7 +119,7 @@ def _make_previous_block() -> Block:
         transactions_hash=ZERO32,
         receipts_hash=ZERO32,
         validation_difficulty=1,
-        validator_public_key_bytes=os.urandom(32),
+        validator_address=os.urandom(32),
     )
 
 
@@ -140,7 +140,7 @@ def _make_block(
         transactions_hash=ZERO32,
         receipts_hash=ZERO32,
         validation_difficulty=1,
-        validator_public_key_bytes=os.urandom(32),
+        validator_address=os.urandom(32),
     )
     block.accounts = Accounts()
     block.transactions = []

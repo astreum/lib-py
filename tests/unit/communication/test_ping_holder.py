@@ -14,11 +14,14 @@ from astreum.consensus.block.holders import (
     get_ping_holder,
     init_block_holders,
 )
+from astreum.consensus.transaction.auth import auth_program_address
+from astreum.consensus.verification.ed25519 import ED25519_AUTH_HASH
 from tests.unit.communication.test_route_reply import _add, _node, _peer, _key
 
 HEAD = b"\x07" * 32
 OTHER = b"\x08" * 32
 OWN_VALIDATION_KEY = b"\x21" * 32
+OWN_ADDRESS = auth_program_address(ED25519_AUTH_HASH, OWN_VALIDATION_KEY)
 HOLDER = RelayEndpoint(b"\x09" * 32, ("10.1.2.3", 52780))
 OTHER_HOLDER = RelayEndpoint(b"\x0a" * 32, ("10.1.2.4", 52781))
 
@@ -31,6 +34,7 @@ def _plain_node(head_hash=None, head=None, secret_key=None):
     node.config = SimpleNamespace(
         validation_secret_key=secret_key,
         validation_public_key_bytes=OWN_VALIDATION_KEY if secret_key else None,
+        validation_address=OWN_ADDRESS if secret_key else None,
         relay_public_key_bytes=b"\x55" * 32,
         port=52780,
     )
@@ -107,33 +111,33 @@ class TestHandlePing(unittest.TestCase):
 
 class TestGetPingHolder(unittest.TestCase):
     def test_creator_returns_own_contact(self):
-        block = SimpleNamespace(validator_public_key_bytes=OWN_VALIDATION_KEY)
+        block = SimpleNamespace(validator_address=OWN_ADDRESS)
         node = _plain_node(HEAD, block, secret_key=object())
         holder = get_ping_holder(node, HEAD, block)
         self.assertEqual(holder.relay_key, b"\x55" * 32)
         self.assertEqual(holder.address, ("10.9.9.9", 52780))
 
     def test_creator_is_not_recorded(self):
-        block = SimpleNamespace(validator_public_key_bytes=OWN_VALIDATION_KEY)
+        block = SimpleNamespace(validator_address=OWN_ADDRESS)
         node = _plain_node(HEAD, block, secret_key=object())
         get_ping_holder(node, HEAD, block)
         self.assertIsNone(block_holder(node, HEAD))
         self.assertEqual(len(node.block_holders), 0)
 
     def test_adopter_returns_creator_contact(self):
-        block = SimpleNamespace(validator_public_key_bytes=b"\x33" * 32)
+        block = SimpleNamespace(validator_address=b"\x33" * 32)
         node = _plain_node(HEAD, block, secret_key=object())
         node.block_holders[HEAD] = HOLDER
         self.assertIs(get_ping_holder(node, HEAD, block), HOLDER)
 
     def test_recorded_holder_wins_over_own_contact(self):
-        block = SimpleNamespace(validator_public_key_bytes=OWN_VALIDATION_KEY)
+        block = SimpleNamespace(validator_address=OWN_ADDRESS)
         node = _plain_node(HEAD, block, secret_key=object())
         node.block_holders[HEAD] = HOLDER
         self.assertIs(get_ping_holder(node, HEAD, block), HOLDER)
 
     def test_no_holder_returns_none(self):
-        block = SimpleNamespace(validator_public_key_bytes=b"\x33" * 32)
+        block = SimpleNamespace(validator_address=b"\x33" * 32)
         node = _plain_node(HEAD, block, secret_key=object())
         self.assertIsNone(get_ping_holder(node, HEAD, block))
 
@@ -146,18 +150,18 @@ class TestGetPingHolder(unittest.TestCase):
         self.assertIsNone(get_ping_holder(node, None, None))
 
     def test_node_without_validation_key_returns_none_for_unknown_holder(self):
-        block = SimpleNamespace(validator_public_key_bytes=OWN_VALIDATION_KEY)
+        block = SimpleNamespace(validator_address=OWN_ADDRESS)
         node = _plain_node(HEAD, block)
         self.assertIsNone(get_ping_holder(node, HEAD, block))
 
     def test_no_relay_address_returns_none(self):
-        block = SimpleNamespace(validator_public_key_bytes=OWN_VALIDATION_KEY)
+        block = SimpleNamespace(validator_address=OWN_ADDRESS)
         node = _plain_node(HEAD, block, secret_key=object())
         node.relay_ip_address = None
         self.assertIsNone(get_ping_holder(node, HEAD, block))
 
     def test_ping_built_from_the_holder_encodes(self):
-        block = SimpleNamespace(validator_public_key_bytes=OWN_VALIDATION_KEY)
+        block = SimpleNamespace(validator_address=OWN_ADDRESS)
         node = _plain_node(HEAD, block, secret_key=object())
         holder = get_ping_holder(node, HEAD, block)
         ping = Ping.from_bytes(Ping(True, 1, HEAD, holder).to_bytes())

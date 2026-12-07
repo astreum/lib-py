@@ -145,7 +145,7 @@ def get_block_from_storage(
     if not get_expr_tag(transactions_link, astreum_node, contact, block_hash) == "link":
         raise ValueError("expected Link for transactions_hash")
     if not get_expr_tag(validator_node, astreum_node, contact, block_hash) == "bytes":
-        raise ValueError("expected Bytes for validator_public_key_bytes")
+        raise ValueError("expected Bytes for validator_address")
 
     if get_expr_tag(statistics_node, astreum_node, contact, block_hash) == "link":
         stat_nodes, missed = resolve_list_exprs(astreum_node, statistics_node, contact=contact, block_hash=block_hash)
@@ -197,7 +197,7 @@ def get_block_from_storage(
         receipts_hash=get_expr_head_hash(receipts_link),
         validation_difficulty=get_expr_value(validation_difficulty_node, astreum_node, contact, block_hash),
         storage_difficulty=get_expr_value(storage_difficulty_node, astreum_node, contact, block_hash),
-        validator_public_key_bytes=get_expr_value(validator_node, astreum_node, contact, block_hash),
+        validator_address=get_expr_value(validator_node, astreum_node, contact, block_hash),
         nonce=get_expr_value(nonce_node, astreum_node, contact, block_hash),
         bloom_hash=get_expr_head_hash(bloom_link),
         previous_era_hash=get_expr_head_hash(previous_era_link),

@@ -85,7 +85,7 @@ class TestProviderClaimsFromValidator(unittest.TestCase):
                 message="a STORAGE_PAYMENT from the provider in a block",
                 nodes=nodes,
             )
-            self.assertEqual(block.validator_public_key_bytes, public(v_key))
+            self.assertEqual(block.validator_address, public(v_key))
             self.assertEqual(receipt(validator, block, tx.hash).status, STATUS_SUCCESS)
 
             storage = account(validator, STORAGE_ADDRESS, block)
