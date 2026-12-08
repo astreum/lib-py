@@ -130,7 +130,7 @@ class TestStakeReturnCouponPayment(unittest.TestCase):
         user = self._load_user()
         bond = self._load_bond(bond_tx_id)
         self.assertEqual(bond.coupon_paid_until, 6)
-        self.assertEqual(bond.missed_coupons, 0)
+        self.assertEqual(bond.defaulted_blocks, 0)
         self.assertEqual(user.balance, 10_000 - PAYMENT)
         self.assertEqual(user.total_coupons_paid, PAYMENT)
         self.assertEqual(

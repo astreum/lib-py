@@ -70,7 +70,7 @@ class TreasuryUserRecord:
         issued: Cumulative unsecured principal (`face_value`) this
             account has issued, across all its unsecured bonds. Feeds the
             insurance rate `p` (see `treasury/issue.py`).
-        defaulted: Cumulative amount permanently written off across this
+        defaulted: Cumulative amount permanently defaulted across this
             account's own unsecured bonds, as an issuer. Never reversed.
             Feeds `p`.
     """
@@ -249,9 +249,9 @@ class TreasuryBondRecord:
         default_premium: The measured premium this bond pays per block
             of settled service. `0` for `SECURED` bonds; priced by the smoothed
             estimator at issue for `UNSECURED` and `CLAIM_COST` bonds.
-        missed_coupons: Cumulative count of overdue blocks written off on
-            this bond. Always `0` for `SECURED` bonds, which have no
-            write-off path.
+        defaulted_blocks: Cumulative count of blocks this bond defaulted on.
+            Always `0` for `SECURED` bonds, which have no
+            default path.
         holder: Current bond holder (32-byte address). The Treasury initially.
             Bought bonds are transferred to the buyer.
     """
@@ -262,7 +262,7 @@ class TreasuryBondRecord:
     coupon: int
     coupon_paid_until: int
     default_premium: int = 0
-    missed_coupons: int = 0
+    defaulted_blocks: int = 0
     holder: bytes = TREASURY_ADDRESS
     _expr: Optional[Expr] = field(default=None, init=False, repr=False, compare=False)
 
@@ -279,7 +279,7 @@ class TreasuryBondRecord:
         if self._expr is not None:
             return self._expr
         detail: Expr = link(bytes_(self.holder), NIL)
-        detail = link(int_(self.missed_coupons), detail)
+        detail = link(int_(self.defaulted_blocks), detail)
         detail = link(int_(self.default_premium), detail)
         detail = link(int_(self.coupon_paid_until), detail)
         detail = link(int_(self.coupon), detail)
@@ -357,7 +357,7 @@ class TreasuryBondRecord:
             coupon=int_fields[3],
             coupon_paid_until=int_fields[4],
             default_premium=int_fields[5],
-            missed_coupons=int_fields[6],
+            defaulted_blocks=int_fields[6],
             holder=holder,
         )
 

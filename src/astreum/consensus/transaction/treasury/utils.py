@@ -118,14 +118,14 @@ def default_premium(
 
     and the premium is ``ceil(principal * p)``. The all-time counters live
     in the block statistics: ``total_bond_count`` (``gc``),
-    ``total_written_off`` (``gd``), and ``total_issued`` (``gl``).
+    ``total_defaulted`` (``gd``), and ``total_issued`` (``gl``).
 
     Args:
         principal: The insured principal, ``L`` for an issue or the
             claim-cost principal (the financed fee plus the prepaid
             service).
         issued: The issuer's own cumulative unsecured principal.
-        defaulted: The issuer's own cumulative write-off.
+        defaulted: The issuer's own cumulative default.
         block: The block whose global counters are read.
 
     Returns:
@@ -139,7 +139,7 @@ def default_premium(
     if stats is None:
         raise ValueError("block statistics are required for the premium")
     gc = stats.total_bond_count
-    gd = stats.total_written_off
+    gd = stats.total_defaulted
     gl = stats.total_issued
     if gc <= 0:
         return 0

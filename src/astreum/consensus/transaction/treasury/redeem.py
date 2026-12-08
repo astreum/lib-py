@@ -122,23 +122,23 @@ def handle_treasury_redeem(
 
     if bond.bond_type == BondType.CLAIM_COST:
         # The price is the bond's whole value: nothing of it remains owed,
-        # so the redemption writes no arrears off.
+        # so the redemption records no default on the arrears.
         total_cost = price
-        write_off_amount = 0
-        missed_delta = 0
+        defaulted_amount = 0
+        defaulted_delta = 0
         coupon_delta = 0
     elif bond.bond_type == BondType.SECURED:
         # A secured bond pays its arrears at face value; they are coupons.
         catchup_amount = overdue_blocks * bond.coupon
         total_cost = price + catchup_amount
-        write_off_amount = 0
-        missed_delta = 0
+        defaulted_amount = 0
+        defaulted_delta = 0
         coupon_delta = catchup_amount
     else:
-        # An unsecured bond's arrears are written off, never collected.
+        # An unsecured bond's arrears default and are never collected.
         total_cost = price
-        write_off_amount = overdue_blocks * bond.coupon
-        missed_delta = overdue_blocks
+        defaulted_amount = overdue_blocks * bond.coupon
+        defaulted_delta = overdue_blocks
         coupon_delta = 0
 
     if transaction.amount < total_cost:
@@ -168,7 +168,7 @@ def handle_treasury_redeem(
     updated_bond = replace(
         bond,
         coupon_paid_until=0,
-        missed_coupons=bond.missed_coupons + missed_delta,
+        defaulted_blocks=bond.defaulted_blocks + defaulted_delta,
     )
     updated_bond_head = updated_bond.expr().hash()
     put_in_radix_tree(bonds_trie, node, bond_transaction_id, updated_bond_head)
@@ -179,7 +179,7 @@ def handle_treasury_redeem(
         bonds_root_hash=bonds_trie.root_hash or ZERO32,
         bonds_root_block=bonds_trie.root_block,
         total_coupons_paid=user_record.total_coupons_paid + coupon_delta,
-        defaulted=user_record.defaulted + write_off_amount,
+        defaulted=user_record.defaulted + defaulted_amount,
     )
     updated_user_record_head = updated_user_record.expr().hash()
     put_in_radix_tree(treasury_account.data, node, transaction.sender, updated_user_record_head)
@@ -188,10 +188,10 @@ def handle_treasury_redeem(
     user_record_exprs, _ = resolve_inner_exprs(node, updated_user_record.expr(), contact=block.contact)
     pending_exprs = bond_exprs + _trie_exprs(bonds_trie) + user_record_exprs
 
-    if write_off_amount:
+    if defaulted_amount:
         block.statistics = (
             block.statistics or BlockStatistics()
-        ).with_write_off(write_off_amount)
+        ).with_defaulted(defaulted_amount)
 
     block.pending_exprs.extend(pending_exprs)
     block.accounts.set_account(TREASURY_ADDRESS, treasury_account)

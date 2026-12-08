@@ -8,15 +8,15 @@ The rules under test (Plan B, Task 4):
   default), and drops the sender's balance by the payment.
 - Prepaid blocks accrue no service: after a prepay, settlement nets zero
   service on that bond and leaves its pointer alone.
-- A prepay of a clean bond keeps `missed_coupons` and the write-off totals
+- A prepay of a clean bond keeps `defaulted_blocks` and the default totals
   flat.
-- A `CLAIM_COST` bond takes no write-off branch. Arrears stay on the pointer
+- A `CLAIM_COST` bond takes no default branch. Arrears stay on the pointer
   like a secured bond's arrears.
 - The whole-multiple rule rejects a partial payment, and a redeemed bond
   (``coupon_paid_until == 0``) is rejected.
 
 No source file changes in this task. The handler's only bond-type branch is
-the `UNSECURED` write-off.
+the `UNSECURED` default.
 """
 
 import os
@@ -159,7 +159,7 @@ class TestClaimCostPrepay(unittest.TestCase):
         bond = self._bond(sender, bond_id)
         self.assertEqual(bond.bond_type, BondType.CLAIM_COST)
         self.assertEqual(bond.coupon_paid_until, HEIGHT + 3)
-        self.assertEqual(bond.missed_coupons, 0)
+        self.assertEqual(bond.defaulted_blocks, 0)
         # The whole payment is credited to the bond's holder, the treasury.
         self.assertEqual(
             self._balance(TREASURY_ADDRESS), treasury_before + 3 * PAYMENT
@@ -206,7 +206,7 @@ class TestClaimCostPrepay(unittest.TestCase):
         # The settled pointer is not pulled backwards to the height.
         self.assertEqual(self._bond(sender, bond_id).coupon_paid_until, HEIGHT + 3)
 
-    def test_missed_count_and_write_offs_stay_flat_through_a_prepay(self):
+    def test_defaulted_blocks_and_defaults_stay_flat_through_a_prepay(self):
         sender, key = seed_sender_account(self.block, balance=1_000_000)
         bond_id = self._seed_bond(sender)
 
@@ -214,12 +214,12 @@ class TestClaimCostPrepay(unittest.TestCase):
 
         self.assertEqual(receipt.status, STATUS_SUCCESS)
         bond = self._bond(sender, bond_id)
-        self.assertEqual(bond.missed_coupons, 0)
+        self.assertEqual(bond.defaulted_blocks, 0)
         user_record = self._user_record(sender)
         self.assertEqual(user_record.defaulted, 0)
         self.assertEqual(getattr(self.block, "global_defaulted", 0), 0)
 
-    def test_claim_cost_arrears_are_not_written_off(self):
+    def test_claim_cost_arrears_are_not_defaulted(self):
         sender, key = seed_sender_account(self.block, balance=1_000_000)
         # Three blocks of arrears: the pointer is below the current height.
         # The bond was issued earlier, so the malformed-pointer guard does
@@ -232,9 +232,9 @@ class TestClaimCostPrepay(unittest.TestCase):
 
         self.assertEqual(receipt.status, STATUS_SUCCESS)
         bond = self._bond(sender, bond_id)
-        # Only the one paid block moves the pointer. No write-off to h.
+        # Only the one paid block moves the pointer. No default to h.
         self.assertEqual(bond.coupon_paid_until, HEIGHT - 2)
-        self.assertEqual(bond.missed_coupons, 0)
+        self.assertEqual(bond.defaulted_blocks, 0)
         user_record = self._user_record(sender)
         self.assertEqual(user_record.defaulted, 0)
         self.assertEqual(getattr(self.block, "global_defaulted", 0), 0)

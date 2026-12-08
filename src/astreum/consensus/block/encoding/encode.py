@@ -26,7 +26,7 @@ def _statistics_to_expr(statistics: BlockStatistics | None) -> Expr:
         statistics.total_claims,
         statistics.total_bond_count,
         statistics.total_issued,
-        statistics.total_written_off,
+        statistics.total_defaulted,
         statistics.weighted_fees,
         statistics.weighted_balance,
     )

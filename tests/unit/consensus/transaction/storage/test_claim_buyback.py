@@ -22,8 +22,8 @@ The rules under test (Plan B, Task 5, Spec 3):
   on the same account object, so the buyback costs the cash fees only.
 - A zero rate has no price, and the buyback fails closed: no money moves and
   the bond stays open.
-- The buyback writes no arrears off: ``missed_coupons``, ``defaulted``, and the
-  global write-off total stay flat, and ``total_coupons_paid`` does not
+- The buyback records no default on the arrears: ``defaulted_blocks``, ``defaulted``, and the
+  global default total stay flat, and ``total_coupons_paid`` does not
   change. The price is a purchase, not interest.
 
 Rate fixture is hand-checkable. The previous block stores
@@ -403,7 +403,7 @@ class TestClaimBuyback(unittest.TestCase):
         seed_storage_account(self.block)
         sender, key = seed_sender_account(self.block, balance=1_000_000)
         # One block of arrears: the pointer is below the current height. The
-        # buyback ends the bond without a write-off.
+        # buyback ends the bond without a default.
         bond_id = self._seed_bond(
             sender, height=1, coupon_paid_until=1
         )
@@ -422,7 +422,7 @@ class TestClaimBuyback(unittest.TestCase):
         self.assertEqual(
             self._balance(sender), sender_before - PRICE_AT_TWO - receipt.total_fee
         )
-        self.assertEqual(bond.missed_coupons, 0)
+        self.assertEqual(bond.defaulted_blocks, 0)
         self.assertEqual(user_record.defaulted, 0)
         self.assertEqual(user_record.total_coupons_paid, 0)
         self.assertEqual(getattr(self.block, "global_defaulted", 0), 0)

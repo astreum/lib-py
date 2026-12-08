@@ -87,15 +87,15 @@ def handle_treasury_coupon(
         if payer_account is None or payer_account.balance < premium:
             return STATUS_FAILED
 
-    # Unsecured arrears are written off, never collected. Advancing the pointer
-    # to ``current_height`` settles every overdue block at that face value and
-    # the write-off records the loss. SECURED bonds have no write-off branch.
+    # Unsecured arrears default and are never collected. Advancing the pointer
+    # to ``current_height`` books every overdue block at that face value and
+    # records the default. SECURED bonds have no default branch.
     coupon_paid_until = bond.coupon_paid_until
-    missed_delta = 0
-    write_off_amount = 0
+    defaulted_delta = 0
+    defaulted_amount = 0
     if bond.bond_type == BondType.UNSECURED:
-        missed_delta = _overdue_blocks(bond=bond, current_height=current_height)
-        write_off_amount = missed_delta * bond.coupon
+        defaulted_delta = _overdue_blocks(bond=bond, current_height=current_height)
+        defaulted_amount = defaulted_delta * bond.coupon
         coupon_paid_until = max(coupon_paid_until, current_height)
 
     # A whole number of blocks is prepaid, so the pointer may pass
@@ -105,7 +105,7 @@ def handle_treasury_coupon(
     updated_bond = replace(
         bond,
         coupon_paid_until=coupon_paid_until,
-        missed_coupons=bond.missed_coupons + missed_delta,
+        defaulted_blocks=bond.defaulted_blocks + defaulted_delta,
     )
     updated_bond_head = updated_bond.expr().hash()
     put_in_radix_tree(bonds_trie, node, bond_transaction_id, updated_bond_head)
@@ -118,7 +118,7 @@ def handle_treasury_coupon(
         bonds_root_hash=bonds_trie.root_hash or ZERO32,
         bonds_root_block=bonds_trie.root_block,
         total_coupons_paid=user_record.total_coupons_paid + transaction.amount,
-        defaulted=user_record.defaulted + write_off_amount,
+        defaulted=user_record.defaulted + defaulted_amount,
     )
     updated_user_record_head = updated_user_record.expr().hash()
     put_in_radix_tree(treasury_account.data, node, transaction.sender, updated_user_record_head)
@@ -143,10 +143,10 @@ def handle_treasury_coupon(
 
     pending_exprs = bond_exprs + _trie_exprs(bonds_trie) + user_record_exprs
 
-    if write_off_amount:
+    if defaulted_amount:
         block.statistics = (
             block.statistics or BlockStatistics()
-        ).with_write_off(write_off_amount)
+        ).with_defaulted(defaulted_amount)
 
     block.pending_exprs.extend(pending_exprs)
     block.accounts.set_account(TREASURY_ADDRESS, treasury_account)

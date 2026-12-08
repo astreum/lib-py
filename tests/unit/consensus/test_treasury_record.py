@@ -161,7 +161,7 @@ class TestTreasuryBondRecord(unittest.TestCase):
                 "coupon",
                 "coupon_paid_until",
                 "default_premium",
-                "missed_coupons",
+                "defaulted_blocks",
                 "holder",
             ],
         )
@@ -170,7 +170,7 @@ class TestTreasuryBondRecord(unittest.TestCase):
         record = TreasuryBondRecord(
             **self._base_kwargs(),
             default_premium=17,
-            missed_coupons=3,
+            defaulted_blocks=3,
             holder=b"\xaa" * 32,
         )
         nodes, missed = resolve_list_exprs(_FakeNode(), record.expr())
@@ -183,7 +183,7 @@ class TestTreasuryBondRecord(unittest.TestCase):
         self.assertEqual(nodes[3].value, 100)  # coupon
         self.assertEqual(nodes[4].value, 10)  # coupon_paid_until
         self.assertEqual(nodes[5].value, 17)  # default_premium
-        self.assertEqual(nodes[6].value, 3)  # missed_coupons
+        self.assertEqual(nodes[6].value, 3)  # defaulted_blocks
         self.assertEqual(get_expr_builtin_tag(nodes[7]), "bytes")  # holder
         self.assertEqual(nodes[7].value, b"\xaa" * 32)
 
@@ -193,7 +193,7 @@ class TestTreasuryBondRecord(unittest.TestCase):
         record = TreasuryBondRecord(
             **self._base_kwargs(),
             default_premium=17,
-            missed_coupons=3,
+            defaulted_blocks=3,
             holder=custom_owner,
         )
         expr = record.expr()
@@ -207,7 +207,7 @@ class TestTreasuryBondRecord(unittest.TestCase):
         self.assertEqual(loaded.coupon, 100)
         self.assertEqual(loaded.coupon_paid_until, 10)
         self.assertEqual(loaded.default_premium, 17)
-        self.assertEqual(loaded.missed_coupons, 3)
+        self.assertEqual(loaded.defaulted_blocks, 3)
         self.assertEqual(loaded.holder, custom_owner)
 
     def test_round_trip_defaults(self):
@@ -221,7 +221,7 @@ class TestTreasuryBondRecord(unittest.TestCase):
         loaded = TreasuryBondRecord.from_storage(node, expr.hash())
         self.assertIsNotNone(loaded)
         self.assertEqual(loaded.default_premium, 0)
-        self.assertEqual(loaded.missed_coupons, 0)
+        self.assertEqual(loaded.defaulted_blocks, 0)
         self.assertEqual(loaded.holder, TREASURY_ADDRESS)
 
     def test_bond_type_values_are_stable(self):
@@ -254,7 +254,7 @@ class TestTreasuryBondRecord(unittest.TestCase):
         self.assertEqual(loaded.coupon, 6)
         self.assertEqual(loaded.coupon_paid_until, 42)
         self.assertEqual(loaded.default_premium, 0)
-        self.assertEqual(loaded.missed_coupons, 0)
+        self.assertEqual(loaded.defaulted_blocks, 0)
         self.assertEqual(loaded.holder, TREASURY_ADDRESS)
 
     def test_existing_bond_types_round_trip_unchanged(self):
@@ -278,7 +278,7 @@ class TestTreasuryBondRecord(unittest.TestCase):
         from astreum.expression import NIL, bytes_, int_, link
 
         legacy_eleven = link(bytes_(b"\xaa" * 32), NIL)  # holder
-        legacy_eleven = link(int_(0), legacy_eleven)  # missed_coupons
+        legacy_eleven = link(int_(0), legacy_eleven)  # defaulted_blocks
         legacy_eleven = link(int_(17), legacy_eleven)  # default_premium
         legacy_eleven = link(link(int_(500), NIL), legacy_eleven)  # claimed
         legacy_eleven = link(int_(5), legacy_eleven)  # payment_interval_blocks
@@ -294,7 +294,7 @@ class TestTreasuryBondRecord(unittest.TestCase):
         self.assertIsNone(loaded)
 
         legacy_ten = NIL
-        legacy_ten = link(int_(0), legacy_ten)  # missed_coupons
+        legacy_ten = link(int_(0), legacy_ten)  # defaulted_blocks
         legacy_ten = link(int_(17), legacy_ten)  # default_premium
         legacy_ten = link(link(int_(500), NIL), legacy_ten)  # claimed
         legacy_ten = link(int_(5), legacy_ten)  # payment_interval_blocks

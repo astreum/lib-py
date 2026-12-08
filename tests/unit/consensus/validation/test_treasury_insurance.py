@@ -250,7 +250,7 @@ class TestTreasuryIntervalInsurance(unittest.TestCase):
         self._assert_no_fund()
 
     def test_coupon_payment_from_arrears_pays_the_premium_only_on_paid_blocks(self):
-        # The pointer sits five blocks behind, so five blocks are written off
+        # The pointer sits five blocks behind, so five blocks default
         # and only the two paid blocks are settled. The written-off blocks buy
         # no service, so they pay no premium.
         sender, key = seed_sender_account(self.block, balance=1_000_000)
@@ -274,7 +274,7 @@ class TestTreasuryIntervalInsurance(unittest.TestCase):
             sender_before - 2 * PAYMENT - premium - receipt.total_fee,
         )
         bond = self._bond(sender, bond_id)
-        self.assertEqual(bond.missed_coupons, 5)
+        self.assertEqual(bond.defaulted_blocks, 5)
         self.assertEqual(bond.coupon_paid_until, HEIGHT + 2)
         user_record = load_user_record(
             self.node, self._treasury().data, sender, contact=self.block.contact

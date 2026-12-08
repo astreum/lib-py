@@ -153,7 +153,7 @@ class TestTreasuryRedeem(unittest.TestCase):
         self.assertEqual(receipt.status, STATUS_SUCCESS)
         user, bond = self._get_user_and_bond(block, sender_pk, bond_tx_id)
         self.assertEqual(bond.coupon_paid_until, 0)
-        self.assertEqual(bond.missed_coupons, 0)
+        self.assertEqual(bond.defaulted_blocks, 0)
         self.assertEqual(user.total_coupons_paid, 0)
         self.assertEqual(
             block.accounts.get_account(TREASURY_ADDRESS, self.node).balance,
@@ -312,19 +312,19 @@ class TestTreasuryRedeem(unittest.TestCase):
         self.assertEqual(receipt.status, STATUS_SUCCESS)
         user, bond = self._get_user_and_bond(block, sender_pk, bond_tx_id)
         self.assertEqual(bond.coupon_paid_until, 0)
-        self.assertEqual(bond.missed_coupons, 3)
+        self.assertEqual(bond.defaulted_blocks, 3)
         self.assertEqual(user.defaulted, 3 * PAYMENT)
-        # An unsecured redemption writes off arrears; their face value is not
+        # An unsecured redemption defaults on the arrears; their face value is not
         # interest, so nothing reaches total_coupons_paid.
         self.assertEqual(user.total_coupons_paid, 0)
-        self.assertEqual((block.statistics.total_written_off if block.statistics else 0), 3 * PAYMENT)
+        self.assertEqual((block.statistics.total_defaulted if block.statistics else 0), 3 * PAYMENT)
         self.assertEqual(
             block.accounts.get_account(TREASURY_ADDRESS, self.node).balance,
             treasury_before + price,
         )
 
-    def test_redeem_after_a_coupon_payment_write_off_retains_the_earlier_loss(self):
-        # A coupon payment that writes off blocks, then a clean redemption: the three
+    def test_redeem_after_a_coupon_payment_default_retains_the_earlier_loss(self):
+        # A coupon payment that defaults on blocks, then a clean redemption: the three
         # counters accumulate across both events and never reset at redemption.
         block = self._make_block(height=8)
         sender_pk, sender_key = seed_sender_account(block, balance=SENDER_BALANCE)
@@ -337,11 +337,11 @@ class TestTreasuryRedeem(unittest.TestCase):
         )
         self.assertEqual(coupon_receipt.status, STATUS_SUCCESS)
         _, after_coupon = self._get_user_and_bond(block, sender_pk, bond_tx_id)
-        self.assertEqual(after_coupon.missed_coupons, 3)  # blocks 6, 7, 8
+        self.assertEqual(after_coupon.defaulted_blocks, 3)  # blocks 6, 7, 8
         self.assertEqual(after_coupon.coupon_paid_until, 9)
 
-        # The pointer is ahead of the chain, so the redemption writes off nothing
-        # new. The earlier write-off must still stand.
+        # The pointer is ahead of the chain, so the redemption defaults on nothing
+        # new. The earlier default must still stand.
         redeem_receipt = self._redeem(
             block, sender_pk, sender_key, bond_tx_id, price_at(), counter=1,
         )
@@ -349,9 +349,9 @@ class TestTreasuryRedeem(unittest.TestCase):
         self.assertEqual(redeem_receipt.status, STATUS_SUCCESS)
         user, bond = self._get_user_and_bond(block, sender_pk, bond_tx_id)
         self.assertEqual(bond.coupon_paid_until, 0)
-        self.assertEqual(bond.missed_coupons, 3)
+        self.assertEqual(bond.defaulted_blocks, 3)
         self.assertEqual(user.defaulted, 3 * PAYMENT)
-        self.assertEqual((block.statistics.total_written_off if block.statistics else 0), 3 * PAYMENT)
+        self.assertEqual((block.statistics.total_defaulted if block.statistics else 0), 3 * PAYMENT)
 
     def test_redeem_unsecured_refunds_excess_to_the_sender_account(self):
         block = self._make_block(height=5)
@@ -424,9 +424,9 @@ class TestTreasuryRedeem(unittest.TestCase):
 
         self.assertEqual(receipt.status, STATUS_SUCCESS)
         user, bond = self._get_user_and_bond(block, sender_pk, bond_tx_id)
-        self.assertEqual(bond.missed_coupons, 0)
+        self.assertEqual(bond.defaulted_blocks, 0)
         self.assertEqual(user.defaulted, 0)
-        self.assertEqual((block.statistics.total_written_off if block.statistics else 0), 0)
+        self.assertEqual((block.statistics.total_defaulted if block.statistics else 0), 0)
         self.assertEqual(
             block.accounts.get_account(TREASURY_ADDRESS, self.node).balance,
             treasury_before + price,
@@ -445,9 +445,9 @@ class TestTreasuryRedeem(unittest.TestCase):
 
         self.assertEqual(receipt.status, STATUS_SUCCESS)
         user, bond = self._get_user_and_bond(block, sender_pk, bond_tx_id)
-        self.assertEqual(bond.missed_coupons, 1)
+        self.assertEqual(bond.defaulted_blocks, 1)
         self.assertEqual(user.defaulted, PAYMENT)
-        self.assertEqual((block.statistics.total_written_off if block.statistics else 0), PAYMENT)
+        self.assertEqual((block.statistics.total_defaulted if block.statistics else 0), PAYMENT)
         self.assertEqual(
             block.accounts.get_account(TREASURY_ADDRESS, self.node).balance,
             treasury_before + price,
@@ -466,7 +466,7 @@ class TestTreasuryRedeem(unittest.TestCase):
 
         self.assertEqual(receipt.status, STATUS_SUCCESS)
         user, bond = self._get_user_and_bond(block, sender_pk, bond_tx_id)
-        self.assertEqual(bond.missed_coupons, 0)
+        self.assertEqual(bond.defaulted_blocks, 0)
         self.assertEqual(user.defaulted, 0)
         self.assertEqual(
             block.accounts.get_account(TREASURY_ADDRESS, self.node).balance,

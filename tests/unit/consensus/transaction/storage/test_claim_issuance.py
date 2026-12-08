@@ -616,7 +616,7 @@ class TestClaimOrigination(unittest.TestCase):
         # the claimant's own history and the global counters, applied to the
         # claim-cost principal C, rounded up.
         sender, _ = seed_sender_account(self.block, balance=1_000_000)
-        self.block.statistics = BlockStatistics(total_bond_count=10, total_issued=10_000, total_written_off=3_333)
+        self.block.statistics = BlockStatistics(total_bond_count=10, total_issued=10_000, total_defaulted=3_333)
         seed_treasury_account(
             self.node,
             self.block,

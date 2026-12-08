@@ -133,7 +133,7 @@ def write_user_bond(
             receives the updated user record.
         issuer: The issuer's 32-byte address.
         user_record: The issuer's current user record, or None to load it
-            from the treasury data trie. A default record is created only
+            from the treasury data trie. A fresh record is created only
             when storage has none.
         bond_transaction_id: The bond's trie key.
         bond: The bond record to store.
@@ -355,7 +355,7 @@ def _apply_treasury_coupon_payment(
 
     The pointer moves by ``amount // coupon`` blocks, exactly as in
     ``TREASURY_COUPON``. The stake-return path only feeds `SECURED` bonds, so
-    there is no write-off branch here.
+    there is no default branch here.
 
     Args:
         node: Storage node used to resolve and persist trie/expr data.

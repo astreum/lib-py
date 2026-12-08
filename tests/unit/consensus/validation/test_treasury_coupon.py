@@ -129,7 +129,7 @@ class TestTreasuryCoupon(unittest.TestCase):
         self.assertEqual(receipt.status, STATUS_SUCCESS)
         user, bond = self._get_user_and_bond(block, sender_pk, bond_tx_id)
         self.assertEqual(bond.coupon_paid_until, 6)  # current height + one prepaid block
-        self.assertEqual(bond.missed_coupons, 0)
+        self.assertEqual(bond.defaulted_blocks, 0)
         self.assertEqual(user.defaulted, 0)
         self.assertEqual(user.total_coupons_paid, PAYMENT)
         treasury = block.accounts.get_account(TREASURY_ADDRESS, self.node)
@@ -147,7 +147,7 @@ class TestTreasuryCoupon(unittest.TestCase):
         self.assertEqual(receipt.status, STATUS_SUCCESS)
         _, bond = self._get_user_and_bond(block, sender_pk, bond_tx_id)
         self.assertEqual(bond.coupon_paid_until, 8)  # 5 -> 6, 7, 8
-        self.assertEqual(bond.missed_coupons, 0)
+        self.assertEqual(bond.defaulted_blocks, 0)
 
     def test_coupon_payment_credits_a_non_treasury_owner(self):
         block = self._make_block(height=5)
@@ -181,7 +181,7 @@ class TestTreasuryCoupon(unittest.TestCase):
             treasury_before,
         )
 
-    # --- unsecured write-off ---
+    # --- unsecured default ---
 
     def test_coupon_payment_writes_off_overdue_blocks_then_prepays(self):
         block = self._make_block(height=8)
@@ -195,10 +195,10 @@ class TestTreasuryCoupon(unittest.TestCase):
 
         self.assertEqual(receipt.status, STATUS_SUCCESS)
         user, bond = self._get_user_and_bond(block, sender_pk, bond_tx_id)
-        self.assertEqual(bond.missed_coupons, 3)  # blocks 6, 7, 8
+        self.assertEqual(bond.defaulted_blocks, 3)  # blocks 6, 7, 8
         self.assertEqual(bond.coupon_paid_until, 10)  # 8 + two paid blocks
         self.assertEqual(user.defaulted, 3 * PAYMENT)
-        self.assertEqual(block.statistics.total_written_off, 3 * PAYMENT)
+        self.assertEqual(block.statistics.total_defaulted, 3 * PAYMENT)
         self.assertEqual(user.total_coupons_paid, 2 * PAYMENT)
         self.assertEqual(
             block.accounts.get_account(TREASURY_ADDRESS, self.node).balance,
@@ -207,7 +207,7 @@ class TestTreasuryCoupon(unittest.TestCase):
 
     def test_coupon_payment_many_blocks_overdue_is_charged_and_does_not_redeem(self):
         # The perpetual bond has no final due block, so a coupon payment never redeems it
-        # and never refunds. Every overdue block is written off and the payment
+        # and never refunds. Every overdue block defaults and the payment
         # advances the pointer past the current height.
         block = self._make_block(height=100)
         sender_pk, sender_key = seed_sender_account(block, balance=1_000_000)
@@ -221,7 +221,7 @@ class TestTreasuryCoupon(unittest.TestCase):
 
         self.assertEqual(receipt.status, STATUS_SUCCESS)
         user, bond = self._get_user_and_bond(block, sender_pk, bond_tx_id)
-        self.assertEqual(bond.missed_coupons, 99)  # blocks 2..100
+        self.assertEqual(bond.defaulted_blocks, 99)  # blocks 2..100
         self.assertEqual(bond.coupon_paid_until, 101)  # 100 + one paid block
         self.assertEqual(user.defaulted, 99 * PAYMENT)
         self.assertEqual(
@@ -233,7 +233,7 @@ class TestTreasuryCoupon(unittest.TestCase):
             sender.balance, sender_before - PAYMENT - receipt.total_fee,
         )
 
-    def test_secured_arrears_are_not_written_off(self):
+    def test_secured_arrears_are_not_defaulted(self):
         block = self._make_block(height=8)
         sender_pk, sender_key = seed_sender_account(block, balance=1_000_000)
         _, bond_tx_id, _ = self._seed_bond(
@@ -244,16 +244,16 @@ class TestTreasuryCoupon(unittest.TestCase):
 
         self.assertEqual(receipt.status, STATUS_SUCCESS)
         user, bond = self._get_user_and_bond(block, sender_pk, bond_tx_id)
-        self.assertEqual(bond.missed_coupons, 0)
+        self.assertEqual(bond.defaulted_blocks, 0)
         self.assertEqual(user.defaulted, 0)
         self.assertEqual(
-            block.statistics.total_written_off if block.statistics else 0, 0
+            block.statistics.total_defaulted if block.statistics else 0, 0
         )
         self.assertEqual(bond.coupon_paid_until, 8)  # one block paid, past the arrears
 
     # --- overdue boundary: pointer == current_height and both sides ---
 
-    def test_no_write_off_at_exactly_the_current_block(self):
+    def test_no_default_at_exactly_the_current_block(self):
         block = self._make_block(height=8)
         sender_pk, sender_key = seed_sender_account(block, balance=1_000_000)
         _, bond_tx_id, _ = self._seed_bond(
@@ -263,11 +263,11 @@ class TestTreasuryCoupon(unittest.TestCase):
 
         self.assertEqual(receipt.status, STATUS_SUCCESS)
         user, bond = self._get_user_and_bond(block, sender_pk, bond_tx_id)
-        self.assertEqual(bond.missed_coupons, 0)
+        self.assertEqual(bond.defaulted_blocks, 0)
         self.assertEqual(user.defaulted, 0)
         self.assertEqual(bond.coupon_paid_until, 9)
 
-    def test_one_block_is_written_off_before_the_current_block(self):
+    def test_one_block_defaults_before_the_current_block(self):
         block = self._make_block(height=8)
         sender_pk, sender_key = seed_sender_account(block, balance=1_000_000)
         _, bond_tx_id, _ = self._seed_bond(
@@ -277,7 +277,7 @@ class TestTreasuryCoupon(unittest.TestCase):
 
         self.assertEqual(receipt.status, STATUS_SUCCESS)
         user, bond = self._get_user_and_bond(block, sender_pk, bond_tx_id)
-        self.assertEqual(bond.missed_coupons, 1)
+        self.assertEqual(bond.defaulted_blocks, 1)
         self.assertEqual(user.defaulted, PAYMENT)
         self.assertEqual(bond.coupon_paid_until, 9)  # 8 + one paid block
 
@@ -291,7 +291,7 @@ class TestTreasuryCoupon(unittest.TestCase):
 
         self.assertEqual(receipt.status, STATUS_SUCCESS)
         user, bond = self._get_user_and_bond(block, sender_pk, bond_tx_id)
-        self.assertEqual(bond.missed_coupons, 0)
+        self.assertEqual(bond.defaulted_blocks, 0)
         self.assertEqual(user.defaulted, 0)
         self.assertEqual(bond.coupon_paid_until, 10)
 

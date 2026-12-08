@@ -254,7 +254,7 @@ def _handle_unsecured_issue(
         coupon=coupon,
         coupon_paid_until=issue_block,
         default_premium=default_premium,
-        missed_coupons=0,
+        defaulted_blocks=0,
         holder=TREASURY_ADDRESS,
     )
     bond_record_head = bond_record.expr().hash()

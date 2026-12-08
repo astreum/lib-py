@@ -86,13 +86,13 @@ def handle_treasury_claim(
     # Task 3). Initiation is permissionless: any sender may claim and pays the
     # claim's own fees, while the payout always goes to the bond's holder. The
     # missed service is simply PAID as new money, like a payout; nothing is
-    # transferred from a treasury pot. The payout is the write-off event that
+    # transferred from a treasury pot. The payout is the default event that
     # feeds the all-time rate, and the pointer advances to the current height.
     if bond.bond_type != BondType.SECURED:
         if bond.coupon <= 0:
             return STATUS_FAILED
         # A pointer below the creation block is malformed. The insured
-        # write-off paths (coupon payment, redemption, claim netting) fail it closed rather
+        # default paths (coupon payment, redemption, claim netting) fail it closed rather
         # than mint an unbounded payout.
         if bond.coupon_paid_until < bond.issue_block:
             return STATUS_FAILED
@@ -113,7 +113,7 @@ def handle_treasury_claim(
         updated_bond = replace(
             bond,
             coupon_paid_until=current_height,
-            missed_coupons=bond.missed_coupons + overdue_blocks,
+            defaulted_blocks=bond.defaulted_blocks + overdue_blocks,
         )
         updated_bond_head = updated_bond.expr().hash()
         put_in_radix_tree(bonds_trie, lookup, bond_transaction_id, updated_bond_head)
@@ -132,7 +132,7 @@ def handle_treasury_claim(
 
         block.statistics = (
             block.statistics or BlockStatistics()
-        ).with_write_off(payout)
+        ).with_defaulted(payout)
 
         pending_exprs = bond_exprs + _trie_exprs(bonds_trie) + issuer_record_exprs
         block.pending_exprs.extend(pending_exprs)

@@ -238,7 +238,7 @@ class TestTreasuryClaim(unittest.TestCase):
 
     # --- accounting scope ---
 
-    def test_claim_on_a_secured_bond_records_no_write_off(self):
+    def test_claim_on_a_secured_bond_records_no_default(self):
         # Pins the secured path only. An insured bond takes the separate
         # holder-initiated insurance claim path (Plan C Task 3), pinned in
         # ``test_treasury_insurance_claim``.
@@ -253,10 +253,10 @@ class TestTreasuryClaim(unittest.TestCase):
 
         self.assertEqual(receipt.status, STATUS_SUCCESS)
         user, bond = self._get_user_and_bond(block, issuer_pk, bond_tx_id)
-        # A secured claim collects interest; it is not a default write-off.
-        self.assertEqual(bond.missed_coupons, 0)
+        # A secured claim collects interest; it is not a default.
+        self.assertEqual(bond.defaulted_blocks, 0)
         self.assertEqual(user.defaulted, 0)
-        self.assertEqual((block.statistics.total_written_off if block.statistics else 0), 0)
+        self.assertEqual((block.statistics.total_defaulted if block.statistics else 0), 0)
 
     # --- eligibility ---
 

@@ -309,7 +309,7 @@ class TestGuaranteeApparatusRemoved(unittest.TestCase):
                 "coupon",
                 "coupon_paid_until",
                 "default_premium",
-                "missed_coupons",
+                "defaulted_blocks",
                 "holder",
             ],
         )

@@ -201,7 +201,7 @@ def verify_block_transactions(node: Any, block: Any) -> tuple[bool, Optional[str
         if genesis_stats is not None and (
             genesis_stats.total_bond_count
             or genesis_stats.total_issued
-            or genesis_stats.total_written_off
+            or genesis_stats.total_defaulted
         ):
             node.logger.debug(
                 "Block verify genesis bond totals mismatch block=%s",

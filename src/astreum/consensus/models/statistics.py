@@ -18,7 +18,7 @@ class BlockStatistics:
         total_claims: Storage claims, ever.
         total_bond_count: Bonds created, ever.
         total_issued: Principal minted, ever.
-        total_written_off: Money forgiven, ever.
+        total_defaulted: Money defaulted, ever.
         weighted_fees: Fee income with the older blocks faded.
         weighted_balance: Total balance with the older blocks faded.
     """
@@ -29,7 +29,7 @@ class BlockStatistics:
     total_claims: int = 0
     total_bond_count: int = 0
     total_issued: int = 0
-    total_written_off: int = 0
+    total_defaulted: int = 0
     weighted_fees: int = 0
     weighted_balance: int = 0
 
@@ -66,18 +66,18 @@ class BlockStatistics:
             total_issued=self.total_issued + principal,
         )
 
-    def with_write_off(self, amount: int) -> "BlockStatistics":
-        """Return the value after money is forgiven.
+    def with_defaulted(self, amount: int) -> "BlockStatistics":
+        """Return the value after money defaults.
 
         Args:
-            amount: The amount written off.
+            amount: The amount defaulted.
 
         Returns:
-            The value with the write-off counted.
+            The value with the default counted.
         """
         return replace(
             self,
-            total_written_off=self.total_written_off + amount,
+            total_defaulted=self.total_defaulted + amount,
         )
 
     def updated(

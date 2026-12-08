@@ -7,9 +7,9 @@ whole through ``TREASURY_CLAIM``:
   bond's holder as new money, like rent; nothing is debited from a treasury
   pot, so the supply level grows by the payout;
 - the pointer advances to the current height;
-- the payout is the write-off event: the issuer's ``missed_coupons`` grows by
+- the payout is the default event: the issuer's ``defaulted_blocks`` grows by
   the overdue blocks, the issuer's ``defaulted`` and the block's
-  ``total_written_off`` grows by the paid amount;
+  ``total_defaulted`` grows by the paid amount;
 - initiation is permissionless: any sender may claim, pays the claim's own
   fees, and the payout always goes to the bond's holder;
 - a bond owned by the treasury pays the treasury;
@@ -200,7 +200,7 @@ class TestTreasuryInsuranceClaim(unittest.TestCase):
 
     # --- the payout is new money to the holder ---
 
-    def test_the_claim_pays_the_owner_the_missed_amount_as_new_money(self):
+    def test_the_claim_pays_the_owner_the_defaulted_amount_as_new_money(self):
         block = self._make_block(height=8)
         issuer_pk, _ = seed_sender_account(block, balance=1_000_000)
         owner_pk, owner_key = seed_sender_account(block, balance=100_000)
@@ -244,7 +244,7 @@ class TestTreasuryInsuranceClaim(unittest.TestCase):
             100_000 + PAYMENT - receipt.total_fee,
         )
 
-    def test_the_payout_is_the_write_off_event(self):
+    def test_the_payout_is_the_default_event(self):
         block = self._make_block(height=8)
         issuer_pk, _ = seed_sender_account(block, balance=1_000_000)
         owner_pk, owner_key = seed_sender_account(block, balance=100_000)
@@ -258,11 +258,11 @@ class TestTreasuryInsuranceClaim(unittest.TestCase):
         self.assertEqual(receipt.status, STATUS_SUCCESS)
         bond = self._bond(block, issuer_pk, self._bond_id)
         record = self._user_record(block, issuer_pk)
-        self.assertEqual(bond.missed_coupons, 3)
+        self.assertEqual(bond.defaulted_blocks, 3)
         self.assertEqual(record.defaulted, 1_000 + 3 * PAYMENT)
         # The history that feeds the estimator is otherwise untouched.
         self.assertEqual(record.issued, 5_000)
-        self.assertEqual((block.statistics.total_written_off if block.statistics else 0), 3 * PAYMENT)
+        self.assertEqual((block.statistics.total_defaulted if block.statistics else 0), 3 * PAYMENT)
 
     def test_a_second_claim_with_no_arrears_fails(self):
         block = self._make_block(height=8)
@@ -274,7 +274,7 @@ class TestTreasuryInsuranceClaim(unittest.TestCase):
         first = self._claim(block, owner_pk, owner_key, self._bond_id)
         self.assertEqual(first.status, STATUS_SUCCESS)
         owner_after_first = self._balance(block, owner_pk)
-        global_after_first = (block.statistics.total_written_off if block.statistics else 0)
+        global_after_first = (block.statistics.total_defaulted if block.statistics else 0)
 
         second = self._claim(block, stranger_pk, stranger_key, self._bond_id)
 
@@ -282,8 +282,8 @@ class TestTreasuryInsuranceClaim(unittest.TestCase):
         self.assertEqual(self._balance(block, owner_pk), owner_after_first)
         bond = self._bond(block, issuer_pk, self._bond_id)
         self.assertEqual(bond.coupon_paid_until, 8)
-        self.assertEqual(bond.missed_coupons, 3)
-        self.assertEqual((block.statistics.total_written_off if block.statistics else 0), global_after_first)
+        self.assertEqual(bond.defaulted_blocks, 3)
+        self.assertEqual((block.statistics.total_defaulted if block.statistics else 0), global_after_first)
 
     def test_a_redeemed_bond_fails(self):
         block = self._make_block(height=8)
@@ -295,7 +295,7 @@ class TestTreasuryInsuranceClaim(unittest.TestCase):
 
         self.assertEqual(receipt.status, STATUS_FAILED)
         self.assertEqual(self._balance(block, owner_pk), 100_000 - receipt.total_fee)
-        self.assertEqual((block.statistics.total_written_off if block.statistics else 0), 0)
+        self.assertEqual((block.statistics.total_defaulted if block.statistics else 0), 0)
 
     def test_a_prepaid_pointer_has_nothing_to_claim(self):
         block = self._make_block(height=8)
@@ -310,7 +310,7 @@ class TestTreasuryInsuranceClaim(unittest.TestCase):
         self.assertEqual(self._balance(block, owner_pk), 100_000 - receipt.total_fee)
 
     def test_a_malformed_pointer_below_creation_fails_closed(self):
-        # The insured write-off paths reject a pointer below the creation
+        # The insured default paths reject a pointer below the creation
         # block; a claim must not mint an unbounded payout from it.
         block = self._make_block(height=8)
         issuer_pk, _ = seed_sender_account(block, balance=1_000_000)
@@ -323,7 +323,7 @@ class TestTreasuryInsuranceClaim(unittest.TestCase):
 
         self.assertEqual(receipt.status, STATUS_FAILED)
         self.assertEqual(self._balance(block, owner_pk), 100_000 - receipt.total_fee)
-        self.assertEqual((block.statistics.total_written_off if block.statistics else 0), 0)
+        self.assertEqual((block.statistics.total_defaulted if block.statistics else 0), 0)
 
     # --- same-block visibility ---
 
@@ -378,7 +378,7 @@ class TestTreasuryInsuranceClaim(unittest.TestCase):
         self.assertEqual(
             self._user_record(block, issuer_pk).defaulted, 3 * PAYMENT
         )
-        self.assertEqual((block.statistics.total_written_off if block.statistics else 0), 3 * PAYMENT)
+        self.assertEqual((block.statistics.total_defaulted if block.statistics else 0), 3 * PAYMENT)
 
     def test_the_payout_creates_the_owner_account_when_missing(self):
         # A permissionless claim must be able to make a real holder whole even
@@ -433,7 +433,7 @@ class TestTreasuryInsuranceClaim(unittest.TestCase):
         )
         record = self._user_record(block, issuer_pk)
         self.assertEqual(record.defaulted, 3 * PAYMENT)
-        self.assertEqual((block.statistics.total_written_off if block.statistics else 0), 3 * PAYMENT)
+        self.assertEqual((block.statistics.total_defaulted if block.statistics else 0), 3 * PAYMENT)
 
     # --- the claim-cost bond rides the same branch ---
 
@@ -462,7 +462,7 @@ class TestTreasuryInsuranceClaim(unittest.TestCase):
         self.assertEqual(
             self._user_record(block, issuer_pk).defaulted, 3 * PAYMENT
         )
-        self.assertEqual((block.statistics.total_written_off if block.statistics else 0), 3 * PAYMENT)
+        self.assertEqual((block.statistics.total_defaulted if block.statistics else 0), 3 * PAYMENT)
         self._assert_no_fund(block)
 
     # --- guard failures leave no state behind ---
@@ -481,10 +481,10 @@ class TestTreasuryInsuranceClaim(unittest.TestCase):
         self.assertEqual(self._balance(block, owner_pk), 100_000 - receipt.total_fee)
         bond = self._bond(block, issuer_pk, self._bond_id)
         self.assertEqual(bond.coupon_paid_until, 5)
-        self.assertEqual(bond.missed_coupons, 0)
+        self.assertEqual(bond.defaulted_blocks, 0)
         record = self._user_record(block, issuer_pk)
         self.assertEqual(record.defaulted, 0)
-        self.assertEqual((block.statistics.total_written_off if block.statistics else 0), 0)
+        self.assertEqual((block.statistics.total_defaulted if block.statistics else 0), 0)
 
     def test_a_zero_payment_amount_fails(self):
         block = self._make_block(height=8)
@@ -501,11 +501,11 @@ class TestTreasuryInsuranceClaim(unittest.TestCase):
         self.assertEqual(self._balance(block, owner_pk), 100_000 - receipt.total_fee)
         bond = self._bond(block, issuer_pk, self._bond_id)
         self.assertEqual(bond.coupon_paid_until, 5)
-        self.assertEqual(bond.missed_coupons, 0)
+        self.assertEqual(bond.defaulted_blocks, 0)
         self.assertEqual(
             self._user_record(block, issuer_pk).defaulted, 0
         )
-        self.assertEqual((block.statistics.total_written_off if block.statistics else 0), 0)
+        self.assertEqual((block.statistics.total_defaulted if block.statistics else 0), 0)
 
 
 if __name__ == "__main__":

@@ -143,7 +143,7 @@ class TestTreasuryUnsecuredIssue(unittest.TestCase):
         self.assertEqual(bond.coupon, expected_payment(principal, self.block))
         self.assertEqual(bond.coupon_paid_until, self.block.height)
         self.assertEqual(bond.default_premium, 0)  # first-ever unsecured bond
-        self.assertEqual(bond.missed_coupons, 0)
+        self.assertEqual(bond.defaulted_blocks, 0)
         self.assertEqual(bond.holder, TREASURY_ADDRESS)
         self.assertEqual(self.block.statistics.total_issued, principal)
         self.assertEqual(self.block.statistics.total_bond_count, 1)
@@ -191,7 +191,7 @@ class TestTreasuryUnsecuredIssue(unittest.TestCase):
 
     def test_the_premium_is_the_measured_interval_fee_not_a_haircut(self):
         principal = 100
-        self.block.statistics = BlockStatistics(total_bond_count=10, total_issued=10_000, total_written_off=3_333)
+        self.block.statistics = BlockStatistics(total_bond_count=10, total_issued=10_000, total_defaulted=3_333)
 
         fee = expected_insurance_interval_fee(
             principal=principal, global_bond_count=10,
@@ -216,7 +216,7 @@ class TestTreasuryUnsecuredIssue(unittest.TestCase):
 
     def test_a_premium_at_or_above_the_principal_fails(self):
         # Every issued unit defaulted: p = 1, so I = L.
-        self.block.statistics = BlockStatistics(total_bond_count=10, total_issued=10_000, total_written_off=10_000)
+        self.block.statistics = BlockStatistics(total_bond_count=10, total_issued=10_000, total_defaulted=10_000)
 
         self._issue(principal=100, treasury_balance=0)
 

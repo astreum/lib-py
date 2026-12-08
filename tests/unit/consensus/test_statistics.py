@@ -102,7 +102,7 @@ class TestUpdated(unittest.TestCase):
 
     def test_the_bond_counters_survive_the_update(self):
         block = SimpleNamespace(
-            statistics=BlockStatistics(total_bond_count=1, total_issued=500, total_written_off=70),
+            statistics=BlockStatistics(total_bond_count=1, total_issued=500, total_defaulted=70),
             total_balance=10,
         )
         stats = (block.statistics or BlockStatistics()).updated(
@@ -112,7 +112,7 @@ class TestUpdated(unittest.TestCase):
         )
         self.assertEqual(stats.total_bond_count, 1)
         self.assertEqual(stats.total_issued, 500)
-        self.assertEqual(stats.total_written_off, 70)
+        self.assertEqual(stats.total_defaulted, 70)
 
 
 class TestValidation(unittest.TestCase):
@@ -211,9 +211,9 @@ class TestBondCounters(unittest.TestCase):
         self.assertEqual(stats.total_bond_count, 1)
         self.assertEqual(stats.total_issued, 500)
 
-    def test_with_write_off_adds_the_amount(self):
-        stats = BlockStatistics().with_write_off(70)
-        self.assertEqual(stats.total_written_off, 70)
+    def test_with_defaulted_adds_the_amount(self):
+        stats = BlockStatistics().with_defaulted(70)
+        self.assertEqual(stats.total_defaulted, 70)
 
 
 if __name__ == "__main__":
