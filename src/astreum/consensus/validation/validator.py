@@ -10,8 +10,8 @@ from astreum.expression import resolve_inner_exprs
 from astreum.storage.radix import get_all_from_radix_tree_with_blocks, put_in_radix_tree
 from astreum.consensus.constants import TREASURY_ADDRESS
 from astreum.consensus.account import create_account
-from astreum.consensus.transaction.treasury.loans import (
-    apply_treasury_loan_payments_from_stake_return,
+from astreum.consensus.transaction.treasury.bonds import (
+    apply_treasury_coupon_payments_from_stake_return,
 )
 from astreum.consensus.transaction.treasury.record import (
     USER_RECORD_SHAPE,
@@ -193,7 +193,7 @@ def current_validator(
             return
 
         record = treasury_user_records[validator_key]
-        if record.loans_root_hash == ZERO32:
+        if record.bonds_root_hash == ZERO32:
             updated_record = replace(record, balance=new_amount)
             updated_record_head = updated_record.expr().hash()
             put_in_radix_tree(stake_trie, node, validator_key, updated_record_head)
@@ -212,19 +212,19 @@ def current_validator(
             treasury_user_records[validator_key] = updated_record
         else:
             account_address = validator_key
-            if not apply_treasury_loan_payments_from_stake_return(
+            if not apply_treasury_coupon_payments_from_stake_return(
                 node=node,
                 accounts=accounts,
-                borrower=account_address,
+                issuer=account_address,
                 amount=returned_amount,
             ):
-                raise ValueError("failed applying treasury loan payment from stake return")
+                raise ValueError("failed applying treasury bond payment from stake return")
 
             updated_record = load_user_record(
                 node, treasury_account.data, account_address, contact=contact
             )
             if updated_record is None:
-                raise ValueError("validator treasury record missing after loan payment")
+                raise ValueError("validator treasury record missing after bond payment")
             stakes[validator_key] = updated_record.balance
             treasury_user_records[validator_key] = updated_record
 

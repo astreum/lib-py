@@ -153,7 +153,7 @@ class NodeConfig:
         storage_claim_fee_samples: int = DEFAULT_STORAGE_CLAIM_FEE_SAMPLES,
         storage_target_return: float = DEFAULT_STORAGE_TARGET_RETURN,
         storage_claim_poll_seconds: int = DEFAULT_STORAGE_CLAIM_POLL_SECONDS,
-        storage_loan_autopay: bool = False,
+        storage_bond_autopay: bool = False,
         fair_use_limit: int = DEFAULT_FAIR_USE_LIMIT_BYTES,
         fair_use_ratio: float = DEFAULT_FAIR_USE_RATIO,
         verification_max_stale_seconds: int = DEFAULT_VERIFICATION_MAX_STALE_SECONDS,
@@ -236,7 +236,7 @@ class NodeConfig:
         self.storage_claim_fee_samples = storage_claim_fee_samples
         self.storage_target_return = storage_target_return
         self.storage_claim_poll_seconds = storage_claim_poll_seconds
-        self.storage_loan_autopay = storage_loan_autopay
+        self.storage_bond_autopay = storage_bond_autopay
         self.fair_use_limit = fair_use_limit
         self.fair_use_ratio = fair_use_ratio
         self.verification_max_stale_seconds = verification_max_stale_seconds
@@ -718,8 +718,8 @@ def _setup_storage_claim(config: Dict) -> None:
         config.get("storage_claim_poll_seconds", DEFAULT_STORAGE_CLAIM_POLL_SECONDS),
         1,
     )
-    config["storage_loan_autopay"] = _parse_bool(
-        "storage_loan_autopay", config.get("storage_loan_autopay", False)
+    config["storage_bond_autopay"] = _parse_bool(
+        "storage_bond_autopay", config.get("storage_bond_autopay", False)
     )
 
 

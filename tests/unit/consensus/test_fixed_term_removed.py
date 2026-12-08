@@ -1,6 +1,6 @@
 """Guards that removed treasury machinery stays gone.
 
-Plan 2 replaces fixed-term annuity loans with perpetual loans. Plan C deletes
+Plan 2 replaces fixed-term annuity bonds with perpetual bonds. Plan C deletes
 the guarantee apparatus in full and removes the over-built insurance fund
 ledger: premiums are treasury income. These tests fail while any part of the
 old machinery is still reachable: the discount module, the schedule-shaped
@@ -45,7 +45,7 @@ REMOVED_RECORD_FIELDS = (
     "guaranteed",
 )
 REMOVED_HELPERS = (
-    "_loan_payment_count",
+    "_coupon_payment_count",
     "_paid_payment_count",
     "_remaining_payment_count",
     "_interest_paid_delta",
@@ -291,26 +291,26 @@ class TestGuaranteeApparatusRemoved(unittest.TestCase):
         with self.assertRaises(ValueError):
             transaction_code_from_bytes(b"\x24")
 
-    def test_the_loan_record_carries_no_guarantee_field(self):
-        from astreum.consensus.transaction.treasury.record import TreasuryLoanRecord
+    def test_the_bond_record_carries_no_guarantee_field(self):
+        from astreum.consensus.transaction.treasury.record import TreasuryBondRecord
 
         field_names = [
             field.name
-            for field in dataclasses.fields(TreasuryLoanRecord)
+            for field in dataclasses.fields(TreasuryBondRecord)
             if not field.name.startswith("_")
         ]
         self.assertNotIn("claimed_guarantees", field_names)
         self.assertEqual(
             field_names,
             [
-                "creation_block_number",
-                "loan_type",
-                "discounted_amount",
-                "payment_amount",
-                "paid_until_block",
-                "insurance_interval_fee",
-                "missed_count",
-                "owner",
+                "issue_block",
+                "bond_type",
+                "face_value",
+                "coupon",
+                "coupon_paid_until",
+                "default_premium",
+                "missed_coupons",
+                "holder",
             ],
         )
 
@@ -326,11 +326,11 @@ class TestGuaranteeApparatusRemoved(unittest.TestCase):
             field_names,
             [
                 "balance",
-                "loans_root_hash",
-                "total_interest_paid",
-                "loaned",
+                "bonds_root_hash",
+                "total_coupons_paid",
+                "issued",
                 "defaulted",
-                "loans_root_block",
+                "bonds_root_block",
             ],
             "the user record keeps no guarantee trie and no guaranteed capacity",
         )
@@ -346,7 +346,7 @@ class TestGuaranteeApparatusRemoved(unittest.TestCase):
 
 
 class TestFundApparatusRemoved(unittest.TestCase):
-    """The design owner's ruling: there is no fund. Premiums are income."""
+    """The design holder's ruling: there is no fund. Premiums are income."""
 
     def test_the_fund_module_file_is_gone(self):
         self.assertFalse(

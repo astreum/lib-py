@@ -6,12 +6,12 @@ from astreum.expression import Expr, NIL, bytes_, int_, link
 from astreum.expression.refs import stored_ref_target
 from astreum.consensus.transaction.code import TransactionCode
 from astreum.consensus.transaction.model import Transaction
-from astreum.consensus.transaction.treasury.record import LoanType
+from astreum.consensus.transaction.treasury.record import BondType
 from astreum.utils.config import DEFAULT_MAX_AUTH_KEY_BYTES
 
 RECIPIENT_SIZE = 32
 SIGNATURE_SIZE = 64
-LOAN_TRANSACTION_ID_SIZE = 32
+BOND_TRANSACTION_ID_SIZE = 32
 PROGRAM_HASH_SIZE = 32
 EXPR_LIST_ID_SIZE = 32
 
@@ -27,8 +27,8 @@ def create_transaction(
     cost_limit: int = 0,
     base_fee: int = 1,
     secret_key=None,
-    loan_transaction_id: Optional[bytes] = None,
-    loan_type: Union[int, LoanType] = LoanType.SECURED,
+    bond_transaction_id: Optional[bytes] = None,
+    bond_type: Union[int, BondType] = BondType.SECURED,
     counterparty: Optional[bytes] = None,
     new_withdrawal_window: Optional[int] = None,
     withdraw_signature: Optional[bytes] = None,
@@ -46,8 +46,8 @@ def create_transaction(
         code=code,
         amount=amount,
         recipient=recipient,
-        loan_transaction_id=loan_transaction_id,
-        loan_type=loan_type,
+        bond_transaction_id=bond_transaction_id,
+        bond_type=bond_type,
         counterparty=counterparty,
         withdraw_signature=withdraw_signature,
         withdraw_counter=withdraw_counter,
@@ -62,8 +62,8 @@ def create_transaction(
     data = _build_data_expr(
         code=code,
         data=data,
-        loan_transaction_id=loan_transaction_id,
-        loan_type=loan_type,
+        bond_transaction_id=bond_transaction_id,
+        bond_type=bond_type,
         counterparty=counterparty,
         new_withdrawal_window=new_withdrawal_window,
         withdraw_signature=withdraw_signature,
@@ -99,8 +99,8 @@ def _validate_params(
     code: TransactionCode,
     amount: int,
     recipient: Optional[bytes] = None,
-    loan_transaction_id: Optional[bytes] = None,
-    loan_type: Union[int, LoanType] = LoanType.SECURED,
+    bond_transaction_id: Optional[bytes] = None,
+    bond_type: Union[int, BondType] = BondType.SECURED,
     counterparty: Optional[bytes] = None,
     withdraw_signature: Optional[bytes] = None,
     withdraw_counter: Optional[int] = None,
@@ -148,21 +148,21 @@ def _validate_params(
             if amount <= 0:
                 raise ValueError("TREASURY_DEPOSIT requires amount > 0")
 
-        case TransactionCode.TREASURY_BORROW:
+        case TransactionCode.TREASURY_ISSUE:
             if amount <= 0:
-                raise ValueError("TREASURY_BORROW requires amount > 0")
+                raise ValueError("TREASURY_ISSUE requires amount > 0")
 
-        case TransactionCode.TREASURY_REPAY:
+        case TransactionCode.TREASURY_COUPON:
             if amount <= 0:
-                raise ValueError("TREASURY_REPAY requires amount > 0")
-            if loan_transaction_id is None or len(loan_transaction_id) != LOAN_TRANSACTION_ID_SIZE:
-                raise ValueError("TREASURY_REPAY requires loan_transaction_id (32 bytes)")
+                raise ValueError("TREASURY_COUPON requires amount > 0")
+            if bond_transaction_id is None or len(bond_transaction_id) != BOND_TRANSACTION_ID_SIZE:
+                raise ValueError("TREASURY_COUPON requires bond_transaction_id (32 bytes)")
 
-        case TransactionCode.TREASURY_CLOSE:
+        case TransactionCode.TREASURY_REDEEM:
             if amount <= 0:
-                raise ValueError("TREASURY_CLOSE requires amount > 0")
-            if loan_transaction_id is None or len(loan_transaction_id) != LOAN_TRANSACTION_ID_SIZE:
-                raise ValueError("TREASURY_CLOSE requires loan_transaction_id (32 bytes)")
+                raise ValueError("TREASURY_REDEEM requires amount > 0")
+            if bond_transaction_id is None or len(bond_transaction_id) != BOND_TRANSACTION_ID_SIZE:
+                raise ValueError("TREASURY_REDEEM requires bond_transaction_id (32 bytes)")
 
         case TransactionCode.STORAGE_CREATE:
             if expr_list_id is None or len(expr_list_id) != EXPR_LIST_ID_SIZE:
@@ -192,8 +192,8 @@ def _build_data_expr(
     *,
     code: TransactionCode,
     data: Expr,
-    loan_transaction_id: Optional[bytes] = None,
-    loan_type: Union[int, LoanType] = LoanType.SECURED,
+    bond_transaction_id: Optional[bytes] = None,
+    bond_type: Union[int, BondType] = BondType.SECURED,
     counterparty: Optional[bytes] = None,
     new_withdrawal_window: Optional[int] = None,
     withdraw_signature: Optional[bytes] = None,
@@ -224,11 +224,11 @@ def _build_data_expr(
         case TransactionCode.CHANNEL_CLOSE:
             return link(bytes_(counterparty), NIL)  # type: ignore[arg-type]
 
-        case TransactionCode.TREASURY_BORROW:
-            return link(int_(LoanType(loan_type)), NIL)
+        case TransactionCode.TREASURY_ISSUE:
+            return link(int_(BondType(bond_type)), NIL)
 
-        case TransactionCode.TREASURY_REPAY | TransactionCode.TREASURY_CLOSE:
-            return link(bytes_(loan_transaction_id), NIL)
+        case TransactionCode.TREASURY_COUPON | TransactionCode.TREASURY_REDEEM:
+            return link(bytes_(bond_transaction_id), NIL)
 
         case TransactionCode.STORAGE_CREATE:
             return link(Expr("link", head_hash=expr_list_id), NIL)

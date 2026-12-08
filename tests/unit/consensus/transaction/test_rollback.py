@@ -19,7 +19,7 @@ from astreum.consensus.transaction import apply_transaction, create_transaction
 from astreum.consensus.transaction.code import TransactionCode
 from astreum.consensus.transaction.fees import settle_fees
 from astreum.consensus.transaction.apply import make_involved_variants
-from astreum.consensus.transaction.treasury.record import LoanType, TreasuryLoanRecord
+from astreum.consensus.transaction.treasury.record import BondType, TreasuryBondRecord
 from astreum.expression import NIL
 from astreum.machine.parser import parse
 from astreum.machine.tokenizer import tokenize
@@ -33,7 +33,7 @@ from _helpers import (
     seed_sender_account,
     seed_storage_account,
     seed_treasury_account,
-    seed_user_with_loan,
+    seed_user_with_bond,
     store_tx,
 )
 
@@ -70,28 +70,28 @@ class _Base(unittest.TestCase):
 class TestRollbackAfterHandler(_Base):
     """A handler writes. A late check then fails. The writes do not stay."""
 
-    def _repay(self, balance, sender_pk=None, sender_key=None):
-        """Apply a repay of a loan owned by a third party."""
+    def _pay_coupon(self, balance, sender_pk=None, sender_key=None):
+        """Apply a coupon payment on a bond owned by a third party."""
         block = self._block()
-        owner = self.owner
-        block.accounts.set_account(owner, create_account(balance=0))
+        holder = self.holder
+        block.accounts.set_account(holder, create_account(balance=0))
         block.accounts.set_account(sender_pk, create_account(balance=balance))
-        loan_tx_id = os.urandom(32)
-        # TODO(Plan 2 Task 3): tune this fixture to the perpetual repay rules.
-        loan = TreasuryLoanRecord(
-            creation_block_number=0, loan_type=LoanType.SECURED,
-            discounted_amount=400, payment_amount=100, paid_until_block=2,
-            owner=owner,
+        bond_tx_id = os.urandom(32)
+        # TODO(Plan 2 Task 3): tune this fixture to the perpetual coupon rules.
+        bond = TreasuryBondRecord(
+            issue_block=0, bond_type=BondType.SECURED,
+            face_value=400, coupon=100, coupon_paid_until=2,
+            holder=holder,
         )
         treasury = seed_treasury_account(self.node, block, treasury_balance=100_000)
-        seed_user_with_loan(
+        seed_user_with_bond(
             self.node, treasury, sender=sender_pk, user_balance=10_000,
-            loan_tx_id=loan_tx_id, loan=loan,
+            bond_tx_id=bond_tx_id, bond=bond,
         )
         tx = create_transaction(
             chain_id=1, counter=0, sender=sender_pk, recipient=TREASURY_ADDRESS,
-            amount=100, code=TransactionCode.TREASURY_REPAY,
-            loan_transaction_id=loan_tx_id, secret_key=sender_key,
+            amount=100, code=TransactionCode.TREASURY_COUPON,
+            bond_transaction_id=bond_tx_id, secret_key=sender_key,
         )
         tx_hash = store_tx(self.node, tx)
         apply_transaction(self.node, block, tx_hash)
@@ -100,40 +100,40 @@ class TestRollbackAfterHandler(_Base):
 
     def setUp(self):
         super().setUp()
-        self.owner = os.urandom(32)
+        self.holder = os.urandom(32)
         self.sender_pk, self.sender_key = seed_sender_account(
             self._block(), balance=1
         )
 
     def test_late_failure_rolls_back_handler(self):
-        block, _, receipt = self._repay(
+        block, _, receipt = self._pay_coupon(
             10_000_000, self.sender_pk, self.sender_key
         )
         self.assertEqual(receipt.status, STATUS_SUCCESS)
-        self.assertGreater(self._balance(block, self.owner), 0)
+        self.assertGreater(self._balance(block, self.holder), 0)
         needed = receipt.total_fee + 100
 
-        block, tx_hash, receipt = self._repay(
+        block, tx_hash, receipt = self._pay_coupon(
             needed - 1, self.sender_pk, self.sender_key
         )
         self.assertEqual(receipt.status, STATUS_FAILED)
-        self.assertEqual(self._balance(block, self.owner), 0)
+        self.assertEqual(self._balance(block, self.holder), 0)
         self.assertEqual(self._balance(block, TREASURY_ADDRESS), 100_000)
         self.assertEqual(
             self._balance(block, self.sender_pk), needed - 1 - receipt.total_fee
         )
         self.assertEqual(block.involved_accounts, set())
         self.assertNotIn(
-            make_involved_variants(tx_hash, self.owner)[1], self.inserted
+            make_involved_variants(tx_hash, self.holder)[1], self.inserted
         )
 
     def test_failed_tx_keeps_search_elements(self):
-        block, tx_hash, receipt = self._repay(
+        block, tx_hash, receipt = self._pay_coupon(
             10_000_000, self.sender_pk, self.sender_key
         )
         needed = receipt.total_fee + 100
         self.inserted.clear()
-        block, tx_hash, receipt = self._repay(
+        block, tx_hash, receipt = self._pay_coupon(
             needed - 1, self.sender_pk, self.sender_key
         )
         self.assertEqual(receipt.status, STATUS_FAILED)

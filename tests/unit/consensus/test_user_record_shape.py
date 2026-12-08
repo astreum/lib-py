@@ -24,7 +24,7 @@ from astreum.expression.shape import parse_shape, walk_shape  # noqa: E402
 from tests.unit.storage.test_contact import _put, _store_node  # noqa: E402
 
 BLOCK = b"\x0b" * 32
-LOANS = b"\x11" * 32
+BONDS = b"\x11" * 32
 
 
 class TestUserRecordShape(unittest.TestCase):
@@ -38,8 +38,8 @@ class TestUserRecordShape(unittest.TestCase):
         exprs, missing = walk_shape(
             parse_shape(USER_RECORD_SHAPE), record_expr.hash(), source.hot_storage.get
         )
-        # The root of the loans trie is only a hash here, so it is not held.
-        self.assertLessEqual(set(missing), {LOANS})
+        # The root of the bonds trie is only a hash here, so it is not held.
+        self.assertLessEqual(set(missing), {BONDS})
         store = _store_node()
         store.is_connected = False
         for expr in exprs:
@@ -51,20 +51,20 @@ class TestUserRecordShape(unittest.TestCase):
         self.assertEqual(len(USER_RECORD_SHAPE), 25)
 
     def test_a_full_record_reads_from_the_exprs_alone(self):
-        for loans_block in (None, BLOCK):
-            with self.subTest(loans_block=loans_block):
+        for bonds_block in (None, BLOCK):
+            with self.subTest(bonds_block=bonds_block):
                 record = TreasuryUserRecord(
                     balance=1_000_000,
-                    loans_root_hash=LOANS,
-                    total_interest_paid=12,
-                    loaned=3,
+                    bonds_root_hash=BONDS,
+                    total_coupons_paid=12,
+                    issued=3,
                     defaulted=4,
-                    loans_root_block=loans_block,
+                    bonds_root_block=bonds_block,
                 )
                 store = self._reader_store(record.to_expr())
                 got = TreasuryUserRecord.from_storage(store, record.to_expr().hash())
                 self.assertEqual(got, record)
-                self.assertEqual(got.loans_root_block, loans_block)
+                self.assertEqual(got.bonds_root_block, bonds_block)
 
     def test_a_record_with_empty_roots_reads_from_the_exprs_alone(self):
         record = TreasuryUserRecord(balance=42)

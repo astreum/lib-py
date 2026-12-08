@@ -6,7 +6,7 @@ from typing import Any
 
 from astreum.storage.radix import RadixTree, get_radix_node_expr
 from astreum.expression import Expr
-from astreum.consensus.transaction.treasury.record import TreasuryLoanRecord
+from astreum.consensus.transaction.treasury.record import TreasuryBondRecord
 from astreum.expression.helpers import get_expr_builtin_tag
 
 
@@ -102,35 +102,35 @@ def _trie_exprs(trie: RadixTree) -> list:
     return emitted
 
 
-def insurance_interval_fee(
+def default_premium(
     *,
     principal: int,
-    loaned: int,
+    issued: int,
     defaulted: int,
     block: object,
 ) -> int | None:
     """Return the measured per-interval insurance premium for *principal*.
 
-    One estimator prices every insured loan. The smoothed rate ``p`` blends
-    the borrower's own history with the all-time global counters:
+    One estimator prices every insured bond. The smoothed rate ``p`` blends
+    the issuer's own history with the all-time global counters:
 
-    ``p = (defaulted * gc + gd) / (loaned * gc + gl)``
+    ``p = (defaulted * gc + gd) / (issued * gc + gl)``
 
     and the premium is ``ceil(principal * p)``. The all-time counters live
-    in the block statistics: ``total_loan_count`` (``gc``),
-    ``total_written_off`` (``gd``), and ``total_loaned`` (``gl``).
+    in the block statistics: ``total_bond_count`` (``gc``),
+    ``total_written_off`` (``gd``), and ``total_issued`` (``gl``).
 
     Args:
-        principal: The insured principal, ``L`` for a borrow or the
+        principal: The insured principal, ``L`` for an issue or the
             claim-cost principal (the financed fee plus the prepaid
             service).
-        loaned: The borrower's own cumulative unsecured principal.
-        defaulted: The borrower's own cumulative write-off.
+        issued: The issuer's own cumulative unsecured principal.
+        defaulted: The issuer's own cumulative write-off.
         block: The block whose global counters are read.
 
     Returns:
         The premium, or `None` when a counter is positive but the blend's
-        denominator is not. With no global loans the premium is `0`.
+        denominator is not. With no global bonds the premium is `0`.
 
     Raises:
         ValueError: If the block has no statistics.
@@ -138,56 +138,56 @@ def insurance_interval_fee(
     stats = block.statistics
     if stats is None:
         raise ValueError("block statistics are required for the premium")
-    gc = stats.total_loan_count
+    gc = stats.total_bond_count
     gd = stats.total_written_off
-    gl = stats.total_loaned
+    gl = stats.total_issued
     if gc <= 0:
         return 0
-    denominator = loaned * gc + gl
+    denominator = issued * gc + gl
     if denominator <= 0:
         return None
     numerator = principal * (defaulted * gc + gd)
     return (numerator + denominator - 1) // denominator
 
 
-def buyout_price(
-    payment_amount: int,
+def bond_price(
+    coupon: int,
     rate: Fraction,
 ) -> int | None:
-    """Price a perpetual loan at the settlement rate.
+    """Price a perpetual bond at the discount rate.
 
-    The formula is ``ceil(payment_amount / r)`` with ``r`` the exact
-    settlement-rate fraction from ``calculate_rate_fraction``.
+    The formula is ``ceil(coupon / r)`` with ``r`` the exact
+    discount-rate fraction from ``calculate_rate_fraction``.
 
     Args:
-        payment_amount: The loan's per-block payment.
-        rate: The settlement rate ``r`` of the buying block.
+        coupon: The bond's coupon per block.
+        rate: The discount rate ``r`` of the buying block.
 
     Returns:
-        The buyout price, or ``None`` when the payment or the rate is not
+        The bond price, or ``None`` when the coupon or the rate is not
         positive.
     """
-    if payment_amount <= 0 or rate <= 0:
+    if coupon <= 0 or rate <= 0:
         return None
-    return (payment_amount * rate.denominator + rate.numerator - 1) // rate.numerator
+    return (coupon * rate.denominator + rate.numerator - 1) // rate.numerator
 
 
-def _overdue_blocks(*, loan: TreasuryLoanRecord, current_height: int) -> int:
+def _overdue_blocks(*, bond: TreasuryBondRecord, current_height: int) -> int:
     """Return the number of unpaid blocks after the settled pointer.
 
-    Convention: ``paid_until_block`` is the last block whose payment is
+    Convention: ``coupon_paid_until`` is the last block whose payment is
     settled. Every block after it is due, so at
-    ``paid_until_block == current_height`` the loan is exactly current
-    (zero overdue), and at ``paid_until_block == current_height - 1`` it
+    ``coupon_paid_until == current_height`` the bond is exactly current
+    (zero overdue), and at ``coupon_paid_until == current_height - 1`` it
     has one block of arrears. A prepaid pointer (greater than
     ``current_height``) has no arrears. This is the plan's
-    ``max(0, current_height - paid_until_block)``.
+    ``max(0, current_height - coupon_paid_until)``.
 
     Args:
-        loan: The open loan record.
+        bond: The open bond record.
         current_height: The block height the transaction runs in.
 
     Returns:
         The count of overdue blocks, never negative.
     """
-    return max(0, current_height - loan.paid_until_block)
+    return max(0, current_height - bond.coupon_paid_until)

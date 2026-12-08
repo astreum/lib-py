@@ -50,7 +50,7 @@ class TestTreasuryDeposit(unittest.TestCase):
     def test_deposit_increases_stake_and_treasury_balance(self):
         sender_pk, sender_key = seed_sender_account(self.block, balance=1_000_000)
         record = TreasuryUserRecord(
-            balance=1_000, loans_root_hash=ZERO32, total_interest_paid=0,
+            balance=1_000, bonds_root_hash=ZERO32, total_coupons_paid=0,
         )
         seed_treasury_account(
             self.node, self.block,
@@ -81,7 +81,7 @@ class TestTreasuryDeposit(unittest.TestCase):
     def test_recipient_not_treasury_does_not_credit_record(self):
         sender_pk, sender_key = seed_sender_account(self.block, balance=1_000_000)
         record = TreasuryUserRecord(
-            balance=1_000, loans_root_hash=ZERO32, total_interest_paid=0,
+            balance=1_000, bonds_root_hash=ZERO32, total_coupons_paid=0,
         )
         seed_treasury_account(
             self.node, self.block,
@@ -128,7 +128,7 @@ class TestTreasuryDeposit(unittest.TestCase):
     def test_insufficient_balance_fails(self):
         sender_pk, sender_key = seed_sender_account(self.block, balance=1)
         record = TreasuryUserRecord(
-            balance=1_000, loans_root_hash=ZERO32, total_interest_paid=0,
+            balance=1_000, bonds_root_hash=ZERO32, total_coupons_paid=0,
         )
         seed_treasury_account(
             self.node, self.block,

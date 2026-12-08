@@ -138,7 +138,7 @@ def setup_storage(node: Any, config: NodeConfig) -> None:
     node.storage_claim_poll_seconds = config.storage_claim_poll_seconds
     node.storage_profit_records = {}
     node.storage_profitability = None
-    node.storage_loan_book = None
+    node.storage_bond_book = None
     node.storage_claim_gap = None
     node.storage_claim_gap_count = 0
     node.storage_outstanding_counters = []

@@ -19,13 +19,13 @@ from astreum.consensus.constants import (
     STORAGE_ADDRESS,
     TREASURY_ADDRESS,
 )
-from astreum.consensus.transaction.treasury.loans import load_user_loans
-from astreum.consensus.transaction.treasury.record import LoanType, load_user_record
+from astreum.consensus.transaction.treasury.bonds import load_user_bonds
+from astreum.consensus.transaction.treasury.record import BondType, load_user_record
 from astreum.consensus.transaction.treasury.utils import (
-    buyout_price,
-    insurance_interval_fee,
+    bond_price,
+    default_premium,
 )
-from astreum.consensus.transaction.apply import _claim_loan_terms
+from astreum.consensus.transaction.apply import _claim_bond_terms
 from astreum.consensus.transaction import create_transaction
 from astreum.consensus.transaction.code import TransactionCode
 from astreum.consensus.transaction.storage.model import StorageRecord, storage_record_from_storage
@@ -75,7 +75,7 @@ from astreum.storage.workers.claim_schedule import (
     r_you_per_block,
 )
 from astreum.storage.workers.profitability import (
-    build_loan_book,
+    build_bond_book,
     profitability_snapshot,
     update_blocks_per_day,
 )
@@ -271,8 +271,8 @@ COUNTER_RESERVATION_BLOCKS = 64
 def _reserve_counter(node: Node, height: int) -> int:
     """Take the next unused transaction counter for this account.
 
-    Repays and claims share one key. A counter stays reserved until the
-    chain counter passes it, so a repay sent earlier in the same or a later
+    Coupons and claims share one key. A counter stays reserved until the
+    chain counter passes it, so a coupon payment sent earlier in the same or a later
     pass cannot collide with the claim that follows.
 
     Args:
@@ -379,7 +379,7 @@ FIRST_PREPAY_FEE_SHARE = Fraction(1, 2)
 def _first_prepay_blocks(claim_fee: int, rate: Fraction) -> int:
     """Return the half-fee prepayment depth for the first financed claim.
 
-    Before the first claim gap is measured, the first loan prepays half
+    Before the first claim gap is measured, the first bond prepays half
     the claim's storage fee. The depth is the largest whole block count
     whose prepaid service is at most that share of the fee, below the
     chain's convergence wall. The continuous solution is
@@ -389,7 +389,7 @@ def _first_prepay_blocks(claim_fee: int, rate: Fraction) -> int:
 
     Args:
         claim_fee: The claim's storage fee ``C``.
-        rate: The block's settlement rate.
+        rate: The block's discount rate.
 
     Returns:
         The non-negative prepayment in blocks.
@@ -412,7 +412,7 @@ def _first_prepay_blocks(claim_fee: int, rate: Fraction) -> int:
     wall = rate.denominator // (2 * rate.numerator) - 1
     blocks = min(max(0, blocks), max(0, wall))
     while blocks > 0:
-        terms = _claim_loan_terms(
+        terms = _claim_bond_terms(
             financed_total=claim_fee,
             rate=rate,
             prepay_blocks=blocks,
@@ -479,17 +479,17 @@ def _expected_life_blocks(node: Node) -> int | None:
     return held // losses
 
 
-def _loan_premium(node: Node, block, principal: int) -> int:
-    """Return the per-block insurance premium for a would-be claim loan.
+def _default_premium(node: Node, block, principal: int) -> int:
+    """Return the per-block insurance premium for a would-be claim bond.
 
-    A failed read prices the premium at zero. The payment and the close
+    A failed read prices the premium at zero. The coupon and the redemption
     price dominate the comparison, so a missing premium does not hide the
     larger cost.
 
     Args:
         node: A Node instance with the storage account.
         block: The block whose statistics and treasury record price it.
-        principal: The loan principal.
+        principal: The bond principal.
 
     Returns:
         The per-block premium, or 0 when it cannot be measured.
@@ -504,11 +504,11 @@ def _loan_premium(node: Node, block, principal: int) -> int:
             validator_account_address(node.storage_public_key_bytes),
             contact=block.contact,
         )
-        loaned = record.loaned if record is not None else 0
+        issued = record.issued if record is not None else 0
         defaulted = record.defaulted if record is not None else 0
-        fee = insurance_interval_fee(
+        fee = default_premium(
             principal=principal,
-            loaned=loaned,
+            issued=issued,
             defaulted=defaulted,
             block=block,
         )
@@ -600,31 +600,31 @@ def estimate_rate(
     return result
 
 
-def _loan_is_cheaper(node: Node, block, claim_fee: int) -> bool:
-    """Return True when the expected loan costs less than cash.
+def _bond_is_cheaper(node: Node, block, claim_fee: int) -> bool:
+    """Return True when the expected bond costs less than cash.
 
-    Cash costs ``claim_fee`` once. The loan costs
-    ``payment_per_block + premium`` for every block of the measured lane
-    life, then the close price at the estimated rate:
+    Cash costs ``claim_fee`` once. The bond costs
+    ``coupon_per_block + premium`` for every block of the measured lane
+    life, then the redemption price at the estimated rate:
 
-    ``(payment + premium) * expected_life + close_price < claim_fee``
+    ``(payment + premium) * expected_life + redemption_price < claim_fee``
 
-    A loan whose pre-ceil per-block repayment ``principal * rate`` is not
+    A bond whose pre-ceil per-block coupon_payment ``principal * rate`` is not
     more than one pays the one-unit floor. Its price is then a multiple of
-    the principal, so the loan is not taken.
+    the principal, so the bond is not taken.
 
     The estimated rate is the rate projected by the recent trend over the
-    measured life. With a flat rate the close price is about the principal,
-    so the loan is not cheaper. The chain never projects the rate; the
+    measured life. With a flat rate the redemption price is about the principal,
+    so the bond is not cheaper. The chain never projects the rate; the
     projection is the slope of blocks that already exist.
 
     Args:
         node: A Node instance with the measured life.
-        block: The block whose rate prices the loan and the close.
+        block: The block whose rate prices the bond and the redemption.
         claim_fee: The batch's storage fee, the cash cost.
 
     Returns:
-        True when the expected loan costs less than cash.
+        True when the expected bond costs less than cash.
     """
     expected_life = _expected_life_blocks(node)
     if expected_life is None or expected_life <= 0:
@@ -642,7 +642,7 @@ def _loan_is_cheaper(node: Node, block, claim_fee: int) -> bool:
     if projected_rate <= 0:
         return False
     prepay_blocks = _prepay_blocks(node, block, claim_fee)
-    terms = _claim_loan_terms(
+    terms = _claim_bond_terms(
         financed_total=claim_fee,
         rate=rate,
         prepay_blocks=prepay_blocks,
@@ -653,20 +653,20 @@ def _loan_is_cheaper(node: Node, block, claim_fee: int) -> bool:
     principal, payment = terms
     if payment <= 1:
         return False
-    close_price = buyout_price(payment, projected_rate)
-    if close_price is None:
+    redemption_price = bond_price(payment, projected_rate)
+    if redemption_price is None:
         return False
-    premium = _loan_premium(node, block, principal)
-    return (payment + premium) * expected_life + close_price < claim_fee
+    premium = _default_premium(node, block, principal)
+    return (payment + premium) * expected_life + redemption_price < claim_fee
 
 
-def _repay_tx(node: Node, loan_id: bytes, amount: int, counter: int):
-    """Build and sign one TREASURY_REPAY transaction.
+def _coupon_tx(node: Node, bond_id: bytes, amount: int, counter: int):
+    """Build and sign one TREASURY_COUPON transaction.
 
     Args:
         node: A Node instance with the signing key and chain ID.
-        loan_id: The 32-byte key of the loan to repay.
-        amount: The repayment, a whole number of ``payment_amount``.
+        bond_id: The 32-byte key of the bond to pay the coupon on.
+        amount: The coupon_payment, a whole number of ``coupon``.
         counter: The transaction counter.
 
     Returns:
@@ -677,20 +677,20 @@ def _repay_tx(node: Node, loan_id: bytes, amount: int, counter: int):
         sender=validator_account_address(node.storage_public_key_bytes),
         counter=counter,
         recipient=TREASURY_ADDRESS,
-        code=TransactionCode.TREASURY_REPAY,
+        code=TransactionCode.TREASURY_COUPON,
         amount=amount,
         base_fee=node.storage_claim_bid,
-        loan_transaction_id=loan_id,
+        bond_transaction_id=bond_id,
         secret_key=node.storage_secret_key,
     )
 
 
-def _repay_cost(node: Node, tx) -> int:
-    """Return what one repay transaction costs to send.
+def _coupon_tx_cost(node: Node, tx) -> int:
+    """Return what one coupon payment transaction costs to send.
 
     Args:
         node: A Node instance carrying the bid.
-        tx: The signed repay transaction.
+        tx: The signed coupon payment transaction.
 
     Returns:
         The bid, the transaction storage fee and the receipt fee.
@@ -702,8 +702,8 @@ def _repay_cost(node: Node, tx) -> int:
     )
 
 
-def _repay_blocks(cost: int, service: int) -> int:
-    """Return the blocks a repay must buy to cover its own transaction cost.
+def _coupon_blocks(cost: int, service: int) -> int:
+    """Return the blocks a coupon payment must buy to cover its own transaction cost.
 
     Args:
         cost: The transaction cost.
@@ -717,31 +717,31 @@ def _repay_blocks(cost: int, service: int) -> int:
     return (cost + service - 1) // service
 
 
-def _send_repays(
+def _send_coupons(
     node: Node,
     head,
-    loans: list,
+    bonds: list,
     balance: int,
     book: dict,
 ) -> int:
-    """Send one repay per open loan when autopay is on and the runway is low.
+    """Send one coupon payment per open bond when autopay is on and the runway is low.
 
-    A repay is sent only when the worst runway is below half the target.
-    Loans are repaid most overdue first, each up to the target, in whole
-    ``payment_amount`` units. The total spend, including the premium, is
+    A coupon payment is sent only when the worst runway is below half the target.
+    Bonds are repaid most overdue first, each up to the target, in whole
+    ``coupon`` units. The total spend, including the premium, is
     capped by the balance.
 
     Args:
         node: A Node instance with the settings and signing key.
         head: The latest block. Its height prices the runway.
-        loans: ``(loan_id, TreasuryLoanRecord)`` pairs for the account.
+        bonds: ``(bond_id, TreasuryBondRecord)`` pairs for the account.
         balance: The storage account's balance, measured on chain.
-        book: The loan book built for this pass.
+        book: The bond book built for this pass.
 
     Returns:
-        The number of repays sent.
+        The number of coupons sent.
     """
-    if not getattr(node.config, "storage_loan_autopay", False):
+    if not getattr(node.config, "storage_bond_autopay", False):
         return 0
     _prune_counters(node, head)
     chain = _chain_counter(node)
@@ -754,37 +754,37 @@ def _send_repays(
     worst = book.get("worst_runway")
     if target is None or worst is None or worst * 2 >= target:
         return 0
-    open_loans = sorted(
+    open_bonds = sorted(
         (
-            (loan_id, loan)
-            for loan_id, loan in loans
-            if loan.loan_type == LoanType.CLAIM_COST
-            and loan.paid_until_block > 0
+            (bond_id, bond)
+            for bond_id, bond in bonds
+            if bond.bond_type == BondType.CLAIM_COST
+            and bond.coupon_paid_until > 0
         ),
-        key=lambda item: item[1].paid_until_block,
+        key=lambda item: item[1].coupon_paid_until,
     )
     from astreum.consensus.transaction.send import send_transaction
 
     remaining = balance
     sent = 0
-    for loan_id, loan in open_loans:
-        payment = loan.payment_amount
-        premium = loan.insurance_interval_fee or 0
+    for bond_id, bond in open_bonds:
+        payment = bond.coupon
+        premium = bond.default_premium or 0
         service = payment + premium
         if payment <= 0 or service <= 0:
             continue
-        runway = loan.paid_until_block - head.height
+        runway = bond.coupon_paid_until - head.height
         if runway >= target:
             continue
-        cost = _repay_cost(node, _repay_tx(node, loan_id, payment, 0))
-        minimum = _repay_blocks(cost, service)
+        cost = _coupon_tx_cost(node, _coupon_tx(node, bond_id, payment, 0))
+        minimum = _coupon_blocks(cost, service)
         blocks = max(minimum, target - runway, 1)
         blocks = min(blocks, max(0, remaining - cost) // service)
         if blocks <= 0 or blocks < minimum:
             node.logger.info(
-                "Claim worker: cannot fund a worthwhile repay for loan %s "
+                "Claim worker: cannot fund a worthwhile coupon payment for bond %s "
                 "(balance %d, minimum %d blocks)",
-                loan_id.hex(),
+                bond_id.hex(),
                 remaining,
                 minimum,
             )
@@ -792,30 +792,30 @@ def _send_repays(
         amount = blocks * payment
         counter = _reserve_counter(node, head.height)
         try:
-            send_transaction(node, _repay_tx(node, loan_id, amount, counter))
+            send_transaction(node, _coupon_tx(node, bond_id, amount, counter))
         except Exception as exc:
             _release_counter(node, counter)
-            node.logger.exception("Claim worker: repay failed: %s", exc)
+            node.logger.exception("Claim worker: coupon payment failed: %s", exc)
             continue
         remaining -= cost + blocks * service
         sent += 1
         node.logger.info(
-            "Claim worker: repaid %d block(s) of loan %s (amount %d, runway %d)",
+            "Claim worker: repaid %d block(s) of bond %s (amount %d, runway %d)",
             blocks,
-            loan_id.hex(),
+            bond_id.hex(),
             amount,
             runway,
         )
     return sent
 
 
-def _close_tx(node: Node, loan_id: bytes, amount: int, counter: int):
-    """Build and sign one TREASURY_CLOSE transaction.
+def _redeem_tx(node: Node, bond_id: bytes, amount: int, counter: int):
+    """Build and sign one TREASURY_REDEEM transaction.
 
     Args:
         node: A Node instance with the signing key and chain ID.
-        loan_id: The 32-byte key of the loan to close.
-        amount: The close price to transfer; the handler refunds any excess.
+        bond_id: The 32-byte key of the bond to redeem.
+        amount: The redemption price to transfer; the handler refunds any excess.
         counter: The transaction counter.
 
     Returns:
@@ -826,20 +826,20 @@ def _close_tx(node: Node, loan_id: bytes, amount: int, counter: int):
         sender=validator_account_address(node.storage_public_key_bytes),
         counter=counter,
         recipient=TREASURY_ADDRESS,
-        code=TransactionCode.TREASURY_CLOSE,
+        code=TransactionCode.TREASURY_REDEEM,
         amount=amount,
         base_fee=node.storage_claim_bid,
-        loan_transaction_id=loan_id,
+        bond_transaction_id=bond_id,
         secret_key=node.storage_secret_key,
     )
 
 
-def _close_cost(node: Node, tx) -> int:
-    """Return what one close transaction costs to send.
+def _redeem_tx_cost(node: Node, tx) -> int:
+    """Return what one redemption transaction costs to send.
 
     Args:
         node: A Node instance carrying the bid.
-        tx: The signed close transaction.
+        tx: The signed redemption transaction.
 
     Returns:
         The bid, the transaction storage fee and the receipt fee.
@@ -851,26 +851,26 @@ def _close_cost(node: Node, tx) -> int:
     )
 
 
-def _send_closes(node: Node, head, balance: int, book: dict) -> int:
-    """Close the loan whose expected service most exceeds its close price.
+def _send_redeems(node: Node, head, balance: int, book: dict) -> int:
+    """Redeem the bond whose expected service most exceeds its redemption price.
 
-    A close is sent only when autopay is on, the loan book marked the loan
-    for closing, and the balance covers the price and the transaction cost.
-    One close goes out per pass; the next pass reloads the book, so a close
-    that the chain rejects costs one transaction and is retried with the new
-    price.
+    A redemption is sent only when autopay is on, the bond book marked the bond
+    for redemption, and the balance covers the price and the transaction cost.
+    One redemption goes out per pass; the next pass reloads the book, so a
+    redemption that the chain rejects costs one transaction and is retried
+    with the new price.
 
     Args:
         node: A Node instance with the settings and signing key.
-        head: The latest block. Its height prices the close.
+        head: The latest block. Its height prices the redemption.
         balance: The storage account's balance, measured on chain.
-        book: The loan book built for this pass.
+        book: The bond book built for this pass.
 
     Returns:
-        The amount spent on the close, including the transaction cost, or 0
-        when no close was sent.
+        The amount spent on the redemption, including the transaction cost, or 0
+        when no redemption was sent.
     """
-    if not getattr(node.config, "storage_loan_autopay", False):
+    if not getattr(node.config, "storage_bond_autopay", False):
         return 0
     _prune_counters(node, head)
     chain = _chain_counter(node)
@@ -882,21 +882,21 @@ def _send_closes(node: Node, head, balance: int, book: dict) -> int:
     rows = [
         row
         for row in book.get("rows", ())
-        if row.get("close") and row.get("close_price")
+        if row.get("redeem") and row.get("redemption_price")
     ]
     if not rows:
         return 0
-    rows.sort(key=lambda row: row.get("close_break_even") or 0)
+    rows.sort(key=lambda row: row.get("redemption_break_even") or 0)
     from astreum.consensus.transaction.send import send_transaction
 
     for row in rows:
-        price = row["close_price"]
-        cost = _close_cost(node, _close_tx(node, row["loan_id"], price, 0))
+        price = row["redemption_price"]
+        cost = _redeem_tx_cost(node, _redeem_tx(node, row["bond_id"], price, 0))
         if price + cost > balance:
             node.logger.info(
-                "Claim worker: cannot fund close for loan %s "
+                "Claim worker: cannot fund redemption for bond %s "
                 "(balance %d, price %d, cost %d)",
-                row["loan_id"].hex(),
+                row["bond_id"].hex(),
                 balance,
                 price,
                 cost,
@@ -905,15 +905,15 @@ def _send_closes(node: Node, head, balance: int, book: dict) -> int:
         counter = _reserve_counter(node, head.height)
         try:
             send_transaction(
-                node, _close_tx(node, row["loan_id"], price, counter)
+                node, _redeem_tx(node, row["bond_id"], price, counter)
             )
         except Exception as exc:
             _release_counter(node, counter)
-            node.logger.exception("Claim worker: close failed: %s", exc)
+            node.logger.exception("Claim worker: redemption failed: %s", exc)
             continue
         node.logger.info(
-            "Claim worker: closed loan %s (price %d)",
-            row["loan_id"].hex(),
+            "Claim worker: redeemed bond %s (price %d)",
+            row["bond_id"].hex(),
             price,
         )
         return price + cost
@@ -1063,15 +1063,15 @@ def _send_batch(
     The batch goes out only when its summed payout exceeds the bid, the
     transaction storage fee and the receipt storage fee. The per-lane gate
     in ``_claim_step`` already dropped lanes whose payout cannot service their
-    loan. The send height, and the counter when ``counter`` is None, come
+    bond. The send height, and the counter when ``counter`` is None, come
     from ``node.latest_block`` at the send, not from ``head``, because the
     PoW can take many blocks.
 
-    Cash is cheaper than a loan at one rate, so the batch pays its fee in
+    Cash is cheaper than a bond at one rate, so the batch pays its fee in
     cash when the account balance covers it. When the balance is short, the
-    whole batch finances its fee as one loan and prepays the measured
+    whole batch finances its fee as one bond and prepays the measured
     runway. The mode is one batch decision because a transaction has one
-    loan.
+    bond.
 
     Args:
         node: A Node instance for sending transactions.
@@ -1107,7 +1107,7 @@ def _send_batch(
         cash_share = storage_fee(tx_bytes) + storage_fee(_RECEIPT_OVERHEAD_BYTES)
         financed = balance < cash_share
         reason = "balance"
-        if not financed and _loan_is_cheaper(node, sent, cash_share):
+        if not financed and _bond_is_cheaper(node, sent, cash_share):
             financed = True
             reason = "expected rate"
         if financed:
@@ -1319,7 +1319,7 @@ def _claim_step(
             queue_push(queue, storage_id, due)
         elif record.new_size <= service:
             node.logger.debug(
-                "Claim worker: %s payout %d does not cover loan service %d; waiting",
+                "Claim worker: %s payout %d does not cover bond service %d; waiting",
                 storage_id.hex(),
                 record.new_size,
                 service,
@@ -1386,7 +1386,7 @@ def claim_storage(node: Node) -> None:
     tree_head = None
     storage_tree = None
     balance = 0
-    loans: list = []
+    bonds: list = []
     last_head_time: float | None = None
 
     while not stop.is_set():
@@ -1426,16 +1426,16 @@ def claim_storage(node: Node) -> None:
                 try:
                     treasury = head.accounts.get_account(TREASURY_ADDRESS, node)
                     if treasury is not None:
-                        loans = load_user_loans(
+                        bonds = load_user_bonds(
                             node=node,
                             treasury_account=treasury,
-                            borrower=validator_account_address(
+                            issuer=validator_account_address(
                                 node.storage_public_key_bytes
                             ),
                         )
                 except Exception:
                     node.logger.debug(
-                        "Claim worker: loan book read failed", exc_info=True
+                        "Claim worker: bond book read failed", exc_info=True
                     )
                 try:
                     own = head.accounts.get_account(
@@ -1520,14 +1520,14 @@ def claim_storage(node: Node) -> None:
                 except Exception:
                     pass
                 rate = calculate_rate_fraction(head)
-                book = build_loan_book(
-                    loans=loans,
+                book = build_bond_book(
+                    bonds=bonds,
                     head=head,
                     rate=rate,
                     losses=losses,
                     target_runway=_target_runway(node),
                 )
-                node.storage_loan_book = book
+                node.storage_bond_book = book
                 publish_fair = fair_interval(head)
                 if publish_fair is not None:
                     publish_fair = max(1, publish_fair)
@@ -1545,7 +1545,7 @@ def claim_storage(node: Node) -> None:
                     records=node.storage_profit_records,
                     ranks=ranks,
                     losses=losses,
-                    loans=loans,
+                    bonds=bonds,
                     balance=balance,
                     head=head,
                     rate=rate,
@@ -1556,15 +1556,15 @@ def claim_storage(node: Node) -> None:
                     proofs_budget=pow_budget(
                         node.storage_claim_hash_rate, publish_fair, max(1, len(held))
                     ),
-                    loan_book=book,
+                    bond_book=book,
                 )
             except Exception:
                 node.logger.debug(
                     "Claim worker: profitability snapshot failed", exc_info=True
                 )
             else:
-                spent = _send_closes(node, head, balance, book)
-                _send_repays(node, head, loans, max(0, balance - spent), book)
+                spent = _send_redeems(node, head, balance, book)
+                _send_coupons(node, head, bonds, max(0, balance - spent), book)
 
             if fair is not None and need(len(held), fair) > capacity_min(capacity, head.height, fair):
                 try:

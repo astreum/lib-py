@@ -100,9 +100,9 @@ class TestUpdated(unittest.TestCase):
         self.assertEqual(stats.weighted_fees, (8 * 10) // 14 + 2)
         self.assertEqual(stats.weighted_balance, (20 * 10) // 14 + 6)
 
-    def test_the_loan_counters_survive_the_update(self):
+    def test_the_bond_counters_survive_the_update(self):
         block = SimpleNamespace(
-            statistics=BlockStatistics(total_loan_count=1, total_loaned=500, total_written_off=70),
+            statistics=BlockStatistics(total_bond_count=1, total_issued=500, total_written_off=70),
             total_balance=10,
         )
         stats = (block.statistics or BlockStatistics()).updated(
@@ -110,8 +110,8 @@ class TestUpdated(unittest.TestCase):
             fee_income=0,
             claims=0,
         )
-        self.assertEqual(stats.total_loan_count, 1)
-        self.assertEqual(stats.total_loaned, 500)
+        self.assertEqual(stats.total_bond_count, 1)
+        self.assertEqual(stats.total_issued, 500)
         self.assertEqual(stats.total_written_off, 70)
 
 
@@ -205,11 +205,11 @@ class TestWeightedRateFraction(unittest.TestCase):
         )
 
 
-class TestLoanCounters(unittest.TestCase):
-    def test_with_loan_counts_the_loan_and_its_principal(self):
-        stats = BlockStatistics().with_loan(500)
-        self.assertEqual(stats.total_loan_count, 1)
-        self.assertEqual(stats.total_loaned, 500)
+class TestBondCounters(unittest.TestCase):
+    def test_with_bond_counts_the_bond_and_its_principal(self):
+        stats = BlockStatistics().with_bond(500)
+        self.assertEqual(stats.total_bond_count, 1)
+        self.assertEqual(stats.total_issued, 500)
 
     def test_with_write_off_adds_the_amount(self):
         stats = BlockStatistics().with_write_off(70)

@@ -28,7 +28,7 @@ from astreum.consensus.transaction.storage.model import (
     storage_record_to_expr,
 )
 from astreum.crypto.merkle import MerkleTree, verify_merkle_tree_proof
-from astreum.consensus.transaction.treasury.loans import settle_claim_payout
+from astreum.consensus.transaction.treasury.bonds import settle_claim_payout
 
 # A proof has one sibling per tree level; 64 levels cover 2**64 slots.
 MAX_PROOF_LEN = 64
@@ -294,12 +294,12 @@ def handle_storage_payment_contract(
     A valid claim pays the sender and rewrites its record at once, so a second
     claim on the same record in the same transaction no longer pays.
 
-    Settlement: a valid claim's payout nets against every accrued loan service
-    of the sender. Each loan's owner receives its share, every settled loan's
-    ``paid_until_block`` advances to this block, and the sender receives the
+    Settlement: a valid claim's payout nets against every accrued bond service
+    of the sender. Each bond's holder receives its share, every settled bond's
+    ``coupon_paid_until`` advances to this block, and the sender receives the
     remainder. When the payout cannot cover the whole service, nothing is
     settled and the sender keeps the whole payout; the service stays owed on
-    the loans.
+    the bonds.
 
     Returns ``(minted, prepay_blocks, items)``. ``minted`` is the sum of the
     gross payouts of the valid claims; 0 means no claim was valid. ``items``
@@ -343,10 +343,10 @@ def handle_storage_payment_contract(
             record, payout = checked
             storage_id = claim[0]
 
-            # Settlement nets the claim's payout against every accrued loan
-            # service of the sender. Each loan's owner receives its share
+            # Settlement nets the claim's payout against every accrued bond
+            # service of the sender. Each bond's holder receives its share
             # and every settled pointer advances to this block. A payout
-            # smaller than the service pays no owner and settles nothing:
+            # smaller than the service pays no holder and settles nothing:
             # the sender keeps the whole payout and the service stays owed.
             treasury_account = block.accounts.get_account(TREASURY_ADDRESS, node)
             if treasury_account is None:
@@ -357,7 +357,7 @@ def handle_storage_payment_contract(
                     block=block,
                     accounts=block.accounts,
                     treasury_account=treasury_account,
-                    borrower=transaction.sender,
+                    issuer=transaction.sender,
                     payout=payout,
                 )
 

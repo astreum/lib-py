@@ -1,4 +1,4 @@
-"""Claim origination: the claim items elect who pays the storage fee.
+"""Claim issuance: the claim items elect who pays the storage fee.
 
 A claim's storage fee ``C`` is the storage fee the receipt books
 (``receipt.storage_fee``). Each claim item carries a ``mode``: ``0`` finances
@@ -9,14 +9,14 @@ At apply, once ``C`` is fixed:
 
 - The shares split ``C`` by encoded item weight. The cash shares are paid by
   the sender and credited to the storage account.
-- The financed shares write one `CLAIM_COST` loan per transaction. The loan's
-  principal is ``financed_total + prepay_blocks * payment_per_block`` and its
+- The financed shares write one `CLAIM_COST` bond per transaction. The bond's
+  principal is ``financed_total + prepay_blocks * coupon_per_block`` and its
   pointer starts ``prepay_blocks`` ahead of the claim height.
 - A nonzero ``amount`` fails the transaction. The amount field elects nothing.
 
-Claim-cost origination mints no principal, so it never moves the loan
-statistics: ``total_loan_count`` and ``total_loaned`` count the unsecured
-borrow only.
+Claim-cost issuance mints no principal, so it never moves the bond
+statistics: ``total_bond_count`` and ``total_issued`` count the unsecured
+issue only.
 """
 
 import os
@@ -50,9 +50,9 @@ from astreum.consensus.transaction.storage.model import (
     storage_record_to_expr,
 )
 from astreum.consensus.transaction.storage.initial import storage_walk_size
-from astreum.consensus.transaction.treasury.loans import load_user_loan
+from astreum.consensus.transaction.treasury.bonds import load_user_bond
 from astreum.consensus.transaction.treasury.record import (
-    LoanType,
+    BondType,
     TreasuryUserRecord,
     load_user_record,
 )
@@ -234,15 +234,15 @@ class TestClaimOrigination(unittest.TestCase):
         )
         return storage_id, self._claim(record, slots, storage_id, mode=mode)
 
-    def _loan(self, sender: bytes, tx_hash: bytes):
-        """Load one loan after flushing the block's pending expressions."""
+    def _bond(self, sender: bytes, tx_hash: bytes):
+        """Load one bond after flushing the block's pending expressions."""
         flush_pending(self.node, self.block)
         treasury = self.block.accounts.get_account(TREASURY_ADDRESS, self.node)
-        return load_user_loan(
+        return load_user_bond(
             node=self.node,
             treasury_account=treasury,
-            borrower=sender,
-            loan_transaction_id=tx_hash,
+            issuer=sender,
+            bond_transaction_id=tx_hash,
         )
 
     def _balances(self, sender: bytes) -> tuple[int, int, int]:
@@ -256,13 +256,13 @@ class TestClaimOrigination(unittest.TestCase):
             storage.balance,
         )
 
-    def _record(self, borrower: bytes):
-        """Load the borrower's treasury user record, if any."""
+    def _record(self, issuer: bytes):
+        """Load the issuer's treasury user record, if any."""
         flush_pending(self.node, self.block)
         treasury = self.block.accounts.get_account(TREASURY_ADDRESS, self.node)
         if treasury is None:
             return None
-        return load_user_record(self.node, treasury.data, borrower)
+        return load_user_record(self.node, treasury.data, issuer)
 
     def _assert_fee_booked(self, receipt) -> None:
         """Pin the receipt's concrete fee fields and the fee income."""
@@ -316,14 +316,14 @@ class TestClaimOrigination(unittest.TestCase):
         return tx_hash
 
     # ------------------------------------------------------------------
-    # all cash: mode 1 pays C and writes no loan
+    # all cash: mode 1 pays C and writes no bond
     # ------------------------------------------------------------------
 
-    def test_all_cash_claim_pays_the_fee_and_writes_no_loan(self):
+    def test_all_cash_claim_pays_the_fee_and_writes_no_bond(self):
         self._at_quarter_rate()
         sender, _ = seed_sender_account(self.block, balance=1_000_000)
         seed_treasury_account(self.node, self.block, treasury_balance=0)
-        self.block.statistics = BlockStatistics(total_loan_count=4, total_loaned=123)
+        self.block.statistics = BlockStatistics(total_bond_count=4, total_issued=123)
         _, claim = self._seed_record_and_claim(sender, mode=1)
 
         sender_before, _, storage_before = self._balances(sender)
@@ -340,21 +340,21 @@ class TestClaimOrigination(unittest.TestCase):
             self._balances(sender)[0],
             sender_before + receipt.mint - receipt.base_fee - 10,
         )
-        self.assertIsNone(self._loan(sender, tx_hash))
-        # Claim-cost origination never moves the minted-principal statistics.
-        self.assertEqual(self.block.statistics.total_loan_count, 4)
-        self.assertEqual(self.block.statistics.total_loaned, 123)
+        self.assertIsNone(self._bond(sender, tx_hash))
+        # Claim-cost issuance never moves the minted-principal statistics.
+        self.assertEqual(self.block.statistics.total_bond_count, 4)
+        self.assertEqual(self.block.statistics.total_issued, 123)
         self._assert_fee_booked(receipt)
 
     # ------------------------------------------------------------------
-    # all financed: mode 0 writes one loan for C
+    # all financed: mode 0 writes one bond for C
     # ------------------------------------------------------------------
 
-    def test_all_financed_claim_writes_one_loan(self):
+    def test_all_financed_claim_writes_one_bond(self):
         self._at_quarter_rate()
         sender, _ = seed_sender_account(self.block, balance=1_000_000)
         seed_treasury_account(self.node, self.block, treasury_balance=0)
-        self.block.statistics = BlockStatistics(total_loan_count=4, total_loaned=123)
+        self.block.statistics = BlockStatistics(total_bond_count=4, total_issued=123)
         _, claim = self._seed_record_and_claim(sender)
 
         sender_before, _, storage_before = self._balances(sender)
@@ -364,29 +364,29 @@ class TestClaimOrigination(unittest.TestCase):
 
         receipt = self.block.receipts[-1]
         self.assertEqual(receipt.status, STATUS_SUCCESS)
-        loan = self._loan(sender, tx_hash)
-        self.assertIsNotNone(loan)
-        self.assertEqual(loan.loan_type, LoanType.CLAIM_COST)
-        self.assertEqual(loan.discounted_amount, 10)
-        self.assertEqual(loan.payment_amount, 3)
-        self.assertEqual(loan.paid_until_block, self.block.height)
-        self.assertEqual(loan.creation_block_number, self.block.height)
-        self.assertEqual(loan.owner, TREASURY_ADDRESS)
+        bond = self._bond(sender, tx_hash)
+        self.assertIsNotNone(bond)
+        self.assertEqual(bond.bond_type, BondType.CLAIM_COST)
+        self.assertEqual(bond.face_value, 10)
+        self.assertEqual(bond.coupon, 3)
+        self.assertEqual(bond.coupon_paid_until, self.block.height)
+        self.assertEqual(bond.issue_block, self.block.height)
+        self.assertEqual(bond.holder, TREASURY_ADDRESS)
         # No cash moved for C; only the base fee is paid.
         self.assertEqual(self._balances(sender)[2], storage_before)
         self.assertEqual(
             self._balances(sender)[0],
             sender_before + receipt.mint - receipt.base_fee,
         )
-        self.assertEqual(self.block.statistics.total_loan_count, 4)
-        self.assertEqual(self.block.statistics.total_loaned, 123)
+        self.assertEqual(self.block.statistics.total_bond_count, 4)
+        self.assertEqual(self.block.statistics.total_issued, 123)
         self._assert_fee_booked(receipt)
 
     def test_prepaid_financed_claim_prices_the_fixed_point(self):
         self._at_quarter_rate()
         sender, _ = seed_sender_account(self.block, balance=1_000_000)
         seed_treasury_account(self.node, self.block, treasury_balance=0)
-        self.block.statistics = BlockStatistics(total_loan_count=4, total_loaned=123)
+        self.block.statistics = BlockStatistics(total_bond_count=4, total_issued=123)
         _, claim = self._seed_record_and_claim(sender)
 
         tx_hash = self._apply_with_storage_fee(
@@ -395,14 +395,14 @@ class TestClaimOrigination(unittest.TestCase):
 
         receipt = self.block.receipts[-1]
         self.assertEqual(receipt.status, STATUS_SUCCESS)
-        loan = self._loan(sender, tx_hash)
-        self.assertIsNotNone(loan)
+        bond = self._bond(sender, tx_hash)
+        self.assertIsNotNone(bond)
         # The fixed point is 3, 4, 5, 5: payment 5, principal 10 + 2 * 5.
-        self.assertEqual(loan.payment_amount, 5)
-        self.assertEqual(loan.discounted_amount, 20)
-        self.assertEqual(loan.paid_until_block, self.block.height + 2)
-        self.assertEqual(self.block.statistics.total_loan_count, 4)
-        self.assertEqual(self.block.statistics.total_loaned, 123)
+        self.assertEqual(bond.coupon, 5)
+        self.assertEqual(bond.face_value, 20)
+        self.assertEqual(bond.coupon_paid_until, self.block.height + 2)
+        self.assertEqual(self.block.statistics.total_bond_count, 4)
+        self.assertEqual(self.block.statistics.total_issued, 123)
 
     def test_prepay_above_the_claim_fee_is_rejected(self):
         self._at_quarter_rate()
@@ -416,7 +416,7 @@ class TestClaimOrigination(unittest.TestCase):
 
         # The fixed point settles at payment 10, and 3 * 10 > 10.
         self.assertEqual(self.block.receipts[-1].status, STATUS_FAILED)
-        self.assertIsNone(self._loan(sender, tx_hash))
+        self.assertIsNone(self._bond(sender, tx_hash))
 
     def test_prepay_at_the_wall_is_rejected(self):
         self._at_quarter_rate()
@@ -430,11 +430,11 @@ class TestClaimOrigination(unittest.TestCase):
 
         # 4 * 1/4 == 1, so the fixed point cannot converge.
         self.assertEqual(self.block.receipts[-1].status, STATUS_FAILED)
-        self.assertIsNone(self._loan(sender, tx_hash))
+        self.assertIsNone(self._bond(sender, tx_hash))
 
     def test_cash_claim_with_a_prepay_fails(self):
-        # A prepayment is service bought on the loan. An all-cash claim has
-        # no loan to prepay, so the transaction fails.
+        # A prepayment is service bought on the bond. An all-cash claim has
+        # no bond to prepay, so the transaction fails.
         self._at_quarter_rate()
         sender, _ = seed_sender_account(self.block, balance=1_000_000)
         seed_treasury_account(self.node, self.block, treasury_balance=0)
@@ -445,7 +445,7 @@ class TestClaimOrigination(unittest.TestCase):
         )
 
         self.assertEqual(self.block.receipts[-1].status, STATUS_FAILED)
-        self.assertIsNone(self._loan(sender, tx_hash))
+        self.assertIsNone(self._bond(sender, tx_hash))
 
     def test_zero_rate_fails_the_claim_origination(self):
         prev_block = make_previous_block(
@@ -461,10 +461,10 @@ class TestClaimOrigination(unittest.TestCase):
             sender, [claim], storage_fee=2_000
         )
 
-        # A zero rate cannot price the loan, so no loan is written.
+        # A zero rate cannot price the bond, so no bond is written.
         receipt = self.block.receipts[-1]
         self.assertEqual(receipt.status, STATUS_FAILED)
-        self.assertIsNone(self._loan(sender, tx_hash))
+        self.assertIsNone(self._bond(sender, tx_hash))
 
     # ------------------------------------------------------------------
     # mixed cash and financed shares
@@ -506,11 +506,11 @@ class TestClaimOrigination(unittest.TestCase):
 
         receipt = self.block.receipts[-1]
         self.assertEqual(receipt.status, STATUS_SUCCESS)
-        loan = self._loan(sender, tx_hash)
-        self.assertIsNotNone(loan)
-        self.assertEqual(loan.payment_amount, payment)
-        self.assertEqual(loan.discounted_amount, principal)
-        self.assertEqual(loan.paid_until_block, self.block.height + 2)
+        bond = self._bond(sender, tx_hash)
+        self.assertIsNotNone(bond)
+        self.assertEqual(bond.coupon, payment)
+        self.assertEqual(bond.face_value, principal)
+        self.assertEqual(bond.coupon_paid_until, self.block.height + 2)
         # The sender pays only the cash share; the storage account keeps it.
         self.assertEqual(self._balances(sender)[2], storage_before + cash_total)
         self.assertEqual(
@@ -533,7 +533,7 @@ class TestClaimOrigination(unittest.TestCase):
         )
 
         self.assertEqual(self.block.receipts[-1].status, STATUS_FAILED)
-        self.assertIsNone(self._loan(sender, tx_hash))
+        self.assertIsNone(self._bond(sender, tx_hash))
 
     # ------------------------------------------------------------------
     # the fee is booked in full
@@ -551,8 +551,8 @@ class TestClaimOrigination(unittest.TestCase):
         # total_fee - storage_fee is the base fee, and the sender paid it in
         # cash: no phantom mint from the financed storage fee.
         self.assertEqual(validator_reward(self.block.receipts), receipt.base_fee)
-        loan = self._loan(sender, tx_hash)
-        self.assertEqual(loan.discounted_amount, receipt.storage_fee)
+        bond = self._bond(sender, tx_hash)
+        self.assertEqual(bond.face_value, receipt.storage_fee)
 
     def test_zero_balance_claim_with_payout_below_the_storage_fee_succeeds(self):
         # The payout covers the base fee but not the storage fee. The fee is
@@ -573,9 +573,9 @@ class TestClaimOrigination(unittest.TestCase):
         self.assertEqual(treasury_after, 0)
         self.assertEqual(storage_after, 0)
 
-        loan = self._loan(sender, tx_hash)
-        self.assertIsNotNone(loan)
-        self.assertEqual(loan.discounted_amount, receipt.storage_fee)
+        bond = self._bond(sender, tx_hash)
+        self.assertIsNotNone(bond)
+        self.assertEqual(bond.face_value, receipt.storage_fee)
         self._assert_fee_booked(receipt)
 
     def test_zero_balance_claim_below_the_base_fee_fails(self):
@@ -588,7 +588,7 @@ class TestClaimOrigination(unittest.TestCase):
 
         receipt = self.block.receipts[-1]
         self.assertEqual(receipt.status, STATUS_FAILED)
-        self.assertIsNone(self._loan(sender, tx_hash))
+        self.assertIsNone(self._bond(sender, tx_hash))
         sender_after, _, _ = self._balances(sender)
         self.assertEqual(sender_after, 0)
 
@@ -604,26 +604,26 @@ class TestClaimOrigination(unittest.TestCase):
         user_record = self._record(sender)
         self.assertIsNotNone(user_record)
         self.assertEqual(user_record.balance, 0)
-        self.assertNotEqual(user_record.loans_root_hash, ZERO32)
+        self.assertNotEqual(user_record.bonds_root_hash, ZERO32)
         self.assertEqual(
-            self._loan(sender, tx_hash).discounted_amount,
+            self._bond(sender, tx_hash).face_value,
             receipt.storage_fee,
         )
         self._assert_fee_booked(receipt)
 
     def test_a_financed_claim_records_the_measured_insurance_premium(self):
-        # One estimator prices every insured loan: the same smoothed blend of
+        # One estimator prices every insured bond: the same smoothed blend of
         # the claimant's own history and the global counters, applied to the
         # claim-cost principal C, rounded up.
         sender, _ = seed_sender_account(self.block, balance=1_000_000)
-        self.block.statistics = BlockStatistics(total_loan_count=10, total_loaned=10_000, total_written_off=3_333)
+        self.block.statistics = BlockStatistics(total_bond_count=10, total_issued=10_000, total_written_off=3_333)
         seed_treasury_account(
             self.node,
             self.block,
             treasury_balance=0,
             user_records={
                 sender: TreasuryUserRecord(
-                    balance=10_000, loaned=4_000, defaulted=1_000,
+                    balance=10_000, issued=4_000, defaulted=1_000,
                 )
             },
         )
@@ -633,14 +633,14 @@ class TestClaimOrigination(unittest.TestCase):
 
         receipt = self.block.receipts[-1]
         self.assertEqual(receipt.status, STATUS_SUCCESS)
-        loan = self._loan(sender, tx_hash)
-        self.assertIsNotNone(loan)
+        bond = self._bond(sender, tx_hash)
+        self.assertIsNotNone(bond)
         denominator = 4_000 * 10 + 10_000
         numerator = receipt.storage_fee * (1_000 * 10 + 3_333)
         expected = (numerator + denominator - 1) // denominator
-        self.assertEqual(loan.insurance_interval_fee, expected)
+        self.assertEqual(bond.default_premium, expected)
 
-    def test_a_second_financed_claim_keeps_the_first_loan(self):
+    def test_a_second_financed_claim_keeps_the_first_bond(self):
         sender, _ = seed_sender_account(self.block, balance=1_000_000)
         seed_treasury_account(self.node, self.block, treasury_balance=0)
         _, first_claim = self._seed_record_and_claim(sender)
@@ -650,8 +650,8 @@ class TestClaimOrigination(unittest.TestCase):
         second_hash = self._submit_claim(sender, [second_claim])
 
         self.assertEqual(self.block.receipts[-1].status, STATUS_SUCCESS)
-        self.assertIsNotNone(self._loan(sender, first_hash))
-        self.assertIsNotNone(self._loan(sender, second_hash))
+        self.assertIsNotNone(self._bond(sender, first_hash))
+        self.assertIsNotNone(self._bond(sender, second_hash))
         self.assertNotEqual(first_hash, second_hash)
 
     # ------------------------------------------------------------------
@@ -660,21 +660,21 @@ class TestClaimOrigination(unittest.TestCase):
 
     def test_claim_service_is_byte_rent_within_rounding(self):
         # Computed from the spec and plan formulas, not from the code:
-        # C = 2 * ceil(bytes * fee_rate / r_q), service = ceil(C * r_q),
+        # C = 2 * ceil(bytes * fee_rate / r), service = ceil(C * r),
         # and the service is 2 * bytes * fee_rate up to rounding
         # (spec 192-193, plan 132-134).
         stored_bytes = 1318
         fee_rate = Fraction(1, 3)
-        quote = Fraction(1, 7)
+        rate = Fraction(1, 7)
 
-        claim_fee = 2 * _ceil_fraction(Fraction(stored_bytes) * fee_rate / quote)
-        service = _ceil_fraction(claim_fee * quote)
+        claim_fee = 2 * _ceil_fraction(Fraction(stored_bytes) * fee_rate / rate)
+        service = _ceil_fraction(claim_fee * rate)
         byte_rent = 2 * stored_bytes * fee_rate
 
         self.assertEqual(claim_fee, 6152)
         self.assertEqual(service, 879)
         self.assertGreaterEqual(service, byte_rent)
-        self.assertLess(service - byte_rent, 1 + 2 * quote)
+        self.assertLess(service - byte_rent, 1 + 2 * rate)
 
 
 class TestClaimFeeShares(unittest.TestCase):

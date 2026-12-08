@@ -72,8 +72,8 @@ from astreum.storage.radix.node import radix_node_hash
 from astreum.expression import Expr, ZERO32, NIL, int_, bytes_, link
 from astreum.consensus.block.encoding.expr import get_block_expr
 from astreum.consensus.constants import STORAGE_ADDRESS, TREASURY_ADDRESS
-from astreum.consensus.transaction.treasury.loans import load_user_loan
-from astreum.consensus.transaction.treasury.record import LoanType
+from astreum.consensus.transaction.treasury.bonds import load_user_bond
+from astreum.consensus.transaction.treasury.record import BondType
 from astreum.consensus.models.receipt import STATUS_FAILED, STATUS_SUCCESS
 
 from _helpers import (
@@ -334,7 +334,7 @@ class TestStoragePayment(unittest.TestCase):
                 self.assertEqual(self._status(), STATUS_SUCCESS)
 
     def test_zero_balance_incumbent_claim_succeeds(self):
-        """A zero-balance sender can claim; the loan finances the storage fee."""
+        """A zero-balance sender can claim; the bond finances the storage fee."""
         sender_pk, _ = seed_sender_account(self.block, balance=0)
         list_id = os.urandom(32)
         record, slots = self._seed_storage_record(
@@ -351,7 +351,7 @@ class TestStoragePayment(unittest.TestCase):
 
         expected_payout = 20000 * (1 - 0)
         sender_after = self.block.accounts.get_account(sender_pk, self.node).balance
-        # The base fee is cash; the storage fee is the loan.
+        # The base fee is cash; the storage fee is the bond.
         self.assertEqual(
             sender_after, sender_before + expected_payout - receipt.base_fee
         )
@@ -489,16 +489,16 @@ class TestStoragePayment(unittest.TestCase):
         flush_pending(self.node, self.block)
         treasury = self.block.accounts.get_account(TREASURY_ADDRESS, self.node)
         self.assertIsNone(
-            load_user_loan(
+            load_user_bond(
                 node=self.node,
                 treasury_account=treasury,
-                borrower=sender_pk,
-                loan_transaction_id=tx_hash,
+                issuer=sender_pk,
+                bond_transaction_id=tx_hash,
             )
         )
 
     def test_zero_balance_payout_below_the_storage_fee_is_financed(self):
-        """The payout covers the base fee, not the storage fee: the loan does."""
+        """The payout covers the base fee, not the storage fee: the bond does."""
         sender_pk, _ = seed_sender_account(self.block, balance=0)
         list_id = os.urandom(32)
         record, slots = self._seed_storage_record(
@@ -518,14 +518,14 @@ class TestStoragePayment(unittest.TestCase):
 
         flush_pending(self.node, self.block)
         treasury = self.block.accounts.get_account(TREASURY_ADDRESS, self.node)
-        loan = load_user_loan(
+        bond = load_user_bond(
             node=self.node,
             treasury_account=treasury,
-            borrower=sender_pk,
-            loan_transaction_id=tx_hash,
+            issuer=sender_pk,
+            bond_transaction_id=tx_hash,
         )
-        self.assertIsNotNone(loan)
-        self.assertEqual(loan.discounted_amount, receipt.storage_fee)
+        self.assertIsNotNone(bond)
+        self.assertEqual(bond.face_value, receipt.storage_fee)
 
     # --- failure paths ---
 
@@ -796,7 +796,7 @@ class TestStoragePayment(unittest.TestCase):
         receipt_b = self.block.receipts[-1]
         self.assertEqual(receipt_b.status, STATUS_SUCCESS)
 
-        # Both claims have amount 0: the loan finances each storage fee, and
+        # Both claims have amount 0: the bond finances each storage fee, and
         # each sender pays its base fee in cash.
         self.assertEqual(
             self._balance(pk_a), before_a + 100 - receipt_a.base_fee
@@ -1179,15 +1179,15 @@ class TestStoragePayment(unittest.TestCase):
 
         flush_pending(self.node, self.block)
         treasury = self.block.accounts.get_account(TREASURY_ADDRESS, self.node)
-        loan = load_user_loan(
+        bond = load_user_bond(
             node=self.node,
             treasury_account=treasury,
-            borrower=pk,
-            loan_transaction_id=tx_hash,
+            issuer=pk,
+            bond_transaction_id=tx_hash,
         )
-        self.assertIsNotNone(loan)
-        self.assertEqual(loan.loan_type, LoanType.CLAIM_COST)
-        self.assertEqual(loan.discounted_amount, receipt.storage_fee)
+        self.assertIsNotNone(bond)
+        self.assertEqual(bond.bond_type, BondType.CLAIM_COST)
+        self.assertEqual(bond.face_value, receipt.storage_fee)
 
     def test_new_sender_counter_mismatch_is_rejected(self):
         pk = _new_key()

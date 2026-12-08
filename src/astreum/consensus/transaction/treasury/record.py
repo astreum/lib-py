@@ -16,12 +16,12 @@ from astreum.consensus.constants import TREASURY_ADDRESS
 
 
 
-BORROW_REQUEST_VERSION = 1
-BORROW_REQUEST_SIZE = 2
+ISSUE_REQUEST_VERSION = 1
+ISSUE_REQUEST_SIZE = 2
 
 
-# The record of an account in the treasury data trie: balance, loans root,
-# total interest paid, loaned, defaulted. A record of no more than these five
+# The record of an account in the treasury data trie: balance, bonds root,
+# total coupons paid, issued, defaulted. A record of no more than these five
 # fields is the whole shape; the chain restarts, so no older shape decodes.
 USER_RECORD_SHAPE = pair(
     INT,
@@ -32,7 +32,7 @@ USER_RECORD_SHAPE = pair(
 )
 
 
-class LoanType(IntEnum):
+class BondType(IntEnum):
     SECURED = 0
     UNSECURED = 1
     CLAIM_COST = 2
@@ -60,30 +60,30 @@ class TreasuryUserRecord:
     Keyed by the account's own address.
 
     Attributes:
-        balance: Staked ASTR balance backing this account's secured loans.
-        loans_root_hash: Root hash of a `RadixTree` of this account's
-            loans of every type, keyed by the transaction hash that created
+        balance: Staked ASTR balance backing this account's secured bonds.
+        bonds_root_hash: Root hash of a `RadixTree` of this account's
+            bonds of every type, keyed by the transaction hash that created
             each one. `ZERO32` if empty.
-        total_interest_paid: Cumulative interest paid across this account's
-            loans, including the loan service collected when a claim's
+        total_coupons_paid: Cumulative coupons paid across this account's
+            bonds, including the bond service collected when a claim's
             payout is netted at settlement.
-        loaned: Cumulative unsecured principal (`discounted_amount`) this
-            account has borrowed, across all its unsecured loans. Feeds the
-            insurance rate `p` (see `treasury/borrow.py`).
+        issued: Cumulative unsecured principal (`face_value`) this
+            account has issued, across all its unsecured bonds. Feeds the
+            insurance rate `p` (see `treasury/issue.py`).
         defaulted: Cumulative amount permanently written off across this
-            account's own unsecured loans, as a borrower. Never reversed.
+            account's own unsecured bonds, as an issuer. Never reversed.
             Feeds `p`.
     """
 
     balance: int = 0
-    loans_root_hash: bytes = ZERO32
-    total_interest_paid: int = 0
-    loaned: int = 0
+    bonds_root_hash: bytes = ZERO32
+    total_coupons_paid: int = 0
+    issued: int = 0
     defaulted: int = 0
-    # The block whose record holds the loans trie root's cell, when it is
+    # The block whose record holds the bonds trie root's cell, when it is
     # older than the block writing this record: the root is written as a
     # stored ref.
-    loans_root_block: Optional[bytes] = field(default=None, compare=False)
+    bonds_root_block: Optional[bytes] = field(default=None, compare=False)
     _expr: Optional[Expr] = field(default=None, init=False, repr=False, compare=False)
 
     def to_expr(self) -> Expr:
@@ -98,9 +98,9 @@ class TreasuryUserRecord:
         if self._expr is not None:
             return self._expr
         detail: Expr = link(int_(self.defaulted), NIL)
-        detail = link(int_(self.loaned), detail)
-        detail = link(int_(self.total_interest_paid), detail)
-        detail = link(_root_item(self.loans_root_hash, self.loans_root_block), detail)
+        detail = link(int_(self.issued), detail)
+        detail = link(int_(self.total_coupons_paid), detail)
+        detail = link(_root_item(self.bonds_root_hash, self.bonds_root_block), detail)
         detail = link(int_(self.balance), detail)
         return detail
 
@@ -153,7 +153,7 @@ class TreasuryUserRecord:
         fields = []
         blocks: dict[int, Optional[bytes]] = {}
         for i, n in enumerate(nodes):
-            if i == 1:  # the loans trie root
+            if i == 1:  # the bonds trie root
                 root = read_field(node, n, block_hash, contact)
                 if root is None:
                     return None
@@ -168,11 +168,11 @@ class TreasuryUserRecord:
         if len(fields) != 5:
             return None
         return cls(
-            loans_root_block=blocks.get(1),
+            bonds_root_block=blocks.get(1),
             balance=fields[0],
-            loans_root_hash=fields[1],
-            total_interest_paid=fields[2],
-            loaned=fields[3],
+            bonds_root_hash=fields[1],
+            total_coupons_paid=fields[2],
+            issued=fields[3],
             defaulted=fields[4],
         )
 
@@ -204,70 +204,70 @@ def load_user_record(
     return load_from_tree(TreasuryUserRecord, node, tree, key, contact)
 
 
-def load_loan_record(
+def load_bond_record(
     node: Any, tree: Any, key: bytes, contact=None
-) -> TreasuryLoanRecord | None:
-    """The `TreasuryLoanRecord` stored at *key* in a loans trie."""
-    return load_from_tree(TreasuryLoanRecord, node, tree, key, contact)
+) -> TreasuryBondRecord | None:
+    """The `TreasuryBondRecord` stored at *key* in a bonds trie."""
+    return load_from_tree(TreasuryBondRecord, node, tree, key, contact)
 
 
 @dataclass(frozen=True)
-class TreasuryBorrowRequest:
-    """A perpetual borrow request.
+class TreasuryIssueRequest:
+    """A perpetual issue request.
 
-    The request carries only the loan type. The principal is
+    The request carries only the bond type. The face value is
     ``transaction.amount``. There is no interval and no count.
 
     Attributes:
-        loan_type: `SECURED` or `UNSECURED`. `CLAIM_COST` exists in
-            `LoanType` but is written only by the chain at claim apply, and
-            the borrow handler rejects it.
+        bond_type: `SECURED` or `UNSECURED`. `CLAIM_COST` exists in
+            `BondType` but is written only by the chain at claim apply, and
+            the issue handler rejects it.
     """
 
-    loan_type: LoanType
+    bond_type: BondType
 
 
 @dataclass
-class TreasuryLoanRecord:
-    """A perpetual treasury loan record.
+class TreasuryBondRecord:
+    """A perpetual treasury bond record.
 
-    The loan has no fixed term or payment count. It carries a per-block
-    ``payment_amount`` and tracks how far it is paid through with
-    ``paid_until_block``.
+    The bond has no fixed term or payment count. It carries a per-block
+    ``coupon`` and tracks how far it is paid through with
+    ``coupon_paid_until``.
 
     Attributes:
-        creation_block_number: Block at which the loan was originated.
-        loan_type: `SECURED`, `UNSECURED`, or `CLAIM_COST`.
-        discounted_amount: Principal ``L`` the loan is written for. The
+        issue_block: Block at which the bond was issued.
+        bond_type: `SECURED`, `UNSECURED`, or `CLAIM_COST`.
+        face_value: Principal ``L`` the bond is written for. The
             secured handler disburses it; an unsecured principal is minted;
             a claim-cost principal is the financed storage fee. No discount
             applies to the perpetual shape.
-        payment_amount: Payment owed per block.
-        paid_until_block: Last block through which the loan is paid.
-            Equal to ``creation_block_number`` at origination and ``0``
-            once the loan is closed.
-        insurance_interval_fee: The measured premium this loan pays per block
-            of settled service. `0` for `SECURED` loans; priced by the smoothed
-            estimator at origination for `UNSECURED` and `CLAIM_COST` loans.
-        missed_count: Cumulative count of overdue blocks written off on
-            this loan. Always `0` for `SECURED` loans, which have no
+        coupon: The coupon owed per block.
+        coupon_paid_until: Last block through which the bond is paid.
+            Equal to ``issue_block`` at issue and ``0``
+            once the bond is redeemed.
+        default_premium: The measured premium this bond pays per block
+            of settled service. `0` for `SECURED` bonds; priced by the smoothed
+            estimator at issue for `UNSECURED` and `CLAIM_COST` bonds.
+        missed_coupons: Cumulative count of overdue blocks written off on
+            this bond. Always `0` for `SECURED` bonds, which have no
             write-off path.
-        owner: Current loan owner (32-byte address). The Treasury initially.
-            Bought loans are transferred to the buyer.
+        holder: Current bond holder (32-byte address). The Treasury initially.
+            Bought bonds are transferred to the buyer.
     """
 
-    creation_block_number: int
-    loan_type: LoanType
-    discounted_amount: int
-    payment_amount: int
-    paid_until_block: int
-    insurance_interval_fee: int = 0
-    missed_count: int = 0
-    owner: bytes = TREASURY_ADDRESS
+    issue_block: int
+    bond_type: BondType
+    face_value: int
+    coupon: int
+    coupon_paid_until: int
+    default_premium: int = 0
+    missed_coupons: int = 0
+    holder: bytes = TREASURY_ADDRESS
     _expr: Optional[Expr] = field(default=None, init=False, repr=False, compare=False)
 
     def to_expr(self) -> Expr:
-        """Convert loan record to expression.
+        """Convert bond record to expression.
 
         Args:
             None.
@@ -278,14 +278,14 @@ class TreasuryLoanRecord:
         """
         if self._expr is not None:
             return self._expr
-        detail: Expr = link(bytes_(self.owner), NIL)
-        detail = link(int_(self.missed_count), detail)
-        detail = link(int_(self.insurance_interval_fee), detail)
-        detail = link(int_(self.paid_until_block), detail)
-        detail = link(int_(self.payment_amount), detail)
-        detail = link(int_(self.discounted_amount), detail)
-        detail = link(int_(int(self.loan_type)), detail)
-        detail = link(int_(self.creation_block_number), detail)
+        detail: Expr = link(bytes_(self.holder), NIL)
+        detail = link(int_(self.missed_coupons), detail)
+        detail = link(int_(self.default_premium), detail)
+        detail = link(int_(self.coupon_paid_until), detail)
+        detail = link(int_(self.coupon), detail)
+        detail = link(int_(self.face_value), detail)
+        detail = link(int_(int(self.bond_type)), detail)
+        detail = link(int_(self.issue_block), detail)
         return detail
 
     def expr(self) -> Expr:
@@ -305,8 +305,8 @@ class TreasuryLoanRecord:
     @classmethod
     def from_storage(
         cls, node: Any, head_hash: bytes, contact=None, block_hash=None
-    ) -> TreasuryLoanRecord | None:
-        """Decode a `TreasuryLoanRecord` from its stored `Expr` encoding.
+    ) -> TreasuryBondRecord | None:
+        """Decode a `TreasuryBondRecord` from its stored `Expr` encoding.
 
         Args:
             node: Storage node used to resolve any hash-only sub-exprs.
@@ -317,7 +317,7 @@ class TreasuryLoanRecord:
             block_hash: The block whose record holds the record's cells.
 
         Returns:
-            The decoded `TreasuryLoanRecord`, or `None` if *head_hash* is
+            The decoded `TreasuryBondRecord`, or `None` if *head_hash* is
             empty/`ZERO32`, unresolvable, or does not decode to exactly
             eight fields. The chain restarts, so no older shape is decoded.
         """
@@ -333,12 +333,12 @@ class TreasuryLoanRecord:
         if len(nodes) != 8:
             return None
         int_fields: list[int] = []
-        owner = TREASURY_ADDRESS
+        holder = TREASURY_ADDRESS
         for i, n in enumerate(nodes):
             if i == 7:
                 if get_expr_builtin_tag(n) != "bytes":
                     return None
-                owner = n.value
+                holder = n.value
                 continue
             if get_expr_tag(n, node, contact, block_hash) == "int":
                 int_fields.append(get_expr_value(n, node, contact, block_hash))
@@ -347,62 +347,62 @@ class TreasuryLoanRecord:
         if len(int_fields) != 7:
             return None
         try:
-            loan_type = LoanType(int_fields[1])
+            bond_type = BondType(int_fields[1])
         except ValueError:
             return None
         return cls(
-            creation_block_number=int_fields[0],
-            loan_type=loan_type,
-            discounted_amount=int_fields[2],
-            payment_amount=int_fields[3],
-            paid_until_block=int_fields[4],
-            insurance_interval_fee=int_fields[5],
-            missed_count=int_fields[6],
-            owner=owner,
+            issue_block=int_fields[0],
+            bond_type=bond_type,
+            face_value=int_fields[2],
+            coupon=int_fields[3],
+            coupon_paid_until=int_fields[4],
+            default_premium=int_fields[5],
+            missed_coupons=int_fields[6],
+            holder=holder,
         )
 
 
-def encode_borrow_request(request: TreasuryBorrowRequest) -> bytes:
-    """Encode a perpetual borrow request.
+def encode_issue_request(request: TreasuryIssueRequest) -> bytes:
+    """Encode a perpetual issue request.
 
-    The payload is ``[version, loan_type]``. The principal is a transaction
+    The payload is ``[version, bond_type]``. The principal is a transaction
     field, so the request carries no interval or count.
 
     Args:
-        request: The borrow request.
+        request: The issue request.
 
     Returns:
         The two-byte encoded request.
 
     Raises:
-        ValueError: If ``request.loan_type`` is not a `LoanType` member.
+        ValueError: If ``request.bond_type`` is not a `BondType` member.
     """
     try:
-        loan_type = LoanType(request.loan_type)
+        bond_type = BondType(request.bond_type)
     except ValueError as exc:
-        raise ValueError("loan_type must be SECURED, UNSECURED, or CLAIM_COST") from exc
-    return bytes([BORROW_REQUEST_VERSION, int(loan_type)])
+        raise ValueError("bond_type must be SECURED, UNSECURED, or CLAIM_COST") from exc
+    return bytes([ISSUE_REQUEST_VERSION, int(bond_type)])
 
 
-def decode_borrow_request(payload: bytes) -> TreasuryBorrowRequest | None:
-    """Decode a perpetual borrow request.
+def decode_issue_request(payload: bytes) -> TreasuryIssueRequest | None:
+    """Decode a perpetual issue request.
 
     Args:
         payload: The payload bytes.
 
     Returns:
-        The borrow request or None if the payload is the wrong size, the
-        version differs, or the loan type is unknown.
+        The issue request or None if the payload is the wrong size, the
+        version differs, or the bond type is unknown.
     """
     payload_bytes = payload
-    if len(payload_bytes) != BORROW_REQUEST_SIZE:
+    if len(payload_bytes) != ISSUE_REQUEST_SIZE:
         return None
-    if payload_bytes[0] != BORROW_REQUEST_VERSION:
+    if payload_bytes[0] != ISSUE_REQUEST_VERSION:
         return None
 
     try:
-        loan_type = LoanType(payload_bytes[1])
+        bond_type = BondType(payload_bytes[1])
     except ValueError:
         return None
 
-    return TreasuryBorrowRequest(loan_type=loan_type)
+    return TreasuryIssueRequest(bond_type=bond_type)

@@ -1,6 +1,6 @@
-"""Tests for the loan counters inside the block statistics.
+"""Tests for the bond counters inside the block statistics.
 
-``total_loan_count``, ``total_loaned``, and ``total_written_off`` live in the
+``total_bond_count``, ``total_issued``, and ``total_written_off`` live in the
 statistics entry (encode/decode). A block with no statistics holds ``None``.
 """
 
@@ -59,9 +59,9 @@ class TestCreditTotals(unittest.TestCase):
 
     def test_the_counters_start_at_zero(self):
         b = _make_block()
-        self.assertEqual(b.statistics.total_loaned, 0)
+        self.assertEqual(b.statistics.total_issued, 0)
         self.assertEqual(b.statistics.total_written_off, 0)
-        self.assertEqual(b.statistics.total_loan_count, 0)
+        self.assertEqual(b.statistics.total_bond_count, 0)
 
     def test_round_trip_nonzero_totals(self):
         b = _make_block(
@@ -74,9 +74,9 @@ class TestCreditTotals(unittest.TestCase):
 
         b2 = get_block_from_storage(astreum_node=self.node, block_hash=block_id)
         self.assertEqual(get_block_expr(b2).hash(), block_id)
-        self.assertEqual(b2.statistics.total_loaned, 12_345)
+        self.assertEqual(b2.statistics.total_issued, 12_345)
         self.assertEqual(b2.statistics.total_written_off, 678)
-        self.assertEqual(b2.statistics.total_loan_count, 9)
+        self.assertEqual(b2.statistics.total_bond_count, 9)
         self.assertEqual(b2.statistics.weighted_fees, 11)
         self.assertEqual(b2.statistics.weighted_balance, 22)
         self.assertEqual(b2.statistics, b.statistics)
@@ -100,9 +100,9 @@ class TestCreditTotals(unittest.TestCase):
             put_expr_in_hot_storage(self.node, e)
 
         b2 = get_block_from_storage(astreum_node=self.node, block_hash=block_id)
-        self.assertEqual(b2.statistics.total_loaned, 0)
+        self.assertEqual(b2.statistics.total_issued, 0)
         self.assertEqual(b2.statistics.total_written_off, 0)
-        self.assertEqual(b2.statistics.total_loan_count, 0)
+        self.assertEqual(b2.statistics.total_bond_count, 0)
 
     def test_snapshot_restore_round_trips_totals(self):
         from astreum.consensus.models.accounts import Accounts
@@ -112,11 +112,11 @@ class TestCreditTotals(unittest.TestCase):
             statistics=BlockStatistics(1, 1, 1, 0, 1, 100, 10),
         )
         snapshot = b.snapshot()
-        b.statistics = b.statistics.with_loan(50).with_write_off(5)
+        b.statistics = b.statistics.with_bond(50).with_write_off(5)
 
         b.restore(snapshot)
-        self.assertEqual(b.statistics.total_loan_count, 1)
-        self.assertEqual(b.statistics.total_loaned, 100)
+        self.assertEqual(b.statistics.total_bond_count, 1)
+        self.assertEqual(b.statistics.total_issued, 100)
         self.assertEqual(b.statistics.total_written_off, 10)
 
 

@@ -11,10 +11,10 @@ from astreum.consensus.models.receipt import STATUS_FAILED, STATUS_SUCCESS
 from astreum.consensus.models.statistics import BlockStatistics
 from astreum.consensus.transaction.model import Transaction
 from astreum.consensus.transaction.treasury.record import (
-    load_loan_record,
+    load_bond_record,
     load_user_record,
-    LoanType,
-    TreasuryLoanRecord,
+    BondType,
+    TreasuryBondRecord,
     TreasuryUserRecord,
 )
 from astreum.consensus.transaction.treasury.utils import (
@@ -25,10 +25,10 @@ from astreum.consensus.transaction.treasury.utils import (
 from astreum.expression.helpers import get_expr_builtin_tag
 
 
-LOAN_TRANSACTION_ID_SIZE = 32
+BOND_TRANSACTION_ID_SIZE = 32
 
 
-def handle_treasury_repay(
+def handle_treasury_coupon(
     *,
     node: Any,
     block: object,
@@ -50,37 +50,37 @@ def handle_treasury_repay(
     data_head = transaction.data.head
     if get_expr_builtin_tag(data_head) != "bytes":
         return STATUS_FAILED
-    loan_transaction_id = data_head.value
-    if len(loan_transaction_id) != LOAN_TRANSACTION_ID_SIZE:
+    bond_transaction_id = data_head.value
+    if len(bond_transaction_id) != BOND_TRANSACTION_ID_SIZE:
         return STATUS_FAILED
 
     user_record = load_user_record(node, treasury_account.data, transaction.sender, contact=block.contact)
-    if user_record is None or user_record.loans_root_hash == ZERO32:
+    if user_record is None or user_record.bonds_root_hash == ZERO32:
         return STATUS_FAILED
 
-    loans_trie = RadixTree(
-        root_hash=user_record.loans_root_hash,
+    bonds_trie = RadixTree(
+        root_hash=user_record.bonds_root_hash,
         contact=block.contact,
-        root_block=user_record.loans_root_block,
+        root_block=user_record.bonds_root_block,
     )
-    loan = load_loan_record(node, loans_trie, loan_transaction_id, contact=block.contact)
-    if loan is None or loan.paid_until_block == 0:
+    bond = load_bond_record(node, bonds_trie, bond_transaction_id, contact=block.contact)
+    if bond is None or bond.coupon_paid_until == 0:
         return STATUS_FAILED
-    if loan.payment_amount <= 0 or transaction.amount % loan.payment_amount != 0:
+    if bond.coupon <= 0 or transaction.amount % bond.coupon != 0:
         return STATUS_FAILED
-    if loan.paid_until_block < loan.creation_block_number:
+    if bond.coupon_paid_until < bond.issue_block:
         return STATUS_FAILED
 
     current_height = _current_height(block)
-    blocks_paid = transaction.amount // loan.payment_amount
+    blocks_paid = transaction.amount // bond.coupon
 
     # One interval premium per block of service settled, collected on top of
-    # the payment and credited to the treasury as income. A secured loan is
-    # not insured; a zero-fee loan collects nothing.
+    # the payment and credited to the treasury as income. A secured bond is
+    # not insured; a zero-fee bond collects nothing.
     premium = 0
     payer_account = None
-    if loan.loan_type != LoanType.SECURED and loan.insurance_interval_fee > 0:
-        premium = blocks_paid * loan.insurance_interval_fee
+    if bond.bond_type != BondType.SECURED and bond.default_premium > 0:
+        premium = blocks_paid * bond.default_premium
         payer_account = block.accounts.get_account(
             address=transaction.sender, node=node
         )
@@ -89,49 +89,49 @@ def handle_treasury_repay(
 
     # Unsecured arrears are written off, never collected. Advancing the pointer
     # to ``current_height`` settles every overdue block at that face value and
-    # the write-off records the loss. SECURED loans have no write-off branch.
-    paid_until_block = loan.paid_until_block
+    # the write-off records the loss. SECURED bonds have no write-off branch.
+    coupon_paid_until = bond.coupon_paid_until
     missed_delta = 0
     write_off_amount = 0
-    if loan.loan_type == LoanType.UNSECURED:
-        missed_delta = _overdue_blocks(loan=loan, current_height=current_height)
-        write_off_amount = missed_delta * loan.payment_amount
-        paid_until_block = max(paid_until_block, current_height)
+    if bond.bond_type == BondType.UNSECURED:
+        missed_delta = _overdue_blocks(bond=bond, current_height=current_height)
+        write_off_amount = missed_delta * bond.coupon
+        coupon_paid_until = max(coupon_paid_until, current_height)
 
     # A whole number of blocks is prepaid, so the pointer may pass
     # ``current_height`` and run ahead of the chain.
-    paid_until_block += blocks_paid
+    coupon_paid_until += blocks_paid
 
-    updated_loan = replace(
-        loan,
-        paid_until_block=paid_until_block,
-        missed_count=loan.missed_count + missed_delta,
+    updated_bond = replace(
+        bond,
+        coupon_paid_until=coupon_paid_until,
+        missed_coupons=bond.missed_coupons + missed_delta,
     )
-    updated_loan_head = updated_loan.expr().hash()
-    put_in_radix_tree(loans_trie, node, loan_transaction_id, updated_loan_head)
-    loan_exprs, _ = resolve_inner_exprs(node, updated_loan.expr(), contact=block.contact)
+    updated_bond_head = updated_bond.expr().hash()
+    put_in_radix_tree(bonds_trie, node, bond_transaction_id, updated_bond_head)
+    bond_exprs, _ = resolve_inner_exprs(node, updated_bond.expr(), contact=block.contact)
 
-    # The whole payment is interest under the perpetual shape: it buys blocks,
-    # not principal, and the plan credits it to ``total_interest_paid``.
+    # The whole payment is a coupon under the perpetual shape: it buys blocks,
+    # not principal, and the plan credits it to ``total_coupons_paid``.
     updated_user_record = replace(
         user_record,
-        loans_root_hash=loans_trie.root_hash or ZERO32,
-        loans_root_block=loans_trie.root_block,
-        total_interest_paid=user_record.total_interest_paid + transaction.amount,
+        bonds_root_hash=bonds_trie.root_hash or ZERO32,
+        bonds_root_block=bonds_trie.root_block,
+        total_coupons_paid=user_record.total_coupons_paid + transaction.amount,
         defaulted=user_record.defaulted + write_off_amount,
     )
     updated_user_record_head = updated_user_record.expr().hash()
     put_in_radix_tree(treasury_account.data, node, transaction.sender, updated_user_record_head)
     treasury_account.data_hash = treasury_account.data.root_hash or ZERO32
 
-    if loan.owner == TREASURY_ADDRESS:
+    if bond.holder == TREASURY_ADDRESS:
         treasury_account.balance += transaction.amount
     else:
-        owner_account = block.accounts.get_account(address=loan.owner, node=node)
+        owner_account = block.accounts.get_account(address=bond.holder, node=node)
         if owner_account is None:
             return STATUS_FAILED
         owner_account.balance += transaction.amount
-        block.accounts.set_account(loan.owner, owner_account)
+        block.accounts.set_account(bond.holder, owner_account)
 
     if premium:
         payer_account.balance -= premium
@@ -141,7 +141,7 @@ def handle_treasury_repay(
 
     user_record_exprs, _ = resolve_inner_exprs(node, updated_user_record.expr(), contact=block.contact)
 
-    pending_exprs = loan_exprs + _trie_exprs(loans_trie) + user_record_exprs
+    pending_exprs = bond_exprs + _trie_exprs(bonds_trie) + user_record_exprs
 
     if write_off_amount:
         block.statistics = (

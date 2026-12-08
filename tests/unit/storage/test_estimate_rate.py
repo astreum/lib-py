@@ -1,4 +1,4 @@
-"""The settlement-rate trend used by the cash-versus-loan comparison."""
+"""The discount-rate trend used by the cash-versus-bond comparison."""
 
 import sys
 import unittest

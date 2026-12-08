@@ -11,7 +11,7 @@ sys.path.insert(0, "src")
 from astreum.storage.workers import claim as claim_mod
 from astreum.storage.workers.claim_flow import InFlight
 from astreum.consensus.transaction.auth import validator_account_address
-from astreum.consensus.transaction.treasury.record import LoanType
+from astreum.consensus.transaction.treasury.record import BondType
 
 A, B, C = b"\x0a" * 32, b"\x0b" * 32, b"\x0c" * 32
 
@@ -24,21 +24,21 @@ def _entry(storage_id=A):
     return (storage_id, b"slot", [b"\x00" * 32], 1, 0, 1, 10)
 
 
-def _loan(
-    loan_id,
+def _bond(
+    bond_id,
     payment=10,
     insurance=2,
     paid_until=100,
-    loan_type=LoanType.CLAIM_COST,
+    bond_type=BondType.CLAIM_COST,
 ):
     return (
-        loan_id,
+        bond_id,
         SimpleNamespace(
-            loan_type=loan_type,
-            payment_amount=payment,
-            insurance_interval_fee=insurance,
-            paid_until_block=paid_until,
-            discounted_amount=payment * 100,
+            bond_type=bond_type,
+            coupon=payment,
+            default_premium=insurance,
+            coupon_paid_until=paid_until,
+            face_value=payment * 100,
         ),
     )
 
@@ -511,7 +511,7 @@ class TestClaimLoop(unittest.TestCase):
                 else {"projected_rate": projected_rate}
             ),
         ), patch.object(
-            claim_mod, "_loan_premium", lambda *a: 0
+            claim_mod, "_default_premium", lambda *a: 0
         ), patch(
             "astreum.consensus.transaction.send.send_transaction"
         ):
@@ -522,7 +522,7 @@ class TestClaimLoop(unittest.TestCase):
         return self._built(**kwargs).call_args.kwargs["prepay_blocks"]
 
     def test_prepay_is_zero_for_a_cash_batch(self):
-        # A cash claim has no loan to prepay; the chain rejects a nonzero
+        # A cash claim has no bond to prepay; the chain rejects a nonzero
         # prepayment when the financed share is zero.
         build = self._built(gap=10, balance=10**9)
         self.assertEqual(build.call_args.kwargs["prepay_blocks"], 0)
@@ -581,10 +581,10 @@ class TestClaimLoop(unittest.TestCase):
     def test_prepay_is_zero_at_a_zero_rate(self):
         self.assertEqual(self._built_prepay(gap=10, rate=Fraction(0)), 0)
 
-    def test_a_loan_is_taken_when_it_is_cheaper_than_cash(self):
-        # The pre-ceil repayment is 22.99, so the payment is not a floor.
-        # The estimated rate is above the current rate, so the close price
-        # is below the fee and the loan costs less than paying cash.
+    def test_a_bond_is_taken_when_it_is_cheaper_than_cash(self):
+        # The pre-ceil coupon_payment is 22.99, so the payment is not a floor.
+        # The estimated rate is above the current rate, so the redemption price
+        # is below the fee and the bond costs less than paying cash.
         build = self._built(
             gap=10,
             balance=10**9,
@@ -596,7 +596,7 @@ class TestClaimLoop(unittest.TestCase):
         self.assertEqual([claim[5] for claim in build.call_args.args[1]], [0])
         self.assertEqual(build.call_args.kwargs["prepay_blocks"], 13)
 
-    def test_a_loan_before_the_first_gap_uses_the_half_fee_prepay(self):
+    def test_a_bond_before_the_first_gap_uses_the_half_fee_prepay(self):
         build = self._built(
             gap=None,
             balance=0,
@@ -607,7 +607,7 @@ class TestClaimLoop(unittest.TestCase):
         self.assertEqual([claim[5] for claim in build.call_args.args[1]], [0])
         self.assertEqual(build.call_args.kwargs["prepay_blocks"], 10)
 
-    def test_a_loan_stays_cash_when_the_estimated_rate_is_flat(self):
+    def test_a_bond_stays_cash_when_the_estimated_rate_is_flat(self):
         build = self._built(
             gap=10,
             balance=10**9,
@@ -617,7 +617,7 @@ class TestClaimLoop(unittest.TestCase):
         )
         self.assertEqual([claim[5] for claim in build.call_args.args[1]], [1])
 
-    def test_a_loan_needs_an_estimated_rate(self):
+    def test_a_bond_needs_an_estimated_rate(self):
         build = self._built(
             gap=10,
             balance=10**9,
@@ -627,7 +627,7 @@ class TestClaimLoop(unittest.TestCase):
         )
         self.assertEqual([claim[5] for claim in build.call_args.args[1]], [1])
 
-    def test_a_loan_needs_a_measured_life(self):
+    def test_a_bond_needs_a_measured_life(self):
         build = self._built(
             gap=10,
             balance=10**9,
@@ -637,9 +637,9 @@ class TestClaimLoop(unittest.TestCase):
         )
         self.assertEqual([claim[5] for claim in build.call_args.args[1]], [1])
 
-    def test_a_rounding_floor_loan_stays_cash(self):
-        # The pre-ceil repayment is 0.33, so the payment is the one-unit
-        # floor. The projected close looks cheap; the loan is still refused.
+    def test_a_rounding_floor_bond_stays_cash(self):
+        # The pre-ceil coupon_payment is 0.33, so the payment is the one-unit
+        # floor. The projected redemption looks cheap; the bond is still refused.
         build = self._built(
             gap=10,
             balance=10**9,
@@ -649,9 +649,9 @@ class TestClaimLoop(unittest.TestCase):
         )
         self.assertEqual([claim[5] for claim in build.call_args.args[1]], [1])
 
-    def _repay_node(self, autopay=True, height=80):
+    def _coupon_node(self, autopay=True, height=80):
         return SimpleNamespace(
-            config=SimpleNamespace(chain_id=1, storage_loan_autopay=autopay),
+            config=SimpleNamespace(chain_id=1, storage_bond_autopay=autopay),
             storage_public_key_bytes=A,
             storage_secret_key=object(),
             storage_claim_bid=0,
@@ -663,151 +663,151 @@ class TestClaimLoop(unittest.TestCase):
             latest_block=self._head(height),
         )
 
-    def _send_repays(self, node, loans, balance, book, fee=lambda n: 0):
+    def _send_coupons(self, node, bonds, balance, book, fee=lambda n: 0):
         sent = []
 
-        def build(node_, loan_id, amount, counter):
+        def build(node_, bond_id, amount, counter):
             return SimpleNamespace(
-                expr=lambda: None, loan_id=loan_id, amount=amount
+                expr=lambda: None, bond_id=bond_id, amount=amount
             )
 
-        with patch.object(claim_mod, "_repay_tx", side_effect=build), patch.object(
+        with patch.object(claim_mod, "_coupon_tx", side_effect=build), patch.object(
             claim_mod, "_tree_bytes", lambda expr: 100
         ), patch.object(claim_mod, "storage_fee", fee), patch(
             "astreum.consensus.transaction.send.send_transaction"
         ) as send:
             send.side_effect = lambda n, tx: sent.append(tx)
-            count = claim_mod._send_repays(
-                node, node.latest_block, loans, balance, book
+            count = claim_mod._send_coupons(
+                node, node.latest_block, bonds, balance, book
             )
         return count, sent
 
     def test_autopay_off_sends_nothing(self):
-        node = self._repay_node(autopay=False)
+        node = self._coupon_node(autopay=False)
         book = {"target_runway": 50, "worst_runway": 0, "rows": []}
-        count, sent = self._send_repays(node, [_loan(B)], 10**9, book)
+        count, sent = self._send_coupons(node, [_bond(B)], 10**9, book)
         self.assertEqual(count, 0)
         self.assertEqual(sent, [])
 
     def test_autopay_waits_at_half_the_target(self):
-        node = self._repay_node()
+        node = self._coupon_node()
         book = {"target_runway": 50, "worst_runway": 25, "rows": []}
-        count, sent = self._send_repays(node, [_loan(B)], 10**9, book)
+        count, sent = self._send_coupons(node, [_bond(B)], 10**9, book)
         self.assertEqual(count, 0)
         self.assertEqual(sent, [])
 
-    def test_autopay_waits_for_the_previous_repays(self):
-        node = self._repay_node()
+    def test_autopay_waits_for_the_previous_pays_coupons(self):
+        node = self._coupon_node()
         node.storage_outstanding_counters = [0]
         book = {"target_runway": 50, "worst_runway": 0, "rows": []}
-        count, sent = self._send_repays(node, [_loan(B)], 10**9, book)
+        count, sent = self._send_coupons(node, [_bond(B)], 10**9, book)
         self.assertEqual(count, 0)
         self.assertEqual(sent, [])
 
-    def test_autopay_repays_each_loan_most_overdue_first(self):
-        node = self._repay_node()
-        loans = [_loan(A, paid_until=90), _loan(B, paid_until=80)]
+    def test_autopay_pays_coupons_each_bond_most_overdue_first(self):
+        node = self._coupon_node()
+        bonds = [_bond(A, paid_until=90), _bond(B, paid_until=80)]
         book = {"target_runway": 50, "worst_runway": 0, "rows": []}
-        count, sent = self._send_repays(node, loans, 10**9, book)
+        count, sent = self._send_coupons(node, bonds, 10**9, book)
         self.assertEqual(count, 2)
-        self.assertEqual([tx.loan_id for tx in sent], [B, A])
+        self.assertEqual([tx.bond_id for tx in sent], [B, A])
         self.assertEqual([tx.amount for tx in sent], [500, 400])
 
     def test_autopay_caps_the_total_by_the_balance(self):
-        node = self._repay_node()
-        loans = [_loan(A, paid_until=90), _loan(B, paid_until=80)]
+        node = self._coupon_node()
+        bonds = [_bond(A, paid_until=90), _bond(B, paid_until=80)]
         book = {"target_runway": 50, "worst_runway": 0, "rows": []}
-        count, sent = self._send_repays(node, loans, 25, book)
+        count, sent = self._send_coupons(node, bonds, 25, book)
         self.assertEqual(count, 1)
-        self.assertEqual([tx.loan_id for tx in sent], [B])
+        self.assertEqual([tx.bond_id for tx in sent], [B])
         self.assertEqual([tx.amount for tx in sent], [20])
 
     def test_autopay_reserves_the_transaction_cost(self):
-        node = self._repay_node()
+        node = self._coupon_node()
         book = {"target_runway": 50, "worst_runway": 0, "rows": []}
         # The cost is 200 and service is 12, so the minimum is 17 blocks and
         # the balance funds exactly that. Without the reservation the cap
         # would spend the cost twice and send 33 blocks.
-        count, sent = self._send_repays(
-            node, [_loan(B, paid_until=80)], 404, book, fee=lambda n: 100
+        count, sent = self._send_coupons(
+            node, [_bond(B, paid_until=80)], 404, book, fee=lambda n: 100
         )
         self.assertEqual(count, 1)
         self.assertEqual([tx.amount for tx in sent], [170])
 
     def test_autopay_buys_enough_blocks_to_cover_the_transaction(self):
-        node = self._repay_node()
+        node = self._coupon_node()
         book = {"target_runway": 50, "worst_runway": 0, "rows": []}
-        count, sent = self._send_repays(
-            node, [_loan(B, paid_until=80)], 10**9, book, fee=lambda n: 1000
+        count, sent = self._send_coupons(
+            node, [_bond(B, paid_until=80)], 10**9, book, fee=lambda n: 1000
         )
         self.assertEqual(count, 1)
         cost = 2000
         self.assertGreaterEqual(sent[0].amount // 10, (cost + 11) // 12)
 
-    def _close_book(self, price=100, close=True, loan_id=B):
+    def _redeem_book(self, price=100, redeem=True, bond_id=B):
         return {
             "rows": [
                 {
-                    "loan_id": loan_id,
-                    "close": close,
-                    "close_price": price,
-                    "close_break_even": Fraction(10),
+                    "bond_id": bond_id,
+                    "redeem": redeem,
+                    "redemption_price": price,
+                    "redemption_break_even": Fraction(10),
                 }
             ]
         }
 
-    def _send_closes(self, node, balance, book, fee=lambda n: 0):
+    def _send_redeems(self, node, balance, book, fee=lambda n: 0):
         sent = []
 
-        def build(node_, loan_id, amount, counter):
+        def build(node_, bond_id, amount, counter):
             return SimpleNamespace(
                 expr=lambda: None, amount=amount, counter=counter
             )
 
-        with patch.object(claim_mod, "_close_tx", side_effect=build), patch.object(
+        with patch.object(claim_mod, "_redeem_tx", side_effect=build), patch.object(
             claim_mod, "_tree_bytes", lambda expr: 100
         ), patch.object(claim_mod, "storage_fee", fee), patch(
             "astreum.consensus.transaction.send.send_transaction"
         ) as send:
             send.side_effect = lambda n, tx: sent.append(tx)
-            spent = claim_mod._send_closes(
+            spent = claim_mod._send_redeems(
                 node, node.latest_block, balance, book
             )
         return spent, sent
 
-    def test_close_is_sent_when_the_loan_is_marked(self):
-        node = self._repay_node()
-        spent, sent = self._send_closes(node, 1000, self._close_book())
+    def test_redeem_is_sent_when_the_bond_is_marked(self):
+        node = self._coupon_node()
+        spent, sent = self._send_redeems(node, 1000, self._redeem_book())
         self.assertEqual(spent, 100)
         self.assertEqual(len(sent), 1)
         self.assertEqual(sent[0].amount, 100)
 
-    def test_close_is_off_when_autopay_is_off(self):
-        node = self._repay_node(autopay=False)
-        spent, sent = self._send_closes(node, 1000, self._close_book())
+    def test_redeem_is_off_when_autopay_is_off(self):
+        node = self._coupon_node(autopay=False)
+        spent, sent = self._send_redeems(node, 1000, self._redeem_book())
         self.assertEqual(spent, 0)
         self.assertEqual(sent, [])
 
-    def test_close_is_skipped_when_the_balance_is_short(self):
-        node = self._repay_node()
-        spent, sent = self._send_closes(
-            node, 50, self._close_book(), fee=lambda n: 100
+    def test_redeem_is_skipped_when_the_balance_is_short(self):
+        node = self._coupon_node()
+        spent, sent = self._send_redeems(
+            node, 50, self._redeem_book(), fee=lambda n: 100
         )
         self.assertEqual(spent, 0)
         self.assertEqual(sent, [])
 
-    def test_close_waits_when_the_loan_is_not_marked(self):
-        node = self._repay_node()
-        spent, sent = self._send_closes(
-            node, 1000, self._close_book(close=False)
+    def test_redeem_waits_when_the_bond_is_not_marked(self):
+        node = self._coupon_node()
+        spent, sent = self._send_redeems(
+            node, 1000, self._redeem_book(redeem=False)
         )
         self.assertEqual(spent, 0)
         self.assertEqual(sent, [])
 
-    def test_close_releases_its_counter_on_a_send_failure(self):
-        node = self._repay_node()
+    def test_redeem_releases_its_counter_on_a_send_failure(self):
+        node = self._coupon_node()
         node.storage_outstanding_counters = []
-        with patch.object(claim_mod, "_close_tx", return_value=SimpleNamespace(
+        with patch.object(claim_mod, "_redeem_tx", return_value=SimpleNamespace(
             expr=lambda: None, amount=100, counter=0
         )), patch.object(
             claim_mod, "_tree_bytes", lambda expr: 100
@@ -815,8 +815,8 @@ class TestClaimLoop(unittest.TestCase):
             "astreum.consensus.transaction.send.send_transaction",
             side_effect=RuntimeError("down"),
         ):
-            spent = claim_mod._send_closes(
-                node, node.latest_block, 1000, self._close_book()
+            spent = claim_mod._send_redeems(
+                node, node.latest_block, 1000, self._redeem_book()
             )
         self.assertEqual(spent, 0)
         self.assertEqual(node.storage_outstanding_counters, [])
@@ -925,7 +925,7 @@ class TestClaimLoop(unittest.TestCase):
         )
         self.assertEqual(entries, [entry])
 
-    def test_due_lane_whose_rent_cannot_service_its_loan_is_not_claimed(self):
+    def test_due_lane_whose_rent_cannot_service_its_bond_is_not_claimed(self):
         from astreum.storage.workers.claim_schedule import LaneChoice
 
         build = MagicMock(return_value=[])

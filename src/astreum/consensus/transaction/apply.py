@@ -27,24 +27,24 @@ from astreum.consensus.transaction.storage.initial import (
     storage_walk_size,
 )
 from astreum.consensus.transaction.storage.payment import handle_storage_payment_contract
-from astreum.consensus.transaction.treasury.borrow import handle_treasury_borrow
+from astreum.consensus.transaction.treasury.issue import handle_treasury_issue
 from astreum.consensus.transaction.bloom.pending import (
     finalize_pending_bloom_inserts,
     pending_bloom_fee,
 )
 from astreum.consensus.transaction.treasury.record import (
-    LoanType,
-    TreasuryLoanRecord,
+    BondType,
+    TreasuryBondRecord,
     TreasuryUserRecord,
     load_user_record,
 )
-from astreum.consensus.transaction.treasury.loans import write_user_loan
+from astreum.consensus.transaction.treasury.bonds import write_user_bond
 from astreum.consensus.transaction.treasury.utils import (
     _PendingNodes,
-    insurance_interval_fee,
+    default_premium,
 )
-from astreum.consensus.transaction.treasury.close import handle_treasury_close
-from astreum.consensus.transaction.treasury.repay import handle_treasury_repay
+from astreum.consensus.transaction.treasury.redeem import handle_treasury_redeem
+from astreum.consensus.transaction.treasury.coupon import handle_treasury_coupon
 from astreum.consensus.transaction.treasury.buy import handle_treasury_buy
 from astreum.consensus.transaction.treasury.claim import handle_treasury_claim
 from astreum.consensus.transaction.fees import settle_fees
@@ -55,15 +55,15 @@ def _claim_fee_per_block(claim_fee: int, rate: Fraction) -> int:
     """Return the per-block service of a financed claim storage fee.
 
     The service is ``ceil(claim_fee * r)`` with ``r`` the block's
-    settlement rate, as the plan fixes it.
+    discount rate, as the plan fixes it.
 
     Args:
         claim_fee: The claim's storage fee ``C``.
-        rate: The block's settlement rate ``r``, an exact `Fraction`.
+        rate: The block's discount rate ``r``, an exact `Fraction`.
 
     Returns:
         The per-block payment. Zero when the rate or the fee is not
-        positive; the caller fails the origination when the rate is zero.
+        positive; the caller fails the issue when the rate is zero.
     """
     if claim_fee <= 0 or rate <= 0:
         return 0
@@ -110,16 +110,16 @@ def _claim_fee_shares(
     return shares
 
 
-def _claim_loan_terms(
+def _claim_bond_terms(
     *,
     financed_total: int,
     rate: Fraction,
     prepay_blocks: int,
     claim_fee: int,
 ) -> tuple[int, int] | None:
-    """Return ``(principal, payment_per_block)`` for a prepaid claim loan.
+    """Return ``(principal, coupon_per_block)`` for a prepaid claim bond.
 
-    The loan solves ``payment = ceil((financed_total + prepay_blocks *
+    The bond solves ``payment = ceil((financed_total + prepay_blocks *
     payment) * rate)``, starting from ``ceil(financed_total * rate)``. The
     iteration is monotone and ``prepay_blocks * rate < 1`` makes it converge.
 
@@ -129,13 +129,13 @@ def _claim_loan_terms(
     payment``.
 
     Args:
-        financed_total: The fee share the loan finances.
-        rate: The block's settlement rate, an exact `Fraction`.
+        financed_total: The fee share the bond finances.
+        rate: The block's discount rate, an exact `Fraction`.
         prepay_blocks: The service paid ahead, in blocks.
         claim_fee: The claim's storage fee ``C``.
 
     Returns:
-        ``(principal, payment_per_block)``, or None when the loan cannot be
+        ``(principal, coupon_per_block)``, or None when the bond cannot be
         priced or the prepayment breaks the cap.
     """
     if financed_total <= 0 or rate <= 0 or prepay_blocks < 0 or claim_fee <= 0:
@@ -239,7 +239,7 @@ def _apply_tx_effects(
     tx_fee = bid if not nested else 0
 
     # A claim's fee is elected by its amount when it applies: zero finances
-    # its storage fee as a loan, an amount of at least that fee pays it. The
+    # its storage fee as a bond, an amount of at least that fee pays it. The
     # cash fees (the base fee) are still owed and are checked after the
     # handler credits the claim's payout.
     claim_elects_fee = (
@@ -256,14 +256,14 @@ def _apply_tx_effects(
     transfer_amount = transaction.amount
     if transaction.code in (
         TransactionCode.CHANNEL_WITHDRAW,
-        TransactionCode.TREASURY_BORROW,
+        TransactionCode.TREASURY_ISSUE,
         TransactionCode.TREASURY_BUY,
     ):
         transfer_amount = 0
 
     # A claim's fee split: zero for every other transaction. Set when the
     # receipt prices the claim, and used to settle the cash share and to
-    # originate the financed loan.
+    # issue the financed bond.
     claim_fee = 0
     claim_rate = Fraction(0)
     claim_cash_total = 0
@@ -471,12 +471,12 @@ def _apply_tx_effects(
                 recipient_account.data_hash = stake_trie.root_hash or ZERO32
                 recipient_account.balance += transfer_amount
 
-        case TransactionCode.TREASURY_BORROW:
+        case TransactionCode.TREASURY_ISSUE:
             transfer_amount = 0
             treasury_account = block.accounts.get_account(address=TREASURY_ADDRESS, node=node)
             recipient_account = treasury_account
             if receipt_status == STATUS_SUCCESS:
-                receipt_status = handle_treasury_borrow(
+                receipt_status = handle_treasury_issue(
                     node=node,
                     block=block,
                     transaction=transaction,
@@ -485,12 +485,12 @@ def _apply_tx_effects(
                     treasury_account=treasury_account,
                 )
 
-        case TransactionCode.TREASURY_CLOSE:
+        case TransactionCode.TREASURY_REDEEM:
             treasury_account = block.accounts.get_account(address=TREASURY_ADDRESS, node=node)
             if treasury_account is not None:
                 recipient_account = treasury_account
             if receipt_status == STATUS_SUCCESS:
-                receipt_status = handle_treasury_close(
+                receipt_status = handle_treasury_redeem(
                     node=node,
                     block=block,
                     transaction=transaction,
@@ -500,12 +500,12 @@ def _apply_tx_effects(
             else:
                 transfer_amount = 0
 
-        case TransactionCode.TREASURY_REPAY:
+        case TransactionCode.TREASURY_COUPON:
             treasury_account = block.accounts.get_account(address=TREASURY_ADDRESS, node=node)
             if transaction.recipient == TREASURY_ADDRESS:
                 recipient_account = treasury_account
             if receipt_status == STATUS_SUCCESS:
-                receipt_status = handle_treasury_repay(
+                receipt_status = handle_treasury_coupon(
                     node=node,
                     block=block,
                     transaction=transaction,
@@ -789,7 +789,7 @@ def _apply_tx_effects(
             receipt = _build_receipt(current_storage_fee)
         current_storage_fee = receipt.storage_fee
 
-        # Claim origination: the claim items carry the payment mode, and the
+        # Claim issuance: the claim items carry the payment mode, and the
         # transaction header carries the prepayment. The fee is split by
         # encoded weight once the receipt fixes C. The base fee is never part
         # of C; it is paid in cash like every transaction's base fee.
@@ -818,7 +818,7 @@ def _apply_tx_effects(
                     if financed_total == 0 and prepay_blocks > 0:
                         receipt_status = STATUS_FAILED
                     elif financed_total > 0:
-                        terms = _claim_loan_terms(
+                        terms = _claim_bond_terms(
                             financed_total=financed_total,
                             rate=claim_rate,
                             prepay_blocks=prepay_blocks,
@@ -922,8 +922,8 @@ def _apply_tx_effects(
         sender_account.balance -= settlement.total
         storage_account.balance += settlement.storage_fee
 
-    # Claim-cost origination: a financed claim writes its CLAIM_COST loan
-    # once the receipt is final. The loan is bookkeeping: the fee is already
+    # Claim-cost issuance: a financed claim writes its CLAIM_COST bond
+    # once the receipt is final. The bond is bookkeeping: the fee is already
     # booked in the receipt for fee income and the statistics, and no
     # cash moved for it.
     if not nested and claim_financed and receipt_status == STATUS_SUCCESS:
@@ -932,36 +932,36 @@ def _apply_tx_effects(
         )
         if treasury_account is None:
             treasury_account = create_account()
-        # One estimator prices every insured loan: the same smoothed blend of
+        # One estimator prices every insured bond: the same smoothed blend of
         # the claimant's own history and the global counters, applied to the
-        # loan principal and rounded up. Earlier transactions of this block
+        # bond principal and rounded up. Earlier transactions of this block
         # may have written the record, so read the pending exprs first.
         lookup = _PendingNodes(node, block.pending_exprs)
-        borrower_record = load_user_record(
+        issuer_record = load_user_record(
             lookup, treasury_account.data, transaction.sender, contact=block.contact
         )
-        premium = insurance_interval_fee(
+        premium = default_premium(
             principal=claim_principal,
-            loaned=borrower_record.loaned if borrower_record is not None else 0,
-            defaulted=borrower_record.defaulted if borrower_record is not None else 0,
+            issued=issuer_record.issued if issuer_record is not None else 0,
+            defaulted=issuer_record.defaulted if issuer_record is not None else 0,
             block=block,
         )
-        loan = TreasuryLoanRecord(
-            creation_block_number=int(block.height),
-            loan_type=LoanType.CLAIM_COST,
-            discounted_amount=claim_principal,
-            payment_amount=claim_payment,
-            paid_until_block=claim_pointer,
-            owner=TREASURY_ADDRESS,
-            insurance_interval_fee=premium if premium is not None else 0,
+        bond = TreasuryBondRecord(
+            issue_block=int(block.height),
+            bond_type=BondType.CLAIM_COST,
+            face_value=claim_principal,
+            coupon=claim_payment,
+            coupon_paid_until=claim_pointer,
+            holder=TREASURY_ADDRESS,
+            default_premium=premium if premium is not None else 0,
         )
-        write_user_loan(
+        write_user_bond(
             node=node,
             treasury_account=treasury_account,
-            borrower=transaction.sender,
-            user_record=borrower_record,
-            loan_transaction_id=transaction_hash,
-            loan=loan,
+            issuer=transaction.sender,
+            user_record=issuer_record,
+            bond_transaction_id=transaction_hash,
+            bond=bond,
             pending_exprs=block.pending_exprs,
             contact=block.contact,
         )

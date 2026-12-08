@@ -20,7 +20,7 @@ from astreum.consensus.models.receipt import STATUS_FAILED, STATUS_SUCCESS
 from astreum.consensus.transaction import apply_transaction, create_transaction
 from astreum.consensus.transaction.code import TransactionCode
 from astreum.consensus.transaction.apply import make_involved_variants as _real_variants
-from astreum.consensus.transaction.treasury.record import LoanType, TreasuryLoanRecord
+from astreum.consensus.transaction.treasury.record import BondType, TreasuryBondRecord
 from astreum.expression import NIL
 from astreum.machine.parser import parse
 from astreum.machine.tokenizer import tokenize
@@ -34,7 +34,7 @@ from _helpers import (
     seed_sender_account,
     seed_storage_account,
     seed_treasury_account,
-    seed_user_with_loan,
+    seed_user_with_bond,
     store_tx,
 )
 
@@ -248,36 +248,36 @@ class TestInvolved(_Base):
         self.assertEqual(self.block.involved_accounts, set())
         self.assertFalse(self._in_tree(_real_variants(tx_hash, third)[1]))
 
-    def test_loan_owner_is_involved(self):
-        owner = os.urandom(32)
+    def test_bond_owner_is_involved(self):
+        holder = os.urandom(32)
         self._use_block(make_block(self.node, self.prev_block, height=20))
         seed_storage_account(self.block)
-        self.block.accounts.set_account(owner, create_account(balance=0))
+        self.block.accounts.set_account(holder, create_account(balance=0))
         sender_pk, sender_key = seed_sender_account(self.block, balance=100_000_000)
-        loan_tx_id = os.urandom(32)
-        # TODO(Plan 2 Task 3): tune this fixture to the perpetual repay rules.
-        loan = TreasuryLoanRecord(
-            creation_block_number=0, loan_type=LoanType.SECURED,
-            discounted_amount=400, payment_amount=100, paid_until_block=2,
-            owner=owner,
+        bond_tx_id = os.urandom(32)
+        # TODO(Plan 2 Task 3): tune this fixture to the perpetual coupon rules.
+        bond = TreasuryBondRecord(
+            issue_block=0, bond_type=BondType.SECURED,
+            face_value=400, coupon=100, coupon_paid_until=2,
+            holder=holder,
         )
         treasury = seed_treasury_account(self.node, self.block, treasury_balance=100_000)
-        seed_user_with_loan(
+        seed_user_with_bond(
             self.node, treasury, sender=sender_pk, user_balance=10_000,
-            loan_tx_id=loan_tx_id, loan=loan,
+            bond_tx_id=bond_tx_id, bond=bond,
         )
         tx = create_transaction(
             chain_id=1, counter=0, sender=sender_pk, recipient=TREASURY_ADDRESS,
-            amount=100, code=TransactionCode.TREASURY_REPAY,
-            loan_transaction_id=loan_tx_id, secret_key=sender_key,
+            amount=100, code=TransactionCode.TREASURY_COUPON,
+            bond_transaction_id=bond_tx_id, secret_key=sender_key,
         )
         tx_hash = store_tx(self.node, tx)
         apply_transaction(self.node, self.block, tx_hash)
         self.assertEqual(self.block.receipts[-1].status, STATUS_SUCCESS)
-        block_element, tx_element = _real_variants(tx_hash, owner)
+        block_element, tx_element = _real_variants(tx_hash, holder)
         self.assertTrue(self._in_tree(block_element))
         self.assertTrue(self._in_tree(tx_element))
-        self.assertEqual(self.block.involved_accounts, {owner})
+        self.assertEqual(self.block.involved_accounts, {holder})
 
 
 class TestBuilderVerifierAgree(unittest.TestCase):

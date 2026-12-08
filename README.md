@@ -145,21 +145,23 @@ The node must already be connected and have a `latest_block`; otherwise the func
 
 ## Treasury Overview
 
-The treasury account (`TREASURY_ADDRESS`) tracks per-participant state in a `TreasuryUserRecord`, keyed by address inside the treasury account's own data trie: staked `balance`, a `loans_root_hash` trie of secured and unsecured loans, `total_interest_paid`, and two unsecured-lending counters — `loaned` and `defaulted` (see below).
+The treasury account (`TREASURY_ADDRESS`) tracks per-participant state in a `TreasuryUserRecord`, keyed by address inside the treasury account's own data trie: staked `balance`, a `bonds_root_hash` trie of secured and unsecured bonds, `total_coupons_paid`, and two unsecured-lending counters — `issued` and `defaulted` (see below).
 
-A loan is perpetual: it has no term and no payment count. `TreasuryLoanRecord` has eight fields: `creation_block_number`, `loan_type`, `discounted_amount` (the principal `L` the loan is written for: the secured handler disburses it, an unsecured principal is minted, and a claim-cost principal is the financed storage fee — no discount applies), `payment_amount` (the per-block payment), `paid_until_block` (the last block whose payment is settled; `0` once closed), `insurance_interval_fee` (the per-interval insurance premium collected with the service), `missed_count` (overdue blocks written off), and `owner` (the treasury at origination, the buyer after a buyout).
+A bond is perpetual: it has no term, no maturity and no final lump sum. `TreasuryBondRecord` has eight fields: `issue_block`, `bond_type`, `face_value` (the par value `L` the bond is written for: the secured handler disburses it, an unsecured face value is minted, and a claim-cost face value is the financed storage fee — no discount applies), `coupon` (the fixed payment per block), `coupon_paid_until` (the last block whose coupon is settled; `0` once redeemed), `default_premium` (the per-block insurance premium collected with the coupon), `missed_coupons` (overdue blocks written off), and `holder` (the treasury at issue, the buyer after a purchase).
 
-### Borrowing (`TREASURY_BORROW`)
+The coupon never repays the face value: a perpetual bond pays interest forever. The whole payment is the coupon.
 
-`transaction.amount` is the principal `L`. A borrow locks the per-block payment at the discount rate of its origination block, `r_q = calculate_quote_rate(block)`:
+### Issuing (`TREASURY_ISSUE`)
+
+`transaction.amount` is the face value `L`. An issue locks the coupon at the discount rate of its issue block, `r = calculate_rate_fraction(block)`:
 
 ```
-payment_amount = ceil(L * r_q)
+coupon = ceil(L * r)
 ```
 
-The discount rate is `r_q = r * (1 - (1 + r)^(-h))`, where the return rate `r` is the previous block's `cumulative_total_fee / cumulative_total_balance` and `h` is the block height. At genesis `r` is zero, so `r_q` is zero and no borrow is priced until the first fee is paid.
+The discount rate is `r = weighted_fees / weighted_balance`, read from the previous block's statistics. It is zero when the previous block has no statistics or the weighted balance is zero, so no issue is priced until the first fee is paid.
 
-The new loan records `paid_until_block = current_height`. A **secured** borrow (`loan_type=SECURED`) posts the borrower's staked balance as collateral: the handler requires `balance - sum of open secured principal >= L`, and the treasury must hold `L`, which is paid to the borrower. An **unsecured** borrow (`loan_type=UNSECURED`) is **uncapped**: it needs no collateral and no guarantor. The treasury **mints** the principal, so `L` is credited to the borrower and the treasury is not debited; the chain's total balance grows by `L`.
+The new bond records `coupon_paid_until = current_height`. A **secured** issue (`bond_type=SECURED`) posts the issuer's staked balance as collateral: the handler requires `balance - sum of open secured face value >= L`, and the treasury must hold `L`, which is paid to the issuer. An **unsecured** issue (`bond_type=UNSECURED`) is **uncapped**: it needs no collateral and no guarantor. The treasury **mints** the face value, so `L` is credited to the issuer and the treasury is not debited; the chain's total balance grows by `L`.
 
 ```python
 tx = create_transaction(
@@ -167,63 +169,70 @@ tx = create_transaction(
     counter=sender_account.counter + 1,
     sender=sender_public_key,
     recipient=TREASURY_ADDRESS,
-    code=TransactionCode.TREASURY_BORROW,
-    amount=1_000,                         # principal L
-    loan_type=LoanType.UNSECURED,
+    code=TransactionCode.TREASURY_ISSUE,
+    amount=1_000,                         # face value L
+    bond_type=BondType.UNSECURED,
 )
 tx.sign(sender_key)
 ```
 
-The **per-interval insurance premium** is the whole cost of an unsecured loan. It is derived entirely from network history — no fixed rate is set by either party:
+The **per-block insurance premium** is the whole cost of an unsecured bond. It is derived entirely from network history — no fixed rate is set by either party:
 
 ```
-insurance_interval_fee = ceil(principal * (borrower.defaulted * gc + gd) / (borrower.loaned * gc + gl))
+default_premium = ceil(face_value * (issuer.defaulted * gc + gd) / (issuer.issued * gc + gl))
 ```
 
-where `gc`/`gd`/`gl` are the block's running `global_loan_count`/`global_defaulted`/`global_loaned` totals. A first-ever unsecured loan on the network (`gc == 0`) pays a zero premium. The premium is recorded on the loan and collected with the service at repay and netting; it is never deducted from the principal at origination. **Premiums are treasury income, like fees**: the treasury account's balance receives them. There is no insurance fund and no premium ledger. A premium at or above the principal fails the borrow.
+where `gc`/`gd`/`gl` are the block's running `global_bond_count`/`global_defaulted`/`global_issued` totals. A first-ever unsecured bond on the network (`gc == 0`) pays a zero premium. The premium is recorded on the bond and collected with the coupon at payment and netting; it is never deducted from the face value at issue. **Premiums are treasury income, like fees**: the treasury account's balance receives them. There is no insurance fund and no premium ledger. A premium at or above the face value fails the issue.
 
-A **claim-cost** loan (`CLAIM_COST`) is insured too. Its premium is the same estimator applied to the financed storage fee `C`: `insurance_interval_fee = ceil(C * (borrower.defaulted * gc + gd) / (borrower.loaned * gc + gl))`.
+A **claim-cost** bond (`CLAIM_COST`) is insured too. Its premium is the same estimator applied to the financed storage fee `C`: `default_premium = ceil(C * (issuer.defaulted * gc + gd) / (issuer.issued * gc + gl))`.
 
-### `TREASURY_REPAY`
+### `TREASURY_COUPON`
 
-A repayment references the loan with `loan_transaction_id` and must be a positive whole multiple of `payment_amount`. Each `payment_amount` buys one block:
+A coupon payment references the bond with `bond_transaction_id` and must be a positive whole multiple of `coupon`. Each `coupon` buys one block:
 
 ```
-blocks_paid = transaction.amount // payment_amount
-paid_until_block += blocks_paid
+blocks_paid = transaction.amount // coupon
+coupon_paid_until += blocks_paid
 ```
 
-The pointer can pass `current_height`, so a borrower can prepay any whole number of blocks to avoid lateness. The whole payment is interest: it is credited to the treasury (or to `loan.owner` after a buyout) and added to the borrower's `total_interest_paid`. A secured loan's overdue blocks stay charged and are collected at close. An unsecured loan's overdue blocks are written off instead: the handler advances the pointer to `current_height`, adds the overdue count to `missed_count`, and adds `overdue_blocks * payment_amount` to the borrower's `defaulted` and the block's `global_defaulted` (both permanent).
+The pointer can pass `current_height`, so an issuer can prepay any whole number of blocks to avoid lateness. The whole payment is the coupon: it is credited to the treasury (or to `bond.holder` after a purchase) and added to the issuer's `total_coupons_paid`. A secured bond's overdue blocks stay charged and are collected at redemption. An unsecured bond's overdue blocks are written off instead: the handler advances the pointer to `current_height`, adds the overdue count to `missed_coupons`, and adds `overdue_blocks * coupon` to the issuer's `defaulted` and the block's `global_defaulted` (both permanent).
 
-### `TREASURY_CLOSE`
+### `TREASURY_REDEEM`
 
-A close references the loan with `loan_transaction_id`, requires `transaction.amount` to cover the cost, refunds the excess to the sender, and sets `paid_until_block = 0`.
+A redemption references the bond with `bond_transaction_id`, requires `transaction.amount` to cover the cost, refunds the excess to the sender, and sets `coupon_paid_until = 0`. The issuer must send it: the handler reads the bond from the sender's own record.
 
-- **Secured:** `total_cost = L + max(0, current_height - paid_until_block) * payment_amount`. The treasury receives `L`; the loan owner (or the treasury) receives the catch-up, which is added to `total_interest_paid`.
-- **Unsecured:** `total_cost = L`. The overdue blocks are written off, not collected: the overdue count is added to `missed_count`, and `overdue_blocks * payment_amount` is added to the borrower's `defaulted` and the block's `global_defaulted`.
+Every type is priced at the present value of the remaining coupon stream, at the discount rate of the redeeming block:
+
+```
+price = ceil(coupon / r)     # r = calculate_rate_fraction(block)
+```
+
+- **Secured:** `total_cost = price + max(0, current_height - coupon_paid_until) * coupon`. The catch-up is the accrued coupons; it is added to `total_coupons_paid`.
+- **Unsecured:** `total_cost = price`. The overdue blocks are written off, not collected: the overdue count is added to `missed_coupons`, and `overdue_blocks * coupon` is added to the issuer's `defaulted` and the block's `global_defaulted`.
+- **Claim-cost:** `total_cost = price`. Nothing remains owed, so no arrears are written off.
+
+The whole cost goes to the bond's holder.
 
 ### `TREASURY_BUY`
 
-A buyout references the loan with `loan_transaction_id`, requires `loan.owner != sender`, and prices the service stream at the discount rate of the buying block:
+A purchase references the bond with `bond_transaction_id`, requires `bond.holder != sender`, and prices the coupon stream at the discount rate of the buying block, by the same formula as a redemption.
 
-```
-price = ceil(payment_amount / r_q)     # r_q = calculate_quote_rate(block)
-```
+The buyer pays `price`; the excess of `transaction.amount` over `price` stays with the buyer. The price goes to the current `bond.holder` (or to the treasury), and `bond.holder` becomes the sender.
 
-The buyer pays `price`; the excess of `transaction.amount` over `price` stays with the buyer. The price goes to the current `loan.owner` (or to the treasury), and `loan.owner` becomes the sender.
+The path serves two cases. A third party **purchases** the bond from its holder. The issuer may also buy its own bond back — a **buyback** — which pairs the same price with ownership by the issuer.
 
 ### `TREASURY_CLAIM`
 
-A claim references the loan with `loan_transaction_id` and pays its overdue blocks:
+A claim references the bond with `bond_transaction_id` and pays its overdue blocks:
 
 ```
-payout = max(0, current_height - paid_until_block) * payment_amount
+payout = max(0, current_height - coupon_paid_until) * coupon
 ```
 
-- **Secured:** only the non-treasury owner may claim. The treasury pays `payout` to the owner, and a claim writes nothing off: secured arrears are interest, not a default.
-- **Insured (`UNSECURED` or `CLAIM_COST`):** initiation is permissionless — any sender may claim and pays the claim's own fees. The missed service is **minted** to the loan's owner, so the treasury is not debited and the chain's total balance grows by `payout`; a treasury-owned loan pays the treasury. The payout is the write-off event: the overdue count is added to `missed_count`, and `payout` is added to the borrower's `defaulted` and the block's `global_defaulted`. No premium is collected by the claim.
+- **Secured:** only the non-treasury holder may claim. The treasury pays `payout` to the holder, and a claim writes nothing off: secured arrears are coupons, not a default.
+- **Insured (`UNSECURED` or `CLAIM_COST`):** initiation is permissionless — any sender may claim and pays the claim's own fees. The missed coupon is **minted** to the bond's holder, so the treasury is not debited and the chain's total balance grows by `payout`; a treasury-owned bond pays the treasury. The payout is the write-off event: the overdue count is added to `missed_coupons`, and `payout` is added to the issuer's `defaulted` and the block's `global_defaulted`. No premium is collected by the claim.
 
-Both paths set `paid_until_block = current_height`. A claim with no arrears fails, and a closed loan fails.
+Both paths set `coupon_paid_until = current_height`. A claim with no arrears fails, and a redeemed bond fails.
 
 
 ## Query API

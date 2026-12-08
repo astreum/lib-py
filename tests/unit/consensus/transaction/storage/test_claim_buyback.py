@@ -1,29 +1,29 @@
-"""A `CLAIM_COST` loan buys out at the settlement rate and ends.
+"""A `CLAIM_COST` bond buys out at the discount rate and ends.
 
 The rules under test (Plan B, Task 5, Spec 3):
 
-- A buyout pays ``ceil(payment_amount / r)``, the loan's payment stream
-  discounted at the closing rate, to the loan's ``owner``. The treasury is
-  paid when it owns the loan, the buyer when the loan was sold. The price
-  never re-derives the payment from the principal: a loan opened at one
+- A buyback pays ``ceil(coupon / r)``, the bond's coupon stream
+  discounted at the closing rate, to the bond's ``holder``. The treasury is
+  paid when it owns the bond, the buyer when the bond was sold. The price
+  never re-derives the payment from the principal: a bond opened at one
   rate pays the same stream at a later one.
 - The price does not depend on the block height. At one rate it is the
   same at every height.
-- The loan ends with the closed sentinel ``paid_until_block = 0``. Nothing
+- The bond ends with the redeemed sentinel ``coupon_paid_until = 0``. Nothing
   of it is owed after that: a later settlement nets no service, and a second
-  buyout is rejected.
+  buyback is rejected.
 - The payment is the exact price: the receipt refunds the excess of the
-  transaction amount over it, and a short amount fails without moving owner
+  transaction amount over it, and a short amount fails without moving holder
   money.
-- Only the borrower can buy out the debt. It is the borrower's personal
-  debt: the loan is looked up in the sender's own treasury record, so a
-  stranger's transaction finds no loan.
-- A borrower who owns the loan pays himself. The price and the refund land
-  on the same account object, so the buyout costs the cash fees only.
-- A zero rate has no price, and the buyout fails closed: no money moves and
-  the loan stays open.
-- The buyout writes no arrears off: ``missed_count``, ``defaulted``, and the
-  global write-off total stay flat, and ``total_interest_paid`` does not
+- Only the issuer can buy out the debt. It is the issuer's personal
+  debt: the bond is looked up in the sender's own treasury record, so a
+  stranger's transaction finds no bond.
+- A issuer who owns the bond pays himself. The price and the refund land
+  on the same account object, so the buyback costs the cash fees only.
+- A zero rate has no price, and the buyback fails closed: no money moves and
+  the bond stays open.
+- The buyback writes no arrears off: ``missed_coupons``, ``defaulted``, and the
+  global write-off total stay flat, and ``total_coupons_paid`` does not
   change. The price is a purchase, not interest.
 
 Rate fixture is hand-checkable. The previous block stores
@@ -48,14 +48,14 @@ from astreum.consensus.constants import TREASURY_ADDRESS
 from astreum.consensus.models.receipt import STATUS_FAILED, STATUS_SUCCESS
 from astreum.consensus.transaction import apply_transaction, create_transaction
 from astreum.consensus.transaction.code import TransactionCode
-from astreum.consensus.transaction.treasury.close import handle_treasury_close
-from astreum.consensus.transaction.treasury.loans import (
-    load_user_loan,
+from astreum.consensus.transaction.treasury.redeem import handle_treasury_redeem
+from astreum.consensus.transaction.treasury.bonds import (
+    load_user_bond,
     settle_claim_payout,
 )
 from astreum.consensus.transaction.treasury.record import (
-    LoanType,
-    TreasuryLoanRecord,
+    BondType,
+    TreasuryBondRecord,
     load_user_record,
 )
 
@@ -68,7 +68,7 @@ from _helpers import (
     seed_sender_account,
     seed_storage_account,
     seed_treasury_account,
-    seed_user_with_loan,
+    seed_user_with_bond,
     store_tx,
 )
 
@@ -80,8 +80,8 @@ PRICE_AT_ONE = 400
 PRICE_AT_TWO = 400
 
 
-class TestClaimBuyout(unittest.TestCase):
-    """A `CLAIM_COST` loan is bought out at the quote and closed."""
+class TestClaimBuyback(unittest.TestCase):
+    """A `CLAIM_COST` bond is bought back at the bond price and redeemed."""
 
     def setUp(self):
         self.node = _FakeNode()
@@ -96,81 +96,81 @@ class TestClaimBuyout(unittest.TestCase):
     # fixtures
     # ------------------------------------------------------------------
 
-    def _seed_loan(
+    def _seed_bond(
         self,
-        borrower: bytes,
+        issuer: bytes,
         *,
         height: int = 1,
-        paid_until_block: int | None = None,
-        owner: bytes = TREASURY_ADDRESS,
+        coupon_paid_until: int | None = None,
+        holder: bytes = TREASURY_ADDRESS,
         principal: int = PRINCIPAL,
         payment: int = PAYMENT,
     ) -> bytes:
-        """Seed one open `CLAIM_COST` loan and return its trie key."""
-        loan_id = os.urandom(32)
-        loan = TreasuryLoanRecord(
-            creation_block_number=height,
-            loan_type=LoanType.CLAIM_COST,
-            discounted_amount=principal,
-            payment_amount=payment,
-            paid_until_block=(
-                height if paid_until_block is None else paid_until_block
+        """Seed one open `CLAIM_COST` bond and return its trie key."""
+        bond_id = os.urandom(32)
+        bond = TreasuryBondRecord(
+            issue_block=height,
+            bond_type=BondType.CLAIM_COST,
+            face_value=principal,
+            coupon=payment,
+            coupon_paid_until=(
+                height if coupon_paid_until is None else coupon_paid_until
             ),
-            owner=owner,
+            holder=holder,
         )
         treasury = seed_treasury_account(
             self.node, self.block, treasury_balance=TREASURY_BALANCE
         )
-        seed_user_with_loan(
+        seed_user_with_bond(
             self.node,
             treasury,
-            sender=borrower,
+            sender=issuer,
             user_balance=0,
-            loan_tx_id=loan_id,
-            loan=loan,
+            bond_tx_id=bond_id,
+            bond=bond,
         )
-        return loan_id
+        return bond_id
 
     def _close(
         self,
         sender: bytes,
         key,
-        loan_id: bytes,
+        bond_id: bytes,
         amount: int,
         *,
         counter: int = 0,
     ):
-        """Apply one `TREASURY_CLOSE` transaction and flush its writes."""
+        """Apply one `TREASURY_REDEEM` transaction and flush its writes."""
         tx = create_transaction(
             chain_id=1,
             counter=counter,
             sender=sender,
             recipient=TREASURY_ADDRESS,
             amount=amount,
-            code=TransactionCode.TREASURY_CLOSE,
-            loan_transaction_id=loan_id,
+            code=TransactionCode.TREASURY_REDEEM,
+            bond_transaction_id=bond_id,
             secret_key=key,
         )
         apply_transaction(self.node, self.block, store_tx(self.node, tx))
         flush_pending(self.node, self.block)
         return self.block.receipts[-1]
 
-    def _loan(self, borrower: bytes, loan_id: bytes) -> TreasuryLoanRecord:
-        """Load one loan after flushing the block's pending expressions."""
+    def _bond(self, issuer: bytes, bond_id: bytes) -> TreasuryBondRecord:
+        """Load one bond after flushing the block's pending expressions."""
         treasury = self.block.accounts.get_account(TREASURY_ADDRESS, self.node)
-        loan = load_user_loan(
+        bond = load_user_bond(
             node=self.node,
             treasury_account=treasury,
-            borrower=borrower,
-            loan_transaction_id=loan_id,
+            issuer=issuer,
+            bond_transaction_id=bond_id,
         )
-        self.assertIsNotNone(loan)
-        return loan
+        self.assertIsNotNone(bond)
+        return bond
 
-    def _user_record(self, borrower: bytes):
-        """Load the borrower's treasury user record."""
+    def _user_record(self, issuer: bytes):
+        """Load the issuer's treasury user record."""
         treasury = self.block.accounts.get_account(TREASURY_ADDRESS, self.node)
-        return load_user_record(self.node, treasury.data, borrower)
+        return load_user_record(self.node, treasury.data, issuer)
 
     def _balance(self, address: bytes) -> int:
         """Return one account's balance."""
@@ -181,20 +181,20 @@ class TestClaimBuyout(unittest.TestCase):
     # price and payee
     # ------------------------------------------------------------------
 
-    def test_buyout_pays_the_price_to_the_treasury_and_closes_the_loan(self):
+    def test_buyback_pays_the_price_to_the_treasury_and_closes_the_bond(self):
         sender, key = seed_sender_account(self.block, balance=1_000_000)
-        loan_id = self._seed_loan(sender)
+        bond_id = self._seed_bond(sender)
         sender_before = self._balance(sender)
         treasury_before = self._balance(TREASURY_ADDRESS)
 
-        receipt = self._close(sender, key, loan_id, PRICE_AT_ONE)
+        receipt = self._close(sender, key, bond_id, PRICE_AT_ONE)
 
         self.assertEqual(receipt.status, STATUS_SUCCESS)
-        loan = self._loan(sender, loan_id)
-        self.assertEqual(loan.loan_type, LoanType.CLAIM_COST)
-        self.assertEqual(loan.paid_until_block, 0)
+        bond = self._bond(sender, bond_id)
+        self.assertEqual(bond.bond_type, BondType.CLAIM_COST)
+        self.assertEqual(bond.coupon_paid_until, 0)
         # The record keeps its identity.
-        self.assertEqual(loan.discounted_amount, PRINCIPAL)
+        self.assertEqual(bond.face_value, PRINCIPAL)
         self.assertEqual(
             self._balance(TREASURY_ADDRESS), treasury_before + PRICE_AT_ONE
         )
@@ -207,69 +207,69 @@ class TestClaimBuyout(unittest.TestCase):
         self.block = make_block(self.node, self.prev_block, height=2)
         seed_storage_account(self.block)
         sender, key = seed_sender_account(self.block, balance=1_000_000)
-        loan_id = self._seed_loan(sender, height=2)
+        bond_id = self._seed_bond(sender, height=2)
         treasury_before = self._balance(TREASURY_ADDRESS)
 
-        receipt = self._close(sender, key, loan_id, PRICE_AT_TWO)
+        receipt = self._close(sender, key, bond_id, PRICE_AT_TWO)
 
         self.assertEqual(receipt.status, STATUS_SUCCESS)
-        self.assertEqual(self._loan(sender, loan_id).paid_until_block, 0)
+        self.assertEqual(self._bond(sender, bond_id).coupon_paid_until, 0)
         # The rate is 1/4 at height 1 and at height 2: the height does not
-        # price the loan.
+        # price the bond.
         self.assertEqual(PRICE_AT_ONE, PRICE_AT_TWO)
         self.assertEqual(
             self._balance(TREASURY_ADDRESS), treasury_before + PRICE_AT_TWO
         )
 
     def test_a_small_principal_is_priced_from_its_one_unit_payment(self):
-        # A principal times the rate is below one unit, so the loan pays 1
+        # A principal times the rate is below one unit, so the bond pays 1
         # per block. The price is that payment over the rate: 1 * 4 = 4.
         sender, key = seed_sender_account(self.block, balance=1_000_000)
-        loan_id = self._seed_loan(sender, principal=1, payment=1)
+        bond_id = self._seed_bond(sender, principal=1, payment=1)
         treasury_before = self._balance(TREASURY_ADDRESS)
 
-        receipt = self._close(sender, key, loan_id, 4)
+        receipt = self._close(sender, key, bond_id, 4)
 
         self.assertEqual(receipt.status, STATUS_SUCCESS)
-        self.assertEqual(self._loan(sender, loan_id).paid_until_block, 0)
+        self.assertEqual(self._bond(sender, bond_id).coupon_paid_until, 0)
         self.assertEqual(self._balance(TREASURY_ADDRESS), treasury_before + 4)
 
-    def test_a_buyout_pays_a_bought_loans_owner_not_the_treasury(self):
+    def test_a_buyback_pays_a_bought_bonds_owner_not_the_treasury(self):
         sender, key = seed_sender_account(self.block, balance=1_000_000)
-        owner = os.urandom(32)
-        seed_account(self.block, owner, balance=0)
-        loan_id = self._seed_loan(sender, owner=owner)
+        holder = os.urandom(32)
+        seed_account(self.block, holder, balance=0)
+        bond_id = self._seed_bond(sender, holder=holder)
         treasury_before = self._balance(TREASURY_ADDRESS)
 
-        receipt = self._close(sender, key, loan_id, PRICE_AT_ONE)
+        receipt = self._close(sender, key, bond_id, PRICE_AT_ONE)
 
         self.assertEqual(receipt.status, STATUS_SUCCESS)
-        self.assertEqual(self._balance(owner), PRICE_AT_ONE)
+        self.assertEqual(self._balance(holder), PRICE_AT_ONE)
         self.assertEqual(self._balance(TREASURY_ADDRESS), treasury_before)
 
-    def test_a_self_owned_loan_buyout_nets_to_the_fees(self):
+    def test_a_self_owned_bond_buyback_nets_to_the_fees(self):
         sender, key = seed_sender_account(self.block, balance=1_000_000)
-        # The borrower bought his own loan back first. The buyout then pays
+        # The issuer bought his own bond back first. The buyback then pays
         # the price to the same account object that pays it.
-        loan_id = self._seed_loan(sender, owner=sender)
+        bond_id = self._seed_bond(sender, holder=sender)
         sender_before = self._balance(sender)
 
-        receipt = self._close(sender, key, loan_id, PRICE_AT_ONE + 5_000)
+        receipt = self._close(sender, key, bond_id, PRICE_AT_ONE + 5_000)
 
         self.assertEqual(receipt.status, STATUS_SUCCESS)
-        self.assertEqual(self._loan(sender, loan_id).paid_until_block, 0)
+        self.assertEqual(self._bond(sender, bond_id).coupon_paid_until, 0)
         # The price and the refund cancel: only the cash fees leave.
         self.assertEqual(
             self._balance(sender), sender_before - receipt.total_fee
         )
 
-    def test_the_buyout_refunds_the_excess(self):
+    def test_the_buyback_refunds_the_excess(self):
         sender, key = seed_sender_account(self.block, balance=1_000_000)
-        loan_id = self._seed_loan(sender)
+        bond_id = self._seed_bond(sender)
         sender_before = self._balance(sender)
         treasury_before = self._balance(TREASURY_ADDRESS)
 
-        receipt = self._close(sender, key, loan_id, PRICE_AT_ONE + 5_000)
+        receipt = self._close(sender, key, bond_id, PRICE_AT_ONE + 5_000)
 
         self.assertEqual(receipt.status, STATUS_SUCCESS)
         self.assertEqual(
@@ -283,52 +283,52 @@ class TestClaimBuyout(unittest.TestCase):
     # rejections
     # ------------------------------------------------------------------
 
-    def test_a_buyout_below_the_price_fails(self):
+    def test_a_buyback_below_the_price_fails(self):
         sender, key = seed_sender_account(self.block, balance=1_000_000)
-        loan_id = self._seed_loan(sender)
+        bond_id = self._seed_bond(sender)
         sender_before = self._balance(sender)
         treasury_before = self._balance(TREASURY_ADDRESS)
 
-        receipt = self._close(sender, key, loan_id, PRICE_AT_ONE - 1)
+        receipt = self._close(sender, key, bond_id, PRICE_AT_ONE - 1)
 
         self.assertEqual(receipt.status, STATUS_FAILED)
-        self.assertEqual(self._loan(sender, loan_id).paid_until_block, 1)
+        self.assertEqual(self._bond(sender, bond_id).coupon_paid_until, 1)
         self.assertEqual(self._balance(TREASURY_ADDRESS), treasury_before)
         # Only the fees leave a rejected transaction.
         self.assertEqual(
             self._balance(sender), sender_before - receipt.total_fee
         )
 
-    def test_a_closed_loan_cannot_be_bought_out_twice(self):
+    def test_a_redeemed_bond_cannot_be_bought_out_twice(self):
         sender, key = seed_sender_account(self.block, balance=1_000_000)
-        loan_id = self._seed_loan(sender)
+        bond_id = self._seed_bond(sender)
         self.assertEqual(
-            self._close(sender, key, loan_id, PRICE_AT_ONE).status, STATUS_SUCCESS
+            self._close(sender, key, bond_id, PRICE_AT_ONE).status, STATUS_SUCCESS
         )
         treasury_after = self._balance(TREASURY_ADDRESS)
         sender_after = self._balance(sender)
 
-        receipt = self._close(sender, key, loan_id, PRICE_AT_ONE, counter=1)
+        receipt = self._close(sender, key, bond_id, PRICE_AT_ONE, counter=1)
 
         self.assertEqual(receipt.status, STATUS_FAILED)
-        self.assertEqual(self._loan(sender, loan_id).paid_until_block, 0)
+        self.assertEqual(self._bond(sender, bond_id).coupon_paid_until, 0)
         self.assertEqual(self._balance(TREASURY_ADDRESS), treasury_after)
         self.assertEqual(self._balance(sender), sender_after - receipt.total_fee)
 
-    def test_a_stranger_cannot_buy_out_another_accounts_loan(self):
-        borrower, _ = seed_sender_account(self.block, balance=1_000_000)
+    def test_a_stranger_cannot_buy_out_another_accounts_bond(self):
+        issuer, _ = seed_sender_account(self.block, balance=1_000_000)
         stranger, stranger_key = seed_sender_account(
             self.block, balance=1_000_000
         )
-        loan_id = self._seed_loan(borrower)
+        bond_id = self._seed_bond(issuer)
         stranger_before = self._balance(stranger)
         treasury_before = self._balance(TREASURY_ADDRESS)
 
-        receipt = self._close(stranger, stranger_key, loan_id, PRICE_AT_ONE)
+        receipt = self._close(stranger, stranger_key, bond_id, PRICE_AT_ONE)
 
         self.assertEqual(receipt.status, STATUS_FAILED)
-        # The debt is the borrower's: the loan stays open and untouched.
-        self.assertEqual(self._loan(borrower, loan_id).paid_until_block, 1)
+        # The debt is the issuer's: the bond stays open and untouched.
+        self.assertEqual(self._bond(issuer, bond_id).coupon_paid_until, 1)
         self.assertEqual(self._balance(TREASURY_ADDRESS), treasury_before)
         self.assertEqual(
             self._balance(stranger), stranger_before - receipt.total_fee
@@ -336,11 +336,11 @@ class TestClaimBuyout(unittest.TestCase):
 
     def test_a_zero_rate_fails_closed_without_moving_money(self):
         sender, key = seed_sender_account(self.block, balance=1_000_000)
-        loan_id = self._seed_loan(sender)
+        bond_id = self._seed_bond(sender)
         sender_before = self._balance(sender)
         treasury_before = self._balance(TREASURY_ADDRESS)
         # A previous block with no weighted fees gives a zero rate, so the
-        # loan has no price. This calls the handler directly to pin its
+        # bond has no price. This calls the handler directly to pin its
         # fail-closed rule.
         self.block.previous_block = make_previous_block(
             cumulative_fee=0, cumulative_total_balance=4,
@@ -351,17 +351,17 @@ class TestClaimBuyout(unittest.TestCase):
             sender=sender,
             recipient=TREASURY_ADDRESS,
             amount=PRICE_AT_ONE,
-            code=TransactionCode.TREASURY_CLOSE,
-            loan_transaction_id=loan_id,
+            code=TransactionCode.TREASURY_REDEEM,
+            bond_transaction_id=bond_id,
             secret_key=key,
         )
 
-        status = handle_treasury_close(
+        status = handle_treasury_redeem(
             node=self.node, block=self.block, transaction=tx
         )
 
         self.assertEqual(status, STATUS_FAILED)
-        self.assertEqual(self._loan(sender, loan_id).paid_until_block, 1)
+        self.assertEqual(self._bond(sender, bond_id).coupon_paid_until, 1)
         self.assertEqual(self._balance(sender), sender_before)
         self.assertEqual(self._balance(TREASURY_ADDRESS), treasury_before)
 
@@ -369,16 +369,16 @@ class TestClaimBuyout(unittest.TestCase):
     # nothing remains owed
     # ------------------------------------------------------------------
 
-    def test_a_bought_out_loan_accrues_no_service_at_settlement(self):
+    def test_a_bought_out_bond_accrues_no_service_at_settlement(self):
         sender, key = seed_sender_account(self.block, balance=1_000_000)
-        loan_id = self._seed_loan(sender)
+        bond_id = self._seed_bond(sender)
         self.assertEqual(
-            self._close(sender, key, loan_id, PRICE_AT_ONE).status, STATUS_SUCCESS
+            self._close(sender, key, bond_id, PRICE_AT_ONE).status, STATUS_SUCCESS
         )
         treasury_before = self._balance(TREASURY_ADDRESS)
-        interest_before = self._user_record(sender).total_interest_paid
+        interest_before = self._user_record(sender).total_coupons_paid
 
-        # A claim settled long after the buyout finds no open loan to net.
+        # A claim settled long after the buyback finds no open bond to net.
         self.block.height = 100
         treasury = self.block.accounts.get_account(TREASURY_ADDRESS, self.node)
         payout = 1_000_000
@@ -387,44 +387,44 @@ class TestClaimBuyout(unittest.TestCase):
             block=self.block,
             accounts=self.block.accounts,
             treasury_account=treasury,
-            borrower=sender,
+            issuer=sender,
             payout=payout,
         )
 
         self.assertEqual(result, payout)
         self.assertEqual(self._balance(TREASURY_ADDRESS), treasury_before)
-        self.assertEqual(self._loan(sender, loan_id).paid_until_block, 0)
+        self.assertEqual(self._bond(sender, bond_id).coupon_paid_until, 0)
         self.assertEqual(
-            self._user_record(sender).total_interest_paid, interest_before
+            self._user_record(sender).total_coupons_paid, interest_before
         )
 
-    def test_the_buyout_writes_nothing_off(self):
+    def test_the_buyback_writes_nothing_off(self):
         self.block = make_block(self.node, self.prev_block, height=2)
         seed_storage_account(self.block)
         sender, key = seed_sender_account(self.block, balance=1_000_000)
         # One block of arrears: the pointer is below the current height. The
-        # buyout ends the loan without a write-off.
-        loan_id = self._seed_loan(
-            sender, height=1, paid_until_block=1
+        # buyback ends the bond without a write-off.
+        bond_id = self._seed_bond(
+            sender, height=1, coupon_paid_until=1
         )
         sender_before = self._balance(sender)
         treasury_before = self._balance(TREASURY_ADDRESS)
 
-        receipt = self._close(sender, key, loan_id, PRICE_AT_TWO)
+        receipt = self._close(sender, key, bond_id, PRICE_AT_TWO)
 
         self.assertEqual(receipt.status, STATUS_SUCCESS)
-        loan = self._loan(sender, loan_id)
+        bond = self._bond(sender, bond_id)
         user_record = self._user_record(sender)
-        # The owner receives exactly the price: no arrears are added to it.
+        # The holder receives exactly the price: no arrears are added to it.
         self.assertEqual(
             self._balance(TREASURY_ADDRESS), treasury_before + PRICE_AT_TWO
         )
         self.assertEqual(
             self._balance(sender), sender_before - PRICE_AT_TWO - receipt.total_fee
         )
-        self.assertEqual(loan.missed_count, 0)
+        self.assertEqual(bond.missed_coupons, 0)
         self.assertEqual(user_record.defaulted, 0)
-        self.assertEqual(user_record.total_interest_paid, 0)
+        self.assertEqual(user_record.total_coupons_paid, 0)
         self.assertEqual(getattr(self.block, "global_defaulted", 0), 0)
 
 

@@ -26,7 +26,7 @@ from astreum.consensus.transaction.model import Transaction
 from astreum.storage.radix import get_radix_node_expr
 from astreum.storage.radix.node import radix_node_hash
 from astreum.consensus.transaction.treasury.record import (
-    TreasuryLoanRecord,
+    TreasuryBondRecord,
     TreasuryUserRecord,
 )
 from astreum.consensus.block.encoding.expr import get_block_expr
@@ -327,27 +327,27 @@ def seed_treasury_account(
     return treasury
 
 
-def seed_user_with_loan(
+def seed_user_with_bond(
     node: _FakeNode,
     treasury_account: Account,
     *,
     sender: bytes,
     user_balance: int,
-    loan_tx_id: bytes,
-    loan: TreasuryLoanRecord,
+    bond_tx_id: bytes,
+    bond: TreasuryBondRecord,
 ) -> tuple[TreasuryUserRecord, RadixTree]:
-    """Attach a pre-existing loan to a user record inside the treasury data trie."""
-    loan_head = store_expr_tree(node, loan.expr())
-    loans_trie = RadixTree()
-    put_in_radix_tree(loans_trie, node, loan_tx_id, loan_head)
+    """Attach a pre-existing bond to a user record inside the treasury data trie."""
+    bond_head = store_expr_tree(node, bond.expr())
+    bonds_trie = RadixTree()
+    put_in_radix_tree(bonds_trie, node, bond_tx_id, bond_head)
     # Store trie node exprs so a fresh RadixTree(root_hash=...) can fetch them.
-    for trie_node in loans_trie.nodes.values():
+    for trie_node in bonds_trie.nodes.values():
         node.hot_storage[radix_node_hash(trie_node)] = get_radix_node_expr(trie_node)
 
     user_record = TreasuryUserRecord(
         balance=user_balance,
-        loans_root_hash=loans_trie.root_hash or ZERO32,
-        total_interest_paid=0,
+        bonds_root_hash=bonds_trie.root_hash or ZERO32,
+        total_coupons_paid=0,
     )
     rec_head = store_expr_tree(node, user_record.expr())
     put_in_radix_tree(treasury_account.data, node, sender, rec_head)
@@ -355,7 +355,7 @@ def seed_user_with_loan(
     for trie_node in treasury_account.data.nodes.values():
         node.hot_storage[radix_node_hash(trie_node)] = get_radix_node_expr(trie_node)
     treasury_account.data_hash = treasury_account.data.root_hash or ZERO32
-    return user_record, loans_trie
+    return user_record, bonds_trie
 
 
 __all__ = [
@@ -374,5 +374,5 @@ __all__ = [
     "seed_program",
     "seed_channel",
     "seed_treasury_account",
-    "seed_user_with_loan",
+    "seed_user_with_bond",
 ]

@@ -10,10 +10,10 @@ from astreum.consensus.constants import PROVIDERS_PER_RECORD
 
 
 def calculate_rate_fraction(block: object) -> Fraction:
-    """Return the settlement rate fraction of *block*.
+    """Return the discount rate fraction of *block*.
 
     The rate is ``weighted_fees / weighted_balance`` from the previous
-    block's statistics. It is the one rate every loan payment and price
+    block's statistics. It is the one rate every bond payment and price
     uses.
 
     Args:
@@ -31,7 +31,7 @@ def calculate_rate_fraction(block: object) -> Fraction:
 
 
 def calculate_discount_rate(block: object, node=None) -> float:
-    """Calculate the settlement rate of *block* as a float.
+    """Calculate the discount rate of *block* as a float.
 
     The rate is ``r = weighted_fees / weighted_balance`` from the previous
     block's statistics. This is the float view the claim worker's
@@ -43,7 +43,7 @@ def calculate_discount_rate(block: object, node=None) -> float:
         node: Optional node for storage access.
 
     Returns:
-        The settlement rate as a float. It is zero when the rate is
+        The discount rate as a float. It is zero when the rate is
         unavailable.
     """
     if node is not None and block.previous_block is None:
@@ -57,7 +57,7 @@ def calculate_storage_fee(block: object, total_bytes: int) -> int:
     """Calculate the storage fee for *total_bytes*.
 
     The fee is one astre per byte per provider copy. It does not read the
-    block's statistics or the settlement rate.
+    block's statistics or the discount rate.
 
     Args:
         block: The block to calculate from.

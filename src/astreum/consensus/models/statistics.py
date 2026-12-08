@@ -16,8 +16,8 @@ class BlockStatistics:
         total_balance: The supply level ``S(h)`` at this block.
         cumulative_total_balance: The sum of the supply levels, ever.
         total_claims: Storage claims, ever.
-        total_loan_count: Loans created, ever.
-        total_loaned: Principal minted, ever.
+        total_bond_count: Bonds created, ever.
+        total_issued: Principal minted, ever.
         total_written_off: Money forgiven, ever.
         weighted_fees: Fee income with the older blocks faded.
         weighted_balance: Total balance with the older blocks faded.
@@ -27,8 +27,8 @@ class BlockStatistics:
     total_balance: int = 0
     cumulative_total_balance: int = 0
     total_claims: int = 0
-    total_loan_count: int = 0
-    total_loaned: int = 0
+    total_bond_count: int = 0
+    total_issued: int = 0
     total_written_off: int = 0
     weighted_fees: int = 0
     weighted_balance: int = 0
@@ -51,19 +51,19 @@ class BlockStatistics:
                     f"got {value!r}"
                 )
 
-    def with_loan(self, principal: int) -> "BlockStatistics":
-        """Return the value after one loan is created.
+    def with_bond(self, principal: int) -> "BlockStatistics":
+        """Return the value after one bond is created.
 
         Args:
-            principal: The principal the new loan minted.
+            principal: The principal the new bond minted.
 
         Returns:
-            The value with one more loan and its principal.
+            The value with one more bond and its principal.
         """
         return replace(
             self,
-            total_loan_count=self.total_loan_count + 1,
-            total_loaned=self.total_loaned + principal,
+            total_bond_count=self.total_bond_count + 1,
+            total_issued=self.total_issued + principal,
         )
 
     def with_write_off(self, amount: int) -> "BlockStatistics":

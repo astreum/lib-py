@@ -70,11 +70,11 @@ def claim_cost(base_fee: int, bytes_per_claim: int, band: int) -> int:
 
 
 def profit_floor(new_size: int, service: int) -> int:
-    """Return the blocks a lane must accrue to cover its loan service.
+    """Return the blocks a lane must accrue to cover its bond service.
 
     Args:
         new_size: The record's bytes, its payout per block.
-        service: The per-block service of the new loan.
+        service: The per-block service of the new bond.
 
     Returns:
         The first whole block count at which the payout covers the service,
@@ -84,15 +84,15 @@ def profit_floor(new_size: int, service: int) -> int:
 
 
 def claim_service(cost: int, rate) -> int:
-    """Return the per-block service a claim loan pays for a claim cost.
+    """Return the per-block service a claim bond pays for a claim cost.
 
     This is ``ceil(cost * r)``, the same ceiling ``apply.py`` writes when
-    it originates a ``CLAIM_COST`` loan. The rate is an exact `Fraction`,
+    it issues a ``CLAIM_COST`` bond. The rate is an exact `Fraction`,
     so the ceiling is integer arithmetic.
 
     Args:
         cost: The claim's cash cost ``C``.
-        rate: The block's settlement rate ``r``.
+        rate: The block's discount rate ``r``.
 
     Returns:
         The per-block service. Zero when either input is not positive.

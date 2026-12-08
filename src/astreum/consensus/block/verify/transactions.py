@@ -199,15 +199,15 @@ def verify_block_transactions(node: Any, block: Any) -> tuple[bool, Optional[str
             return False, "genesis total fee mismatch"
         genesis_stats = block.statistics
         if genesis_stats is not None and (
-            genesis_stats.total_loan_count
-            or genesis_stats.total_loaned
+            genesis_stats.total_bond_count
+            or genesis_stats.total_issued
             or genesis_stats.total_written_off
         ):
             node.logger.debug(
-                "Block verify genesis loan totals mismatch block=%s",
+                "Block verify genesis bond totals mismatch block=%s",
                 _hex(block.expr_id),
             )
-            return False, "genesis loan totals mismatch"
+            return False, "genesis bond totals mismatch"
         if block.accounts_hash is None:
             node.logger.debug(
                 "Block verify genesis missing accounts hash block=%s",

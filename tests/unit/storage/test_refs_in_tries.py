@@ -27,7 +27,7 @@ from astreum.consensus.account import create_account
 from astreum.consensus.models.accounts import Accounts
 from astreum.consensus.transaction.storage.initial import walk_record_slots
 from astreum.consensus.transaction.treasury.record import (
-    TreasuryLoanRecord,
+    TreasuryBondRecord,
     TreasuryUserRecord,
 )
 from astreum.crypto.bloom_tree import BloomTree, bloom_search, read_bloom_node
@@ -458,17 +458,17 @@ class TestBloomRefs(unittest.TestCase):
 class TestTreasuryRefs(unittest.TestCase):
     def test_a_trie_root_survives_as_a_ref(self):
         node = _FakeNode()
-        loans, block = os.urandom(32), os.urandom(32)
+        bonds, block = os.urandom(32), os.urandom(32)
         record = TreasuryUserRecord(
             balance=5,
-            loans_root_hash=loans,
-            loans_root_block=block,
+            bonds_root_hash=bonds,
+            bonds_root_block=block,
         )
         expr = record.expr()
         store_expr_tree(node, expr)
         loaded = TreasuryUserRecord.from_storage(node, expr.hash(), block_hash=b"\x01" * 32)
-        self.assertEqual(loaded.loans_root_hash, loans)
-        self.assertEqual(loaded.loans_root_block, block)
+        self.assertEqual(loaded.bonds_root_hash, bonds)
+        self.assertEqual(loaded.bonds_root_block, block)
         self.assertEqual(loaded.balance, 5)
 
     def test_an_empty_root_has_no_block(self):
@@ -476,26 +476,26 @@ class TestTreasuryRefs(unittest.TestCase):
         expr = TreasuryUserRecord(balance=3).expr()
         store_expr_tree(node, expr)
         loaded = TreasuryUserRecord.from_storage(node, expr.hash(), block_hash=b"\x01" * 32)
-        self.assertEqual(loaded.loans_root_hash, ZERO32)
-        self.assertIsNone(loaded.loans_root_block)
+        self.assertEqual(loaded.bonds_root_hash, ZERO32)
+        self.assertIsNone(loaded.bonds_root_block)
 
     def test_addresses_in_records_are_bytes_the_walk_can_pass(self):
         node = _FakeNode()
-        loan = TreasuryLoanRecord(
-            creation_block_number=1,
-            loan_type=0,
-            discounted_amount=5,
-            payment_amount=1,
-            paid_until_block=2,
-            owner=b"\x55" * 32,
+        bond = TreasuryBondRecord(
+            issue_block=1,
+            bond_type=0,
+            face_value=5,
+            coupon=1,
+            coupon_paid_until=2,
+            holder=b"\x55" * 32,
         )
-        expr = loan.expr()
+        expr = bond.expr()
         store_expr_tree(node, expr)
         slots, _, _ = walk_record_slots(
             node, Expr("link", head_hash=expr.hash(), tail=NIL), RadixTree(), follow_refs=True
         )
         self.assertTrue(slots)
-        self.assertEqual(TreasuryLoanRecord.from_storage(node, loan.expr().hash()).owner, b"\x55" * 32)
+        self.assertEqual(TreasuryBondRecord.from_storage(node, bond.expr().hash()).holder, b"\x55" * 32)
 
 
 if __name__ == "__main__":

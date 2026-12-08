@@ -1,18 +1,18 @@
-"""Claim settlement nets the payout against every loan of the sender.
+"""Claim settlement nets the payout against every bond of the sender.
 
 The rules under test (Plan B, Task 3):
 
 - A claim paying rent ``R`` with accrued service ``S`` delivers ``R - S`` to
-  the sender and pays each loan's ``owner`` its share of ``S``.
-- Every settled loan's ``paid_until_block`` advances to the current height
+  the sender and pays each bond's ``holder`` its share of ``S``.
+- Every settled bond's ``coupon_paid_until`` advances to the current height
   ``h``.
-- When ``R < S`` the sender keeps the whole rent and no owner is paid:
+- When ``R < S`` the sender keeps the whole rent and no holder is paid:
   nothing is settled, so every pointer stays where it was and the accrued
-  service stays owed on the loans.
-- A second financed claim from the same account settles the first loan's
+  service stays owed on the bonds.
+- A second financed claim from the same account settles the first bond's
   accrued service at once, so debt cannot stack.
 - The claim's fee is not part of the netting.
-- A sold loan pays its buyer, not the treasury.
+- A sold bond pays its buyer, not the treasury.
 """
 
 import os
@@ -39,13 +39,13 @@ from astreum.consensus.transaction.storage.model import (
     storage_record_from_storage,
     storage_record_to_expr,
 )
-from astreum.consensus.transaction.treasury.loans import (
-    load_user_loan,
-    load_user_loans,
+from astreum.consensus.transaction.treasury.bonds import (
+    load_user_bond,
+    load_user_bonds,
 )
 from astreum.consensus.transaction.treasury.record import (
-    LoanType,
-    TreasuryLoanRecord,
+    BondType,
+    TreasuryBondRecord,
     TreasuryUserRecord,
     load_user_record,
 )
@@ -122,7 +122,7 @@ def _claim_for(storage_id: bytes, slots: list[Expr], index: int) -> tuple:
 
 
 class TestClaimNetting(unittest.TestCase):
-    """Settlement collects every loan's service from the claim's payout."""
+    """Settlement collects every bond's service from the claim's payout."""
 
     def setUp(self):
         self.node = _FakeNode()
@@ -216,21 +216,21 @@ class TestClaimNetting(unittest.TestCase):
         flush_pending(self.node, self.block)
         return self.block.accounts.get_account(TREASURY_ADDRESS, self.node)
 
-    def _seed_loans(
+    def _seed_bonds(
         self,
         sender: bytes,
-        loans: list[tuple[bytes, TreasuryLoanRecord]],
+        bonds: list[tuple[bytes, TreasuryBondRecord]],
         *,
         user_balance: int = 0,
     ) -> TreasuryUserRecord:
-        """Attach several pre-existing loans to one treasury user record."""
-        loans_trie = RadixTree()
-        for loan_transaction_id, loan in loans:
-            loan_head = store_expr_tree(self.node, loan.expr())
+        """Attach several pre-existing bonds to one treasury user record."""
+        bonds_trie = RadixTree()
+        for bond_transaction_id, bond in bonds:
+            bond_head = store_expr_tree(self.node, bond.expr())
             put_in_radix_tree(
-                loans_trie, self.node, loan_transaction_id, loan_head
+                bonds_trie, self.node, bond_transaction_id, bond_head
             )
-        for trie_node in loans_trie.nodes.values():
+        for trie_node in bonds_trie.nodes.values():
             self.node.hot_storage[radix_node_hash(trie_node)] = get_radix_node_expr(
                 trie_node
             )
@@ -238,8 +238,8 @@ class TestClaimNetting(unittest.TestCase):
         treasury = self.block.accounts.get_account(TREASURY_ADDRESS, self.node)
         user_record = TreasuryUserRecord(
             balance=user_balance,
-            loans_root_hash=loans_trie.root_hash or ZERO32,
-            total_interest_paid=0,
+            bonds_root_hash=bonds_trie.root_hash or ZERO32,
+            total_coupons_paid=0,
         )
         rec_head = store_expr_tree(self.node, user_record.expr())
         put_in_radix_tree(treasury.data, self.node, sender, rec_head)
@@ -250,26 +250,26 @@ class TestClaimNetting(unittest.TestCase):
         treasury.data_hash = treasury.data.root_hash or ZERO32
         return user_record
 
-    def _loan(self, sender: bytes, loan_transaction_id: bytes):
-        """Load one loan after flushing the block's pending expressions."""
+    def _bond(self, sender: bytes, bond_transaction_id: bytes):
+        """Load one bond after flushing the block's pending expressions."""
         flush_pending(self.node, self.block)
         treasury = self.block.accounts.get_account(TREASURY_ADDRESS, self.node)
-        return load_user_loan(
+        return load_user_bond(
             node=self.node,
             treasury_account=treasury,
-            borrower=sender,
-            loan_transaction_id=loan_transaction_id,
+            issuer=sender,
+            bond_transaction_id=bond_transaction_id,
         )
 
-    def _loans(self, sender: bytes):
-        """Load every loan of *sender* after flushing pending expressions."""
+    def _bonds(self, sender: bytes):
+        """Load every bond of *sender* after flushing pending expressions."""
         flush_pending(self.node, self.block)
         treasury = self.block.accounts.get_account(TREASURY_ADDRESS, self.node)
         return dict(
-            load_user_loans(
+            load_user_bonds(
                 node=self.node,
                 treasury_account=treasury,
-                borrower=sender,
+                issuer=sender,
             )
         )
 
@@ -278,22 +278,22 @@ class TestClaimNetting(unittest.TestCase):
         account = self.block.accounts.get_account(address, self.node)
         return account.balance if account is not None else 0
 
-    def _loan_record(
+    def _bond_record(
         self,
         *,
-        payment_amount: int,
-        paid_until_block: int,
-        owner: bytes = TREASURY_ADDRESS,
-        creation_block_number: int = 1,
-    ) -> TreasuryLoanRecord:
-        """A `CLAIM_COST` loan in the state a past claim would leave it in."""
-        return TreasuryLoanRecord(
-            creation_block_number=creation_block_number,
-            loan_type=LoanType.CLAIM_COST,
-            discounted_amount=5_000,
-            payment_amount=payment_amount,
-            paid_until_block=paid_until_block,
-            owner=owner,
+        coupon: int,
+        coupon_paid_until: int,
+        holder: bytes = TREASURY_ADDRESS,
+        issue_block: int = 1,
+    ) -> TreasuryBondRecord:
+        """A `CLAIM_COST` bond in the state a past claim would leave it in."""
+        return TreasuryBondRecord(
+            issue_block=issue_block,
+            bond_type=BondType.CLAIM_COST,
+            face_value=5_000,
+            coupon=coupon,
+            coupon_paid_until=coupon_paid_until,
+            holder=holder,
         )
 
     # ------------------------------------------------------------------
@@ -303,11 +303,11 @@ class TestClaimNetting(unittest.TestCase):
     def test_full_settlement_pays_the_owner_and_advances_the_pointer(self):
         sender, _ = seed_sender_account(self.block, balance=1_000_000)
         seed_treasury_account(self.node, self.block, treasury_balance=0)
-        loan_id = os.urandom(32)
+        bond_id = os.urandom(32)
         # 6 overdue blocks at 30 per block: service S = 180.
-        self._seed_loans(
+        self._seed_bonds(
             sender,
-            [(loan_id, self._loan_record(payment_amount=30, paid_until_block=4))],
+            [(bond_id, self._bond_record(coupon=30, coupon_paid_until=4))],
         )
         _, claim = self._seed_record_and_claim(sender, new_size=1000)
         # Rent R = new_size * (height - lane.height) = 1000 * 10.
@@ -326,44 +326,44 @@ class TestClaimNetting(unittest.TestCase):
             self._balance(sender),
             sender_before + rent - service - receipt.base_fee,
         )
-        # The owner receives the deducted service.
+        # The holder receives the deducted service.
         self.assertEqual(self._balance(TREASURY_ADDRESS), service)
         # The fee is not part of the netting: the storage fee moved no cash.
         self.assertGreater(receipt.storage_fee, 0)
         self.assertEqual(self._balance(STORAGE_ADDRESS), 0)
 
-        loan = self._loan(sender, loan_id)
-        self.assertEqual(loan.paid_until_block, HEIGHT)
+        bond = self._bond(sender, bond_id)
+        self.assertEqual(bond.coupon_paid_until, HEIGHT)
 
         user_record = load_user_record(
             self.node,
             self.block.accounts.get_account(TREASURY_ADDRESS, self.node).data,
             sender,
         )
-        self.assertEqual(user_record.total_interest_paid, service)
-        # The financed claim also originates its own loan.
-        self.assertIsNotNone(self._loan(sender, tx_hash))
+        self.assertEqual(user_record.total_coupons_paid, service)
+        # The financed claim also issues its own bond.
+        self.assertIsNotNone(self._bond(sender, tx_hash))
 
-    def test_two_loans_with_different_owners_each_pay_their_owner(self):
+    def test_two_bonds_with_different_owners_each_pay_their_owner(self):
         sender, _ = seed_sender_account(self.block, balance=1_000_000)
         buyer = os.urandom(32)
         seed_account(self.block, buyer, balance=0)
         seed_treasury_account(self.node, self.block, treasury_balance=0)
-        treasury_loan_id = os.urandom(32)
-        buyer_loan_id = os.urandom(32)
-        self._seed_loans(
+        treasury_bond_id = os.urandom(32)
+        buyer_bond_id = os.urandom(32)
+        self._seed_bonds(
             sender,
             [
                 (
-                    treasury_loan_id,
-                    self._loan_record(payment_amount=30, paid_until_block=4),
+                    treasury_bond_id,
+                    self._bond_record(coupon=30, coupon_paid_until=4),
                 ),
                 (
-                    buyer_loan_id,
-                    self._loan_record(
-                        payment_amount=50,
-                        paid_until_block=6,
-                        owner=buyer,
+                    buyer_bond_id,
+                    self._bond_record(
+                        coupon=50,
+                        coupon_paid_until=6,
+                        holder=buyer,
                     ),
                 ),
             ],
@@ -389,19 +389,19 @@ class TestClaimNetting(unittest.TestCase):
         self.assertEqual(self._balance(TREASURY_ADDRESS), treasury_service)
         self.assertEqual(self._balance(buyer), buyer_service)
         self.assertEqual(
-            self._loan(sender, treasury_loan_id).paid_until_block, HEIGHT
+            self._bond(sender, treasury_bond_id).coupon_paid_until, HEIGHT
         )
         self.assertEqual(
-            self._loan(sender, buyer_loan_id).paid_until_block, HEIGHT
+            self._bond(sender, buyer_bond_id).coupon_paid_until, HEIGHT
         )
 
-    def test_a_prepaid_loan_keeps_its_pointer(self):
+    def test_a_prepaid_bond_keeps_its_pointer(self):
         sender, _ = seed_sender_account(self.block, balance=1_000_000)
         seed_treasury_account(self.node, self.block, treasury_balance=0)
-        loan_id = os.urandom(32)
-        self._seed_loans(
+        bond_id = os.urandom(32)
+        self._seed_bonds(
             sender,
-            [(loan_id, self._loan_record(payment_amount=30, paid_until_block=15))],
+            [(bond_id, self._bond_record(coupon=30, coupon_paid_until=15))],
         )
         _, claim = self._seed_record_and_claim(sender, new_size=1000)
         rent = 1000 * HEIGHT
@@ -415,17 +415,17 @@ class TestClaimNetting(unittest.TestCase):
             self._balance(sender), sender_before + rent - receipt.base_fee
         )
         self.assertEqual(self._balance(TREASURY_ADDRESS), 0)
-        self.assertEqual(self._loan(sender, loan_id).paid_until_block, 15)
+        self.assertEqual(self._bond(sender, bond_id).coupon_paid_until, 15)
 
-    def test_a_closed_loan_is_not_settled(self):
+    def test_a_redeemed_bond_is_not_settled(self):
         sender, _ = seed_sender_account(self.block, balance=1_000_000)
         seed_treasury_account(self.node, self.block, treasury_balance=0)
-        loan_id = os.urandom(32)
-        # A closed loan carries paid_until_block == 0; its pointer is not an
+        bond_id = os.urandom(32)
+        # A redeemed bond carries coupon_paid_until == 0; its pointer is not an
         # arrears clock, so the claim pays the whole rent.
-        self._seed_loans(
+        self._seed_bonds(
             sender,
-            [(loan_id, self._loan_record(payment_amount=30, paid_until_block=0))],
+            [(bond_id, self._bond_record(coupon=30, coupon_paid_until=0))],
         )
         _, claim = self._seed_record_and_claim(sender, new_size=1000)
         rent = 1000 * HEIGHT
@@ -439,7 +439,7 @@ class TestClaimNetting(unittest.TestCase):
             self._balance(sender), sender_before + rent - receipt.base_fee
         )
         self.assertEqual(self._balance(TREASURY_ADDRESS), 0)
-        self.assertEqual(self._loan(sender, loan_id).paid_until_block, 0)
+        self.assertEqual(self._bond(sender, bond_id).coupon_paid_until, 0)
 
     # ------------------------------------------------------------------
     # R < S: the provider keeps the whole rent and the arrears stay
@@ -450,22 +450,22 @@ class TestClaimNetting(unittest.TestCase):
         buyer = os.urandom(32)
         seed_account(self.block, buyer, balance=0)
         seed_treasury_account(self.node, self.block, treasury_balance=0)
-        loan_id = os.urandom(32)
-        buyer_loan_id = os.urandom(32)
+        bond_id = os.urandom(32)
+        buyer_bond_id = os.urandom(32)
         # Rent R = 10 * 10 = 100; service S = 180 + 25 = 205, so R < S.
-        self._seed_loans(
+        self._seed_bonds(
             sender,
             [
                 (
-                    loan_id,
-                    self._loan_record(payment_amount=20, paid_until_block=1),
+                    bond_id,
+                    self._bond_record(coupon=20, coupon_paid_until=1),
                 ),
                 (
-                    buyer_loan_id,
-                    self._loan_record(
-                        payment_amount=5,
-                        paid_until_block=5,
-                        owner=buyer,
+                    buyer_bond_id,
+                    self._bond_record(
+                        coupon=5,
+                        coupon_paid_until=5,
+                        holder=buyer,
                     ),
                 ),
             ],
@@ -486,31 +486,31 @@ class TestClaimNetting(unittest.TestCase):
         self.assertEqual(
             self._balance(sender), sender_before + rent - receipt.base_fee
         )
-        # No settlement: neither owner receives anything, and the accrued
-        # service stays exactly as it is on the loans.
+        # No settlement: neither holder receives anything, and the accrued
+        # service stays exactly as it is on the bonds.
         self.assertEqual(self._balance(TREASURY_ADDRESS), 0)
         self.assertEqual(self._balance(buyer), 0)
-        self.assertEqual(self._loan(sender, loan_id).paid_until_block, 1)
+        self.assertEqual(self._bond(sender, bond_id).coupon_paid_until, 1)
         self.assertEqual(
-            self._loan(sender, buyer_loan_id).paid_until_block, 5
+            self._bond(sender, buyer_bond_id).coupon_paid_until, 5
         )
         # The election is untouched by netting: the zero-amount claim still
-        # finances its own storage fee as a loan, and moves no cash for it.
-        fee_loan = self._loan(sender, tx_hash)
-        self.assertIsNotNone(fee_loan)
-        self.assertEqual(fee_loan.discounted_amount, receipt.storage_fee)
-        self.assertEqual(fee_loan.paid_until_block, HEIGHT)
+        # finances its own storage fee as a bond, and moves no cash for it.
+        fee_bond = self._bond(sender, tx_hash)
+        self.assertIsNotNone(fee_bond)
+        self.assertEqual(fee_bond.face_value, receipt.storage_fee)
+        self.assertEqual(fee_bond.coupon_paid_until, HEIGHT)
         self.assertEqual(self._balance(STORAGE_ADDRESS), 0)
-        self.assertEqual(len(self._loans(sender)), 3)
+        self.assertEqual(len(self._bonds(sender)), 3)
 
     def test_rent_equal_to_the_service_settles_with_a_zero_sender_payout(self):
         sender, _ = seed_sender_account(self.block, balance=1_000_000)
         seed_treasury_account(self.node, self.block, treasury_balance=0)
-        loan_id = os.urandom(32)
+        bond_id = os.urandom(32)
         # Rent R = 18 * 10 = 180; service S = 9 * 20 = 180, so R == S.
-        self._seed_loans(
+        self._seed_bonds(
             sender,
-            [(loan_id, self._loan_record(payment_amount=20, paid_until_block=1))],
+            [(bond_id, self._bond_record(coupon=20, coupon_paid_until=1))],
         )
         _, claim = self._seed_record_and_claim(sender, new_size=18)
         rent = 18 * HEIGHT
@@ -525,18 +525,18 @@ class TestClaimNetting(unittest.TestCase):
         self.assertEqual(receipt.mint, rent)
         # The sender keeps nothing but still pays the cash base fee.
         self.assertEqual(self._balance(sender), sender_before - receipt.base_fee)
-        # The whole rent reaches the owner and the pointer advances.
+        # The whole rent reaches the holder and the pointer advances.
         self.assertEqual(self._balance(TREASURY_ADDRESS), service)
-        self.assertEqual(self._loan(sender, loan_id).paid_until_block, HEIGHT)
+        self.assertEqual(self._bond(sender, bond_id).coupon_paid_until, HEIGHT)
 
     def test_every_claim_in_a_multi_claim_transaction_pays(self):
         sender, _ = seed_sender_account(self.block, balance=1_000_000)
         seed_treasury_account(self.node, self.block, treasury_balance=0)
-        loan_id = os.urandom(32)
-        # One loan, service S = 9 * 20 = 180.
-        self._seed_loans(
+        bond_id = os.urandom(32)
+        # One bond, service S = 9 * 20 = 180.
+        self._seed_bonds(
             sender,
-            [(loan_id, self._loan_record(payment_amount=20, paid_until_block=1))],
+            [(bond_id, self._bond_record(coupon=20, coupon_paid_until=1))],
         )
         # The first claim's rent is 100 < 180: it pays the sender whole and
         # settles nothing. The second claim's rent is 10 000 and settles the
@@ -565,7 +565,7 @@ class TestClaimNetting(unittest.TestCase):
             - receipt.base_fee,
         )
         self.assertEqual(self._balance(TREASURY_ADDRESS), service)
-        self.assertEqual(self._loan(sender, loan_id).paid_until_block, HEIGHT)
+        self.assertEqual(self._bond(sender, bond_id).coupon_paid_until, HEIGHT)
 
         # Both records are claimed: no claim is skipped.
         flush_pending(self.node, self.block)
@@ -580,15 +580,15 @@ class TestClaimNetting(unittest.TestCase):
             self.assertEqual(record.lanes[0].height, HEIGHT)
             self.assertEqual(record.lanes[0].winner, sender)
 
-        # The transaction still finances its own claim fee as one loan.
-        self.assertIsNotNone(self._loan(sender, tx_hash))
-        self.assertEqual(len(self._loans(sender)), 2)
+        # The transaction still finances its own claim fee as one bond.
+        self.assertIsNotNone(self._bond(sender, tx_hash))
+        self.assertEqual(len(self._bonds(sender)), 2)
 
     # ------------------------------------------------------------------
     # the second financed claim settles the first one
     # ------------------------------------------------------------------
 
-    def test_a_second_financed_claim_settles_the_first_loan_at_once(self):
+    def test_a_second_financed_claim_settles_the_first_bond_at_once(self):
         first = make_block(self.node, self.prev_block, height=1)
         seed_storage_account(first)
         sender, _ = seed_sender_account(first, balance=1_000_000)
@@ -598,10 +598,10 @@ class TestClaimNetting(unittest.TestCase):
         _, claim = self._seed_record_and_claim(sender, new_size=10_000)
         first_tx_hash = self._submit_claim(sender, [claim])
         self.assertEqual(self.block.receipts[-1].status, STATUS_SUCCESS)
-        first_loan = self._loan(sender, first_tx_hash)
-        self.assertIsNotNone(first_loan)
-        self.assertEqual(first_loan.paid_until_block, 1)
-        service_per_block = first_loan.payment_amount
+        first_bond = self._bond(sender, first_tx_hash)
+        self.assertIsNotNone(first_bond)
+        self.assertEqual(first_bond.coupon_paid_until, 1)
+        service_per_block = first_bond.coupon
         flush_pending(self.node, first)
 
         second = make_block(self.node, first, height=HEIGHT)
@@ -620,41 +620,41 @@ class TestClaimNetting(unittest.TestCase):
         service = (HEIGHT - 1) * service_per_block
         self.assertGreaterEqual(rent, service)
         self.assertEqual(receipt.mint, rent)
-        # The sender keeps the rent minus the first loan's service; a bug
+        # The sender keeps the rent minus the first bond's service; a bug
         # that credited the full rent would pass every assertion above.
         self.assertEqual(
             self._balance(sender),
             sender_before + rent - service - receipt.base_fee,
         )
 
-        # The first loan is settled at once; the second starts at height h.
-        settled = self._loan(sender, first_tx_hash)
-        self.assertEqual(settled.paid_until_block, HEIGHT)
-        new_loan = self._loan(sender, second_tx_hash)
-        self.assertIsNotNone(new_loan)
-        self.assertEqual(new_loan.paid_until_block, HEIGHT)
+        # The first bond is settled at once; the second starts at height h.
+        settled = self._bond(sender, first_tx_hash)
+        self.assertEqual(settled.coupon_paid_until, HEIGHT)
+        new_bond = self._bond(sender, second_tx_hash)
+        self.assertIsNotNone(new_bond)
+        self.assertEqual(new_bond.coupon_paid_until, HEIGHT)
         self.assertEqual(self._balance(TREASURY_ADDRESS), service)
-        self.assertEqual(len(self._loans(sender)), 2)
+        self.assertEqual(len(self._bonds(sender)), 2)
 
     # ------------------------------------------------------------------
-    # sold loans and the fee
+    # sold bonds and the fee
     # ------------------------------------------------------------------
 
-    def test_a_sold_loan_pays_its_buyer_not_the_treasury(self):
+    def test_a_sold_bond_pays_its_buyer_not_the_treasury(self):
         sender, _ = seed_sender_account(self.block, balance=1_000_000)
         buyer = os.urandom(32)
         seed_account(self.block, buyer, balance=0)
         seed_treasury_account(self.node, self.block, treasury_balance=0)
-        loan_id = os.urandom(32)
-        self._seed_loans(
+        bond_id = os.urandom(32)
+        self._seed_bonds(
             sender,
             [
                 (
-                    loan_id,
-                    self._loan_record(
-                        payment_amount=40,
-                        paid_until_block=5,
-                        owner=buyer,
+                    bond_id,
+                    self._bond_record(
+                        coupon=40,
+                        coupon_paid_until=5,
+                        holder=buyer,
                     ),
                 )
             ],
@@ -667,15 +667,15 @@ class TestClaimNetting(unittest.TestCase):
         self.assertEqual(self.block.receipts[-1].status, STATUS_SUCCESS)
         self.assertEqual(self._balance(buyer), service)
         self.assertEqual(self._balance(TREASURY_ADDRESS), 0)
-        self.assertEqual(self._loan(sender, loan_id).paid_until_block, HEIGHT)
+        self.assertEqual(self._bond(sender, bond_id).coupon_paid_until, HEIGHT)
 
     def test_the_storage_fee_is_not_deducted_from_the_payout(self):
         sender, _ = seed_sender_account(self.block, balance=10**12)
         seed_treasury_account(self.node, self.block, treasury_balance=0)
-        loan_id = os.urandom(32)
-        self._seed_loans(
+        bond_id = os.urandom(32)
+        self._seed_bonds(
             sender,
-            [(loan_id, self._loan_record(payment_amount=30, paid_until_block=4))],
+            [(bond_id, self._bond_record(coupon=30, coupon_paid_until=4))],
         )
         _, financed_claim = self._seed_record_and_claim(sender, new_size=1000)
         # Mode 1 pays the claim's fee share in cash, so the payout is never
@@ -706,7 +706,7 @@ class TestClaimNetting(unittest.TestCase):
         )
         self.assertEqual(self._balance(TREASURY_ADDRESS), service)
 
-    def test_a_claim_with_no_loans_pays_the_whole_rent(self):
+    def test_a_claim_with_no_bonds_pays_the_whole_rent(self):
         sender, _ = seed_sender_account(self.block, balance=1_000_000)
         seed_treasury_account(self.node, self.block, treasury_balance=0)
         _, claim = self._seed_record_and_claim(sender, new_size=1000)
