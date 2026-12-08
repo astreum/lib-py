@@ -3,11 +3,11 @@ from __future__ import annotations
 from typing import Any
 
 from astreum.expression import Expr, get_referenced_hash, resolve_list_exprs
+from astreum.expression.helpers import get_expr_builtin_tag, is_nil
 from astreum.storage.exprs import get_expr_list
 from astreum.storage.pointers import read_field
 from astreum.consensus.account.create import create_account
 from astreum.consensus.account.model import Account
-from astreum.expression.helpers import get_expr_builtin_tag
 
 
 def get_account_from_storage(node: Any, expr_id: bytes, contact=None) -> Account:
@@ -62,8 +62,13 @@ def get_account_from_storage(node: Any, expr_id: bytes, contact=None) -> Account
         raise ValueError("expected Int for balance")
     if not get_expr_builtin_tag(auth_algo_node) == "link":
         raise ValueError("expected Link for auth_algo")
-    if not get_expr_builtin_tag(auth_key_node) == "bytes":
-        raise ValueError("expected Bytes for auth_key")
+    auth_key_tag = get_expr_builtin_tag(auth_key_node)
+    if auth_key_tag == "bytes":
+        auth_key = auth_key_node.value
+    elif is_nil(auth_key_node):
+        auth_key = None
+    else:
+        raise ValueError("expected Bytes or NIL for auth_key")
 
     auth = read_field(node, auth_algo_node, None, contact)
     if auth is None:
@@ -78,7 +83,7 @@ def get_account_from_storage(node: Any, expr_id: bytes, contact=None) -> Account
         contact=contact,
         auth_algo=auth[0],
         auth_algo_block=auth[1],
-        auth_key=auth_key_node.value,
+        auth_key=auth_key,
     )
     account._expr = header
     return account

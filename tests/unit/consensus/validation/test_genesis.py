@@ -62,7 +62,7 @@ class TestGenesisAuth(unittest.TestCase):
         for address in (TREASURY_ADDRESS, STORAGE_ADDRESS):
             account = self.block.accounts.get_account(address, self.node)
             self.assertEqual(account.auth_algo, ZERO32)
-            self.assertEqual(account.auth_key, b"")
+            self.assertIsNone(account.auth_key)
 
     def test_the_statistics_are_unchanged(self):
         self.assertEqual(self.block.statistics, BlockStatistics(0, 1, 1, 0))

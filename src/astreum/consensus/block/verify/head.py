@@ -136,6 +136,12 @@ def verify_block_head(node: Any, block: Any) -> bool:
             _hex(block_hash),
         )
         return False
+    if account.auth_algo == ZERO32 or len(account.auth_algo) != 32:
+        node.logger.debug(
+            "Block head verify failed no validator credential block=%s",
+            _hex(block_hash),
+        )
+        return False
 
     verifier = load_verifier(
         node, previous_block, account.auth_algo, account.auth_algo_block

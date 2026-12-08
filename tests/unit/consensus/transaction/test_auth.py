@@ -29,7 +29,7 @@ from astreum.consensus.verification.ed25519 import (  # noqa: E402
     ED25519_AUTH_HASH,
     ED25519_VERIFIER,
 )
-from astreum.expression import NIL, ZERO32, Expr, bytes_, link  # noqa: E402
+from astreum.expression import NIL, ZERO32, Expr, bytes_, link, symbol  # noqa: E402
 from astreum.expression.refs import ref_expr  # noqa: E402
 from astreum.machine import parse, tokenize  # noqa: E402
 from tests.unit.consensus.validation._helpers import (  # noqa: E402
@@ -247,6 +247,19 @@ class TestShippedVerifier(unittest.TestCase):
         self.assertGreater(cost, 40_000_000)
 
 
+class TestKeylessAccount(unittest.TestCase):
+    def test_a_keyless_account_cannot_authorize_a_transaction(self):
+        node = _FakeNode()
+        block = make_auth_block(node)
+        address = b"\x12" * 32
+        block.accounts.set_account(
+            address, create_account(balance=10_000_000, auth_key=None)
+        )
+        valid, cost = verify_transaction(node, block, make_tx(address))
+        self.assertFalse(valid)
+        self.assertEqual(cost, 0)
+
+
 class TestCreateRule(unittest.TestCase):
     def setUp(self):
         self.node = _FakeNode()
@@ -280,6 +293,28 @@ class TestCreateRule(unittest.TestCase):
         self.assertEqual(account.auth_algo, self.verifier.hash())
         self.assertEqual(account.auth_algo_block, ZERO32)
         self.assertEqual(account.auth_key, KEY)
+
+    def test_the_keyless_create_rule_writes_no_credential(self):
+        program = symbol("hello")
+        store_expr_tree(self.node, program)
+        code_ref = Expr("link", head_hash=program.hash())
+        tx = SimpleNamespace(
+            amount=5_000,
+            recipient=b"",
+            data=link(code_ref, NIL),
+        )
+        address = b"\x99" * 32
+        self.assertTrue(
+            handle_expression_account_create(self.node, self.block, tx, address)
+        )
+        account = self.block.accounts.get_account(address, self.node)
+        self.assertIsNotNone(account)
+        self.assertEqual(account.balance, 5_000)
+        self.assertEqual(account.code_hash, program.hash())
+        self.assertEqual(account.counter, 0)
+        self.assertEqual(account.auth_algo, ZERO32)
+        self.assertIsNone(account.auth_algo_block)
+        self.assertIsNone(account.auth_key)
 
     def test_the_create_rule_rejects_a_missing_expression(self):
         tx = self._transaction(ref_expr(ZERO32, b"\x66" * 32))

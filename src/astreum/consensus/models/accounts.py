@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any, Callable, Dict, List, Optional
 
 from astreum.expression import Expr, ZERO32
+from astreum.expression.helpers import is_nil
 from astreum.storage.pointers import read_field
 from astreum.storage.radix import (
     RadixTree,
@@ -169,7 +170,16 @@ class Accounts:
             return None
         if not get_expr_tag(balance_node, node, self.contact, value_block) == "int":
             return None
-        if not get_expr_tag(auth_key_node, node, self.contact, value_block) == "bytes":
+        auth_key_tag = get_expr_tag(
+            auth_key_node, node, self.contact, value_block
+        )
+        if auth_key_tag == "bytes":
+            auth_key = get_expr_value(
+                auth_key_node, node, self.contact, value_block
+            )
+        elif is_nil(auth_key_node):
+            auth_key = None
+        else:
             return None
 
         account = create_account(
@@ -184,9 +194,7 @@ class Accounts:
             channels_block=channels[1],
             auth_algo=auth[0],
             auth_algo_block=auth[1],
-            auth_key=get_expr_value(
-                auth_key_node, node, self.contact, value_block
-            ),
+            auth_key=auth_key,
         )
         account._loaded = account.state_key()
         self._cache[address] = account

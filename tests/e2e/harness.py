@@ -215,7 +215,6 @@ def genesis_with(
             counter=0,
             auth_algo=ZERO32,
             auth_algo_block=ZERO32,
-            auth_key=b"",
         )
         treasury.data = stake_trie
         treasury.data_hash = stake_root
@@ -225,7 +224,6 @@ def genesis_with(
             counter=0,
             auth_algo=ZERO32,
             auth_algo_block=ZERO32,
-            auth_key=b"",
         )
         record = build_genesis_storage_record(node, ED25519_VERIFIER)
         put_in_radix_tree(storage.data, node, ZERO32, storage_record_to_expr(record))

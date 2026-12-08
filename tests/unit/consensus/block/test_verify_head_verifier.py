@@ -15,7 +15,7 @@ for path in (ROOT, ROOT / "src"):
 
 from astreum.consensus.block.verify.head import verify_block_head  # noqa: E402
 from astreum.consensus.transaction import auth as auth_module  # noqa: E402
-from astreum.expression import bytes_  # noqa: E402
+from astreum.expression import ZERO32, bytes_  # noqa: E402
 
 ADDRESS = b"\x44" * 32
 ALGO = b"\xaa" * 32
@@ -60,6 +60,17 @@ def _block(*, account=_account()):
 
 
 class TestVerifyBlockHeadVerifier(unittest.TestCase):
+    def test_rejects_a_keyless_validator_account(self):
+        node = _node()
+        block = _block(
+            account=SimpleNamespace(
+                auth_algo=ZERO32,
+                auth_algo_block=None,
+                auth_key=None,
+            )
+        )
+        self.assertFalse(verify_block_head(node, block))
+
     def test_runs_the_account_verifier_over_the_body_hash(self):
         node = _node()
         block = _block()

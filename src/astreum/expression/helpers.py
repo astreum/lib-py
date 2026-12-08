@@ -134,6 +134,25 @@ def get_expr_builtin_tag(expr: Expr) -> str:
     return "link"
 
 
+def is_nil(expr) -> bool:
+    """Return True when *expr* is the empty list.
+
+    Args:
+        expr: The expression to test.
+
+    Returns:
+        True when the expression is NIL.
+    """
+    return (
+        expr is not None
+        and get_expr_builtin_tag(expr) == "link"
+        and expr.head is None
+        and expr.tail is None
+        and expr.head_hash is None
+        and expr.tail_hash is None
+    )
+
+
 def get_expr_tag(expr: Expr, node=None, contact=None, block_hash=None, local: bool = False):
     """Get the logical type tag of an expression.
 

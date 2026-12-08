@@ -59,7 +59,6 @@ def create_genesis_block(
         counter=0,
         auth_algo=ZERO32,
         auth_algo_block=ZERO32,
-        auth_key=b"",
     )
     treasury_account.data = stake_trie
     treasury_account.data_hash = stake_root
@@ -69,7 +68,6 @@ def create_genesis_block(
         counter=0,
         auth_algo=ZERO32,
         auth_algo_block=ZERO32,
-        auth_key=b"",
     )
     record = build_genesis_storage_record(node, ED25519_VERIFIER)
     put_in_radix_tree(storage_account.data, node, ZERO32, storage_record_to_expr(record))

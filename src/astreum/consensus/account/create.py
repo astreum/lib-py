@@ -19,7 +19,7 @@ def create_account(
     channels_block: Optional[bytes] = None,
     auth_algo: bytes = ZERO32,
     auth_algo_block: Optional[bytes] = None,
-    auth_key: bytes = b"",
+    auth_key: Optional[bytes] = None,
 ) -> Account:
     return Account(
         balance=balance,

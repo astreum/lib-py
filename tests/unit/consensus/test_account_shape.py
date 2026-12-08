@@ -114,6 +114,13 @@ class TestAccountShape(unittest.TestCase):
         self.assertIsNotNone(got)
         self.assertEqual(got.state_key(), account.state_key())
 
+    def test_an_account_with_a_nil_auth_key_reads_from_the_exprs_alone(self):
+        account = create_account(balance=42, code_hash=CODE, auth_key=None)
+        got = self._read(account)
+        self.assertIsNotNone(got)
+        self.assertIsNone(got.auth_key)
+        self.assertEqual(got.state_key(), account.state_key())
+
     def test_the_shape_does_not_enter_the_pointed_tries(self):
         account = create_account(
             balance=1, data_hash=DATA, code_hash=CODE, channels_hash=CHANNELS,

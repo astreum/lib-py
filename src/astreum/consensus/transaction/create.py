@@ -169,19 +169,35 @@ def _validate_params(
                 raise ValueError("STORAGE_CREATE requires expr_list_id (32 bytes)")
 
         case TransactionCode.CODE_ACCOUNT_CREATE:
-            if auth_ref is None or stored_ref_target(auth_ref) is None:
-                raise ValueError(
-                    "CODE_ACCOUNT_CREATE requires auth_ref (auth_algo_block auth_algo ref)"
-                )
-            if not isinstance(auth_key, (bytes, bytearray)) or not auth_key:
-                raise ValueError("CODE_ACCOUNT_CREATE requires auth_key bytes")
-            if len(auth_key) > DEFAULT_MAX_AUTH_KEY_BYTES:
-                raise ValueError(
-                    "CODE_ACCOUNT_CREATE auth_key is longer than "
-                    f"{DEFAULT_MAX_AUTH_KEY_BYTES} bytes"
-                )
-            if program_hash is not None and len(program_hash) != PROGRAM_HASH_SIZE:
-                raise ValueError("CODE_ACCOUNT_CREATE program_hash must be 32 bytes")
+            if auth_ref is None:
+                if program_hash is None or len(program_hash) != PROGRAM_HASH_SIZE:
+                    raise ValueError(
+                        "CODE_ACCOUNT_CREATE requires program_hash (32 bytes)"
+                    )
+                if auth_key is not None:
+                    raise ValueError(
+                        "CODE_ACCOUNT_CREATE without auth_ref must not set auth_key"
+                    )
+            else:
+                if stored_ref_target(auth_ref) is None:
+                    raise ValueError(
+                        "CODE_ACCOUNT_CREATE requires auth_ref "
+                        "(auth_algo_block auth_algo ref)"
+                    )
+                if not isinstance(auth_key, (bytes, bytearray)) or not auth_key:
+                    raise ValueError("CODE_ACCOUNT_CREATE requires auth_key bytes")
+                if len(auth_key) > DEFAULT_MAX_AUTH_KEY_BYTES:
+                    raise ValueError(
+                        "CODE_ACCOUNT_CREATE auth_key is longer than "
+                        f"{DEFAULT_MAX_AUTH_KEY_BYTES} bytes"
+                    )
+                if (
+                    program_hash is not None
+                    and len(program_hash) != PROGRAM_HASH_SIZE
+                ):
+                    raise ValueError(
+                        "CODE_ACCOUNT_CREATE program_hash must be 32 bytes"
+                    )
 
         case TransactionCode.CODE_ACCOUNT_CALL:
             if recipient is None:
@@ -237,6 +253,8 @@ def _build_data_expr(
             code_ref = (
                 NIL if program_hash is None else Expr("link", head_hash=program_hash)
             )
+            if auth_ref is None:
+                return link(code_ref, NIL)
             return link(auth_ref, link(bytes_(auth_key), link(code_ref, NIL)))
 
         case TransactionCode.STORAGE_PAYMENT | TransactionCode.CODE_ACCOUNT_CALL:

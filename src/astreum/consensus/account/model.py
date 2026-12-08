@@ -56,8 +56,8 @@ class Account:
     channels: RadixTree
     # Index 5: the verifier hash, written with _root_item().
     auth_algo: bytes = ZERO32
-    # Index 6: the key material.
-    auth_key: bytes = b""
+    # Index 6: the key material. None writes NIL: the account has no key.
+    auth_key: Optional[bytes] = None
     # The block whose record holds auth_algo. ZERO32 names the pre-genesis
     # record. None writes a plain wrapper for a new expression.
     auth_algo_block: Optional[bytes] = None
@@ -80,7 +80,8 @@ class Account:
         Returns:
             The expression representation of the account.
         """
-        detail: Expr = link(bytes_(self.auth_key), NIL)
+        auth_key_item = NIL if self.auth_key is None else bytes_(self.auth_key)
+        detail: Expr = link(auth_key_item, NIL)
         detail = link(_root_item(self.auth_algo, self.auth_algo_block), detail)
         detail = link(int_(self.balance), detail)
         detail = link(_root_item(self.channels_hash, self.channels_block), detail)

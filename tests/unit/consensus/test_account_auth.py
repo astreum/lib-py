@@ -13,7 +13,11 @@ for path in (ROOT, ROOT / "src"):
 
 from astreum.consensus.account import create_account  # noqa: E402
 from astreum.expression import ZERO32, resolve_list_exprs  # noqa: E402
-from astreum.expression.helpers import get_expr_builtin_tag, get_expr_tag  # noqa: E402
+from astreum.expression.helpers import (  # noqa: E402
+    get_expr_builtin_tag,
+    get_expr_tag,
+    is_nil,
+)
 from astreum.expression.refs import stored_ref_target  # noqa: E402
 
 
@@ -33,6 +37,20 @@ class TestAccountAuthFields(unittest.TestCase):
         self.assertEqual(get_expr_tag(items[5]), "link")
         self.assertEqual(get_expr_builtin_tag(items[6]), "bytes")
         self.assertEqual(items[6].value, b"\xa2" * 32)
+
+    def test_a_none_auth_key_writes_nil(self):
+        account = create_account(auth_key=None)
+        items, missed = resolve_list_exprs(None, account.to_expr())
+        self.assertEqual(missed, [])
+        self.assertEqual(len(items), 7)
+        self.assertTrue(is_nil(items[6]))
+
+    def test_the_default_auth_key_is_nil(self):
+        account = create_account()
+        items, missed = resolve_list_exprs(None, account.to_expr())
+        self.assertEqual(missed, [])
+        self.assertEqual(len(items), 7)
+        self.assertTrue(is_nil(items[6]))
 
     def test_auth_algo_is_a_stored_ref_with_the_locator(self):
         account = create_account(
