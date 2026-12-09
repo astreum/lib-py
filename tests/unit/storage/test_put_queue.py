@@ -10,7 +10,10 @@ sys.path.insert(0, "src")
 from astreum.communication.storage_request import handle as put_handle
 from astreum.communication.storage_request.code import StorageRequestCode
 from astreum.communication.storage_request.model import StorageRequest
-from astreum.storage.workers.advertisements import _serve_one_put, advertise_storage
+from astreum.storage.workers.advertisements import (
+    _serve_one_put,
+    advertise_storage,
+)
 from astreum.utils.config import NodeConfig
 
 HANDLE_PUT = "astreum.communication.storage_request.handle.handle_put"
@@ -36,6 +39,12 @@ def _node():
         index_requests=[],
         index_requests_lock=threading.Lock(),
         index_requested=False,
+        index_sweep_peers=[],
+        index_sweep_peer=None,
+        index_sweep_after=b"\x00" * 32,
+        index_sweep_waiting_since=None,
+        index_sweep_attempts=0,
+        index_sweep_next_at=0.0,
         is_storage_provider=False,
         latest_block=None,
         startup_announce=None,
@@ -77,9 +86,10 @@ class TestHandlerQueues(unittest.TestCase):
         self.assertEqual(result, (True, None))
         admit.assert_not_called()
         self.assertEqual(len(node.put_requests), 1)
-        queued_peer, queued_request = node.put_requests[0]
+        queued_peer, queued_request, attempt = node.put_requests[0]
         self.assertIs(queued_peer, peer)
         self.assertEqual(queued_request.entries, request.entries)
+        self.assertEqual(attempt, 0)
 
     def test_handler_sends_no_network_request(self):
         node = _node()
@@ -109,7 +119,7 @@ class TestHandlerQueues(unittest.TestCase):
         node = _node()
         for prefix in (1, 2, 3):
             put_handle.handle_storage_request(node, _peer(), _message(_request(prefix)))
-        order = [req.entries[0][0][0] for _, req in node.put_requests]
+        order = [req.entries[0][0][0] for _, req, _attempt in node.put_requests]
         self.assertEqual(order, [1, 2, 3])
 
 
@@ -117,16 +127,18 @@ class TestServeOnePut(unittest.TestCase):
     def test_runs_handle_put_with_the_queued_peer_and_request(self):
         node = _node()
         peer, request = _peer(), _request()
-        node.put_requests.append((peer, request))
-        with patch(HANDLE_PUT, return_value=(True, None)) as handle:
+        node.put_requests.append((peer, request, 0))
+        with patch(HANDLE_PUT, return_value=(True, None, [])) as handle:
             self.assertFalse(_serve_one_put(node))
         handle.assert_called_once_with(node, peer, request, storage_account=None)
         self.assertEqual(node.put_requests, [])
 
     def test_returns_true_while_items_remain(self):
         node = _node()
-        node.put_requests.extend([(_peer(), _request(1)), (_peer(), _request(2))])
-        with patch(HANDLE_PUT, return_value=(True, None)) as handle:
+        node.put_requests.extend(
+            [(_peer(), _request(1), 0), (_peer(), _request(2), 0)]
+        )
+        with patch(HANDLE_PUT, return_value=(True, None, [])) as handle:
             self.assertTrue(_serve_one_put(node))
             self.assertFalse(_serve_one_put(node))
         self.assertEqual(handle.call_count, 2)
@@ -141,10 +153,124 @@ class TestServeOnePut(unittest.TestCase):
         node = _node()
         messages = []
         node.logger.debug = lambda *args, **kwargs: messages.append(args)
-        node.put_requests.append((_peer(), _request()))
-        with patch(HANDLE_PUT, return_value=(False, "STORAGE_PUT rejected: no exprs committed")):
+        node.put_requests.append((_peer(), _request(), 0))
+        with patch(
+            HANDLE_PUT,
+            return_value=(False, "STORAGE_PUT rejected: no exprs committed", []),
+        ):
             self.assertFalse(_serve_one_put(node))
         self.assertTrue(any("no exprs committed" in str(m) for m in messages))
+
+    def test_a_failed_entry_is_requeued(self):
+        node = _node()
+        peer = _peer()
+        request = StorageRequest(
+            StorageRequestCode.STORAGE_PUT,
+            data=PROVIDER,
+            entries=[(bytes([1]) + b"\x00" * 31, 4)],
+            after=b"\x07" * 32,
+        )
+        node.put_requests.append((peer, request, 0))
+        retry = request.entries
+        with patch(HANDLE_PUT, return_value=(True, None, retry)):
+            _serve_one_put(node)
+        self.assertEqual(len(node.put_requests), 1)
+        _, queued, attempt = node.put_requests[0]
+        self.assertEqual(attempt, 1)
+        self.assertEqual(queued.entries, retry)
+        self.assertEqual(queued.data, request.data)
+        self.assertEqual(queued.after, request.after)
+
+    def test_a_rejected_entry_with_a_failed_check_is_requeued(self):
+        node = _node()
+        peer, request = _peer(), _request()
+        node.put_requests.append((peer, request, 0))
+        retry = request.entries
+        with patch(HANDLE_PUT, return_value=(False, "STORAGE_PUT rejected", retry)):
+            _serve_one_put(node)
+        self.assertEqual(len(node.put_requests), 1)
+        _, queued, attempt = node.put_requests[0]
+        self.assertEqual(attempt, 1)
+        self.assertEqual(queued.entries, retry)
+
+    def test_a_failed_entry_is_dropped_after_the_limit(self):
+        node = _node()
+        peer, request = _peer(), _request()
+        node.put_requests.append((peer, request, node.config.storage_put_retry_limit))
+        with patch(HANDLE_PUT, return_value=(True, None, request.entries)):
+            _serve_one_put(node)
+        self.assertEqual(node.put_requests, [])
+
+    def test_a_zero_retry_limit_drops_a_failed_entry(self):
+        node = _node()
+        node.config.storage_put_retry_limit = 0
+        peer, request = _peer(), _request()
+        node.put_requests.append((peer, request, 0))
+        with patch(HANDLE_PUT, return_value=(True, None, request.entries)):
+            _serve_one_put(node)
+        self.assertEqual(node.put_requests, [])
+
+
+class TestServeIndexReply(unittest.TestCase):
+    def _entry(self):
+        return (bytes([1]) + b"\x00" * 31, 4)
+
+    def test_an_exhausted_reply_drops_the_sweep_peer(self):
+        node = _node()
+        peer = _peer()
+        request = StorageRequest(
+            StorageRequestCode.STORAGE_INDEX_REPLY,
+            entries=[],
+        )
+        node.put_requests.append((peer, request, 0))
+        with patch(HANDLE_PUT) as handle, patch(
+            "astreum.storage.workers.advertisements._index_sweep_advance"
+        ) as advance:
+            _serve_one_put(node)
+        handle.assert_not_called()
+        advance.assert_called_once_with(node, peer.public_key_bytes, None, True)
+        self.assertEqual(node.put_requests, [])
+
+    def test_a_raising_reply_retries_the_sweep_cursor(self):
+        node = _node()
+        peer = _peer()
+        entry = self._entry()
+        request = StorageRequest(
+            StorageRequestCode.STORAGE_INDEX_REPLY,
+            data=PROVIDER,
+            entries=[entry],
+        )
+        node.put_requests.append((peer, request, 0))
+        with patch(HANDLE_PUT, return_value=(True, None, [entry])) as handle, patch(
+            "astreum.storage.workers.advertisements._index_sweep_retry"
+        ) as retry, patch(
+            "astreum.storage.workers.advertisements._index_sweep_advance"
+        ) as advance:
+            _serve_one_put(node)
+        handle.assert_called_once_with(node, peer, request, storage_account=None)
+        retry.assert_called_once_with(node, peer.public_key_bytes)
+        advance.assert_not_called()
+
+    def test_a_rejected_reply_advances_the_sweep_cursor(self):
+        node = _node()
+        peer = _peer()
+        entry = self._entry()
+        request = StorageRequest(
+            StorageRequestCode.STORAGE_INDEX_REPLY,
+            data=PROVIDER,
+            entries=[entry],
+        )
+        node.put_requests.append((peer, request, 0))
+        with patch(
+            HANDLE_PUT, return_value=(False, "STORAGE_PUT rejected", [])
+        ), patch(
+            "astreum.storage.workers.advertisements._index_sweep_advance"
+        ) as advance, patch(
+            "astreum.storage.workers.advertisements._index_sweep_retry"
+        ) as retry:
+            _serve_one_put(node)
+        advance.assert_called_once_with(node, peer.public_key_bytes, entry[0], False)
+        retry.assert_not_called()
 
 
 class TestLoop(unittest.TestCase):
@@ -158,29 +284,29 @@ class TestLoop(unittest.TestCase):
 
     def test_loop_serves_a_queued_put(self):
         node = _node()
-        node.put_requests.append((_peer(), _request()))
-        with patch(HANDLE_PUT, return_value=(True, None)) as handle:
+        node.put_requests.append((_peer(), _request(), 0))
+        with patch(HANDLE_PUT, return_value=(True, None, [])) as handle:
             self._run(node, 0.3)
         self.assertEqual(handle.call_count, 1)
         self.assertEqual(node.put_requests, [])
 
     def test_loop_drains_several_puts_without_the_idle_wait(self):
         node = _node()
-        node.put_requests.extend((_peer(), _request(i)) for i in range(1, 5))
-        with patch(HANDLE_PUT, return_value=(True, None)) as handle:
+        node.put_requests.extend((_peer(), _request(i), 0) for i in range(1, 5))
+        with patch(HANDLE_PUT, return_value=(True, None, [])) as handle:
             self._run(node, 0.3)
         self.assertEqual(handle.call_count, 4)
 
     def test_a_failing_put_does_not_stop_the_loop(self):
         node = _node()
-        node.put_requests.extend([(_peer(), _request(1)), (_peer(), _request(2))])
+        node.put_requests.extend([(_peer(), _request(1), 0), (_peer(), _request(2), 0)])
         calls = []
 
         def handle(_node, _peer, request, **_kwargs):
             calls.append(request.entries[0][0][0])
             if request.entries[0][0][0] == 1:
                 raise RuntimeError("boom")
-            return True, None
+            return True, None, []
 
         with patch(HANDLE_PUT, side_effect=handle):
             self._run(node, 2.5)
@@ -189,13 +315,13 @@ class TestLoop(unittest.TestCase):
     def test_put_wait_does_not_block_a_reply_on_another_thread(self):
         """A slow put runs on the loop thread, not on the thread that holds replies."""
         node = _node()
-        node.put_requests.append((_peer(), _request()))
+        node.put_requests.append((_peer(), _request(), 0))
         seen = {}
 
         def slow(*_args, **_kwargs):
             seen["thread"] = threading.current_thread()
             time.sleep(0.4)
-            return True, None
+            return True, None, []
 
         caller = threading.current_thread()
         with patch(HANDLE_PUT, side_effect=slow):
@@ -206,13 +332,13 @@ class TestLoop(unittest.TestCase):
 class TestPutRounds(unittest.TestCase):
     def _queued(self, node, count, prefix=1):
         for i in range(count):
-            node.put_requests.append((_peer(), _request(prefix + i)))
+            node.put_requests.append((_peer(), _request(prefix + i), 0))
 
     def test_round_pins_one_account(self):
         node = _node()
         first = object()
         with patch(RESOLVER, return_value=first) as resolver, patch(
-            HANDLE_PUT, return_value=(True, None)
+            HANDLE_PUT, return_value=(True, None, [])
         ) as handle:
             self._queued(node, 3)
             _serve_one_put(node)
@@ -226,7 +352,7 @@ class TestPutRounds(unittest.TestCase):
         node = _node()
         first, second = object(), object()
         with patch(RESOLVER, side_effect=[first, second]) as resolver, patch(
-            HANDLE_PUT, return_value=(True, None)
+            HANDLE_PUT, return_value=(True, None, [])
         ) as handle:
             self._queued(node, 1)
             _serve_one_put(node)
@@ -240,7 +366,7 @@ class TestPutRounds(unittest.TestCase):
         node = _node()
         first, second = object(), object()
         with patch(RESOLVER, side_effect=[first, second]) as resolver, patch(
-            HANDLE_PUT, return_value=(True, None)
+            HANDLE_PUT, return_value=(True, None, [])
         ) as handle:
             self._queued(node, 2)
             _serve_one_put(node)
@@ -255,7 +381,7 @@ class TestPutRounds(unittest.TestCase):
         node = _node()
         first, second = object(), object()
         with patch(RESOLVER, side_effect=[first, second]) as resolver, patch(
-            HANDLE_PUT, return_value=(True, None)
+            HANDLE_PUT, return_value=(True, None, [])
         ):
             self._queued(node, 1)
             _serve_one_put(node)

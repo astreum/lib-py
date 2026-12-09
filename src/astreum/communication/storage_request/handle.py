@@ -77,11 +77,15 @@ def handle_put(
     peer: "Peer",
     storage_request: StorageRequest,
     storage_account=None,
-) -> tuple[bool, str | None]:
+) -> tuple[bool, str | None, list[tuple[bytes, int]]]:
     """Handle a STORAGE_PUT request by indexing and forwarding entries.
 
     This function waits on the network. The ``advertise_storage`` loop calls
     it for each queued put. The message thread must not call it.
+
+    An entry whose admission check returns False is dropped. An entry whose
+    admission check raises is returned in the third value, so the caller can
+    retry it later.
 
     Args:
         node (Node): The node instance handling the request.
@@ -92,7 +96,9 @@ def handle_put(
             the latest block's account.
 
     Returns:
-        tuple[bool, str | None]: A tuple of (success, error_reason).
+        tuple[bool, str | None, list[tuple[bytes, int]]]: A tuple of (success,
+        error_reason, retry_entries). ``retry_entries`` holds the
+        ``(expr_id, payload_type)`` pairs whose admission check raised.
     """
     from astreum.storage.admission import get_latest_storage_account, is_expr_in_latest_block
     from astreum.storage.exprs.network import destination_peer, send_put_entries
@@ -100,12 +106,22 @@ def handle_put(
     from astreum.storage.records import fetch_and_store_record, parse_record
 
     entries = storage_request.entries or []
-    survivors = [
-        (expr_id, payload_type)
-        for expr_id, payload_type in entries
-        if is_expr_in_latest_block(node, expr_id, storage_account)
-    ]
-    rejected = len(entries) - len(survivors)
+    survivors: list[tuple[bytes, int]] = []
+    retry: list[tuple[bytes, int]] = []
+    rejected = 0
+    for expr_id, payload_type in entries:
+        try:
+            admitted = is_expr_in_latest_block(node, expr_id, storage_account)
+        except Exception as exc:
+            node.logger.debug(
+                "STORAGE_PUT check failed for %s: %s", expr_id.hex(), exc
+            )
+            retry.append((expr_id, payload_type))
+            continue
+        if admitted:
+            survivors.append((expr_id, payload_type))
+        else:
+            rejected += 1
     if rejected:
         node.logger.debug(
             "STORAGE_PUT from %s: rejected %d/%d uncommitted exprs",
@@ -114,7 +130,7 @@ def handle_put(
             len(entries),
         )
     if not survivors:
-        return False, "STORAGE_PUT rejected: no exprs committed"
+        return False, "STORAGE_PUT rejected: no exprs committed", retry
 
     to_self: list[bytes] = []
     by_destination: dict[bytes, tuple[object, list[tuple[bytes, int]]]] = {}
@@ -190,7 +206,7 @@ def handle_put(
         ):
             if not ok:
                 node.logger.debug("STORAGE_PUT forward failed: %s", reason)
-    return True, None
+    return True, None, retry
 
 
 def _serve_get(
@@ -495,14 +511,30 @@ def handle_storage_request(node: "Node", peer: "Peer", message: Message) -> tupl
                 peer.address,
             )
             with node.put_requests_lock:
-                node.put_requests.append((peer, storage_request))
+                node.put_requests.append((peer, storage_request, 0))
             return True, None
 
         case StorageRequestCode.STORAGE_INDEX_REQUEST:
             node.logger.debug("Queued STORAGE_INDEX_REQUEST from %s", peer.address)
             with node.index_requests_lock:
-                if peer.public_key_bytes not in node.index_requests:
-                    node.index_requests.append(peer.public_key_bytes)
+                node.index_requests[:] = [
+                    (key, cursor)
+                    for key, cursor in node.index_requests
+                    if key != peer.public_key_bytes
+                ]
+                node.index_requests.append(
+                    (peer.public_key_bytes, storage_request.after)
+                )
+            return True, None
+
+        case StorageRequestCode.STORAGE_INDEX_REPLY:
+            node.logger.debug(
+                "Handling STORAGE_INDEX_REPLY of %d exprs from %s",
+                len(storage_request.entries or []),
+                peer.address,
+            )
+            with node.put_requests_lock:
+                node.put_requests.append((peer, storage_request, 0))
             return True, None
 
         case _:

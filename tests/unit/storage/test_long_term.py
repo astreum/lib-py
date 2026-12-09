@@ -392,6 +392,12 @@ class TestAdvertiseStorageLoop(unittest.TestCase):
             index_requests=[],
             index_requests_lock=threading.Lock(),
             index_requested=False,
+            index_sweep_peers=[],
+            index_sweep_peer=None,
+            index_sweep_after=b"\x00" * 32,
+            index_sweep_waiting_since=None,
+            index_sweep_attempts=0,
+            index_sweep_next_at=0.0,
             communication_stop_event=threading.Event(),
             logger=_silent_logger(),
         )

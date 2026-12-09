@@ -189,6 +189,12 @@ class TestSweepWorker(unittest.TestCase):
             storage_index={},
             expr_requests={H1: PendingExprRequest(RESOLUTION_SINGLE, 0.0)},  # long expired
             expr_requests_lock=threading.Lock(),
+            index_sweep_peers=[],
+            index_sweep_peer=None,
+            index_sweep_after=b"\x00" * 32,
+            index_sweep_waiting_since=None,
+            index_sweep_attempts=0,
+            index_sweep_next_at=0.0,
         )
         t = threading.Thread(target=adv.advertise_storage, args=(node,), daemon=True)
         t.start()

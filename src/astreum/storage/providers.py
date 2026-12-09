@@ -84,4 +84,8 @@ def index_provider(node, expr_id: bytes, provider_id: int) -> None:
             kept.append((xor_distance(expr_id, existing_key), existing_id))
     kept.append((xor_distance(expr_id, key), provider_id))
     kept.sort(key=lambda item: item[0])
-    node.storage_index[expr_id] = tuple(i for _, i in kept[:PROVIDERS_PER_RECORD])
+    new_entry = tuple(i for _, i in kept[:PROVIDERS_PER_RECORD])
+    previous = node.storage_index.get(expr_id)
+    node.storage_index[expr_id] = new_entry
+    if new_entry != previous:
+        node.index_generation = getattr(node, "index_generation", 0) + 1

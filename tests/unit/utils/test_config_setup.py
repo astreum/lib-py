@@ -29,6 +29,8 @@ INT_KEYS = [
     ("self_lookup_rounds", 0, config_module.DEFAULT_SELF_LOOKUP_ROUNDS),
     ("self_lookup_interval", 0, config_module.DEFAULT_SELF_LOOKUP_INTERVAL_SECONDS),
     ("storage_index_interval", 1, config_module.DEFAULT_STORAGE_INDEX_INTERVAL_SECONDS),
+    ("storage_index_reply_attempts", 1, config_module.DEFAULT_STORAGE_INDEX_REPLY_ATTEMPTS),
+    ("storage_put_retry_limit", 0, config_module.DEFAULT_STORAGE_PUT_RETRY_LIMIT),
     ("storage_request_minimum_price", 0, config_module.DEFAULT_STORAGE_REQUEST_MINIMUM_PRICE),
     ("storage_fetch_retries", 0, config_module.DEFAULT_STORAGE_FETCH_RETRIES),
     ("fair_use_limit", 0, config_module.DEFAULT_FAIR_USE_LIMIT_BYTES),
@@ -45,6 +47,7 @@ FLOAT_KEYS = [
     ("incoming_queue_timeout", True, config_module.DEFAULT_INCOMING_QUEUE_TIMEOUT_SECONDS),
     ("verify_blockchain_interval", False, float(config_module.DEFAULT_PEER_TIMEOUT_INTERVAL_SECONDS)),
     ("storage_request_price_interval", False, config_module.DEFAULT_STORAGE_REQUEST_PRICE_INTERVAL_SECONDS),
+    ("storage_index_reply_timeout", False, config_module.DEFAULT_STORAGE_INDEX_REPLY_TIMEOUT_SECONDS),
     ("storage_fetch_interval", True, config_module.DEFAULT_STORAGE_FETCH_INTERVAL_SECONDS),
     ("long_term_storage_interval", False, config_module.DEFAULT_LONG_TERM_STORAGE_INTERVAL_SECONDS),
     ("fair_use_ratio", True, config_module.DEFAULT_FAIR_USE_RATIO),
@@ -115,6 +118,45 @@ class TestFloatKeys(_ConfigCase):
                 result = self.build(**{key: "2.5"})
                 self.assertEqual(getattr(result, key), 2.5)
                 self.assertIsInstance(getattr(result, key), float)
+
+
+class TestIndexSeekKeys(_ConfigCase):
+    def test_defaults(self):
+        result = self.build()
+        self.assertEqual(result.storage_index_reply_timeout, 5.0)
+        self.assertEqual(result.storage_index_reply_attempts, 3)
+        self.assertEqual(result.storage_put_retry_limit, 3)
+
+    def test_reply_timeout_rejects_zero_and_negative(self):
+        for bad in (0, -1):
+            with self.subTest(value=bad):
+                with self.assertRaises(ValueError) as ctx:
+                    self.build(storage_index_reply_timeout=bad)
+                self.assertEqual(
+                    str(ctx.exception),
+                    "storage_index_reply_timeout must be a positive number",
+                )
+
+    def test_reply_attempts_rejects_zero_and_negative(self):
+        for bad in (0, -1):
+            with self.subTest(value=bad):
+                with self.assertRaises(ValueError) as ctx:
+                    self.build(storage_index_reply_attempts=bad)
+                self.assertEqual(
+                    str(ctx.exception),
+                    "storage_index_reply_attempts must be a positive integer",
+                )
+
+    def test_put_retry_limit_accepts_zero_and_rejects_negative(self):
+        self.assertEqual(
+            self.build(storage_put_retry_limit=0).storage_put_retry_limit, 0
+        )
+        with self.assertRaises(ValueError) as ctx:
+            self.build(storage_put_retry_limit=-1)
+        self.assertEqual(
+            str(ctx.exception),
+            "storage_put_retry_limit must be a non-negative integer",
+        )
 
 
 class TestStorageClaimKeys(_ConfigCase):

@@ -41,6 +41,12 @@ def _node(provider=True, synced=True, budget=DEFAULT_STORAGE_PUT_BATCH_MAX_BYTES
         storage_index={},
         config=NodeConfig(storage_put_batch_max_bytes=budget),
         logger=_silent_logger(),
+        index_sweep_peers=[],
+        index_sweep_peer=None,
+        index_sweep_after=b"\x00" * 32,
+        index_sweep_waiting_since=None,
+        index_sweep_attempts=0,
+        index_sweep_next_at=0.0,
     )
 
 

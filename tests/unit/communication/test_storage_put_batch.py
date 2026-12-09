@@ -70,6 +70,12 @@ def _make_node(peers=(), budget=DEFAULT_STORAGE_PUT_BATCH_MAX_BYTES):
         is_storage_provider=False,
         put_requests=[],
         put_requests_lock=threading.Lock(),
+        index_sweep_peers=[],
+        index_sweep_peer=None,
+        index_sweep_after=b"\x00" * 32,
+        index_sweep_waiting_since=None,
+        index_sweep_attempts=0,
+        index_sweep_next_at=0.0,
     )
 
 
@@ -323,17 +329,26 @@ class TestReceivePath(unittest.TestCase):
         provider=PROVIDER,
         unreadable=(),
         cold=(),
+        failing=(),
     ):
         """Run the STORAGE_PUT handler with admission/record checks stubbed.
 
         ``unreadable`` names entries whose trie value reads as None;
-        ``cold`` names entries already in the records table. The parse
-        mock is left on ``node.parse_mock`` for inspection.
+        ``cold`` names entries already in the records table; ``failing``
+        names entries whose admission check raises. The parse mock is left
+        on ``node.parse_mock`` for inspection.
         """
         committed = set(e for e, _ in entries) if committed is None else set(committed)
         record_ids = committed if record_ids is None else set(record_ids)
         unreadable = set(unreadable)
         cold = set(cold)
+        failing = set(failing)
+
+        def check(_node, expr_id, account=None):
+            if expr_id in failing:
+                raise ValueError(f"check failed for {expr_id.hex()}")
+            return expr_id in committed
+
         request = StorageRequest(StorageRequestCode.STORAGE_PUT, provider, entries=entries)
         message = SimpleNamespace(content=request.to_bytes())
         account = SimpleNamespace(data=SimpleNamespace(root_hash=b"\x09" * 32))
@@ -343,7 +358,7 @@ class TestReceivePath(unittest.TestCase):
         node.parse_mock = parse
         with patch(
             "astreum.storage.admission.is_expr_in_latest_block",
-            side_effect=lambda n, e, account=None: e in committed,
+            side_effect=check,
         ), patch(
             "astreum.storage.admission.get_latest_storage_account", return_value=account
         ), patch(
@@ -360,7 +375,7 @@ class TestReceivePath(unittest.TestCase):
         ) as fetch:
             queued = put_handle.handle_storage_request(node, self.sender, message)
             assert queued == (True, None), queued
-            peer, queued_request = node.put_requests.pop(0)
+            peer, queued_request, _attempt = node.put_requests.pop(0)
             result = put_handle.handle_put(node, peer, queued_request)
         return result, fetch
 
@@ -369,15 +384,28 @@ class TestReceivePath(unittest.TestCase):
         ids = _ids(0x00, 4)
         entries = [(e, 4) for e in ids]
         result, _ = self._handle(node, entries, committed=ids[:2])
-        self.assertEqual(result, (True, None))
+        self.assertEqual(result, (True, None, []))
         self.assertEqual(set(node.storage_index), set(ids[:2]))
+
+    def test_one_failed_check_keeps_the_other_entries(self):
+        node = _make_node([self.peer_a])
+        good, bad = _ids(0x00, 2)
+        result, _ = self._handle(
+            node,
+            [(good, 4), (bad, 4)],
+            committed={good, bad},
+            failing={bad},
+        )
+        self.assertEqual(result, (True, None, [(bad, 4)]))
+        self.assertIn(good, node.storage_index)
 
     def test_all_rejected_reports_failure(self):
         node = _make_node([self.peer_a])
         entries = [(e, 4) for e in _ids(0x00, 2)]
-        (ok, reason), _ = self._handle(node, entries, committed=[])
+        (ok, reason, retry), _ = self._handle(node, entries, committed=[])
         self.assertFalse(ok)
         self.assertIn("no exprs committed", reason)
+        self.assertEqual(retry, [])
         self.assertEqual(node.storage_index, {})
 
     def test_unparseable_record_is_indexed(self):
@@ -385,7 +413,7 @@ class TestReceivePath(unittest.TestCase):
         node.is_storage_provider = True
         ids = _ids(0x00, 3)
         result, fetch = self._handle(node, [(e, 4) for e in ids], record_ids=[])
-        self.assertEqual(result, (True, None))
+        self.assertEqual(result, (True, None, []))
         self.assertEqual(set(node.storage_index), set(ids))
         self.assertEqual(fetch.call_count, 0)
         for value in node.storage_index.values():
@@ -395,7 +423,7 @@ class TestReceivePath(unittest.TestCase):
         node = _make_node([self.peer_a])
         ids = _ids(0x00, 3)
         result, _ = self._handle(node, [(e, 4) for e in ids], unreadable=ids[:1])
-        self.assertEqual(result, (True, None))
+        self.assertEqual(result, (True, None, []))
         self.assertEqual(set(node.storage_index), set(ids[1:]))
         indexed = [call.args[1] for call in node.parse_mock.call_args_list]
         self.assertNotIn(ids[0], indexed)
@@ -404,7 +432,7 @@ class TestReceivePath(unittest.TestCase):
         node = _make_node([self.peer_a])
         ids = _ids(0x00, 4)
         result, fetch = self._handle(node, [(e, 4) for e in ids])
-        self.assertEqual(result, (True, None))
+        self.assertEqual(result, (True, None, []))
         self.assertEqual(set(node.storage_index), set(ids))
         self.assertEqual(node.parse_mock.call_count, 0)
         self.assertEqual(fetch.call_count, 0)
@@ -414,7 +442,7 @@ class TestReceivePath(unittest.TestCase):
         node.is_storage_provider = True
         ids = _ids(0x00, 3)
         result, fetch = self._handle(node, [(e, 4) for e in ids], cold=ids[:2])
-        self.assertEqual(result, (True, None))
+        self.assertEqual(result, (True, None, []))
         self.assertEqual(set(node.storage_index), set(ids))
         self.assertEqual(fetch.call_count, 1)
         self.assertEqual(node.parse_mock.call_count, 1)
@@ -425,7 +453,7 @@ class TestReceivePath(unittest.TestCase):
         node.is_storage_provider = True
         ids = _ids(0x00, 12)
         result, fetch = self._handle(node, [(e, 4) for e in ids])
-        self.assertEqual(result, (True, None))
+        self.assertEqual(result, (True, None, []))
         self.assertEqual(set(node.storage_index), set(ids))
         self.assertEqual(node.parse_mock.call_count, put_handle.BATCH_INLINE_FETCH_LIMIT)
         self.assertEqual(fetch.call_count, put_handle.BATCH_INLINE_FETCH_LIMIT)
@@ -475,7 +503,7 @@ class TestReceivePath(unittest.TestCase):
         to_b = _ids(0x80, 2)
         mine = _ids(0x00, 1)
         result, _ = self._handle(node, [(e, 4) for e in to_a + to_b + mine])
-        self.assertEqual(result, (True, None))
+        self.assertEqual(result, (True, None, []))
         self.assertEqual(set(node.storage_index), set(mine))
         sent = _sent_requests(node)
         self.assertEqual(len(sent), 2)
@@ -488,7 +516,7 @@ class TestReceivePath(unittest.TestCase):
         node = _make_node([self.peer_a])
         ids = _ids(0xFF, 2)
         result, _ = self._handle(node, [(e, 4) for e in ids])
-        self.assertEqual(result, (True, None))
+        self.assertEqual(result, (True, None, []))
         self.assertEqual(set(node.storage_index), set(ids))
         sent = _sent_requests(node)
         self.assertEqual([addr for addr, _ in sent], [self.peer_a.address])

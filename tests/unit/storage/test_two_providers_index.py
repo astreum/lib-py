@@ -90,6 +90,21 @@ class TestIndexProvider(unittest.TestCase):
         self.assertEqual(len(before), 1)
         self.assertEqual(len(node.storage_index[EXPR]), 2)
 
+    def test_generation_increments_when_the_tuple_changes(self):
+        node = _node()
+        _add(node, _payload(5))
+        before = node.index_generation
+        _add(node, _payload(9))
+        self.assertEqual(node.index_generation, before + 1)
+
+    def test_generation_not_incremented_for_the_same_provider(self):
+        node = _node()
+        payload = _payload(5)
+        _add(node, payload)
+        before = node.index_generation
+        _add(node, payload)
+        self.assertEqual(node.index_generation, before)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -608,7 +608,7 @@ class TestEndToEnd(unittest.TestCase):
             entries=[(expr_id, 4) for expr_id in inner],
         )
         before = dict(self.node.storage_index)
-        ok, reason = handle_put(self.node, peer, request)
+        ok, reason, _retry = handle_put(self.node, peer, request)
         self.assertFalse(ok)
         self.assertIn("no exprs committed", reason)
         self.assertEqual(self.node.storage_index, before)

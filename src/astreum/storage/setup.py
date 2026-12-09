@@ -81,11 +81,23 @@ def setup_storage(node: Any, config: NodeConfig) -> None:
     node.hot_storage_timestamps = {}
     node.storage_index = {}
     node.startup_announce = None
-    # Index handoff: STORAGE_INDEX_REQUEST senders waiting for a reply, and
-    # whether this node already sent its own request after sync.
+    # Index handoff: (requester_key, after) pairs waiting for a reply, whether
+    # this node already sent its own request after sync, and the per-requester
+    # seek cache keyed by requester key.
     node.index_requests = []
     node.index_requests_lock = threading.Lock()
     node.index_requested = False
+    node.index_seek_cache = {}
+    node.index_generation = 0
+    # Requester sweep: the sorted peer list, the active peer, the cursor, the
+    # wait state, the send count for the active peer, and the next periodic
+    # sweep time.
+    node.index_sweep_peers = []
+    node.index_sweep_peer = None
+    node.index_sweep_after = b"\x00" * 32
+    node.index_sweep_waiting_since = None
+    node.index_sweep_attempts = 0
+    node.index_sweep_next_at = 0.0
     # STORAGE_PUT requests waiting for the advertise loop, oldest first.
     node.put_requests = []
     node.put_requests_lock = threading.Lock()

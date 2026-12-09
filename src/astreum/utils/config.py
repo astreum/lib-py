@@ -41,6 +41,9 @@ DEFAULT_PEER_TIMEOUT_SECONDS = 15 * 60  # 15 minutes
 DEFAULT_PEER_TIMEOUT_INTERVAL_SECONDS = 10  # 10 seconds
 DEFAULT_BOOTSTRAP_RETRY_INTERVAL_SECONDS = 30  # 30 seconds
 DEFAULT_STORAGE_INDEX_INTERVAL_SECONDS = 600  # 10 minutes
+DEFAULT_STORAGE_INDEX_REPLY_TIMEOUT_SECONDS = 5.0
+DEFAULT_STORAGE_INDEX_REPLY_ATTEMPTS = 3
+DEFAULT_STORAGE_PUT_RETRY_LIMIT = 3
 DEFAULT_SELF_LOOKUP_ROUNDS = 8  # most route requests in the join walk; 0 turns the walk off
 DEFAULT_SELF_LOOKUP_INTERVAL_SECONDS = 900  # 15 minutes between walks; 0 turns the timer off
 DEFAULT_STORAGE_REQUEST_MINIMUM_PRICE = 1
@@ -132,6 +135,9 @@ class NodeConfig:
         self_lookup_rounds: int = DEFAULT_SELF_LOOKUP_ROUNDS,
         self_lookup_interval: int = DEFAULT_SELF_LOOKUP_INTERVAL_SECONDS,
         storage_index_interval: int = DEFAULT_STORAGE_INDEX_INTERVAL_SECONDS,
+        storage_index_reply_timeout: float = DEFAULT_STORAGE_INDEX_REPLY_TIMEOUT_SECONDS,
+        storage_index_reply_attempts: int = DEFAULT_STORAGE_INDEX_REPLY_ATTEMPTS,
+        storage_put_retry_limit: int = DEFAULT_STORAGE_PUT_RETRY_LIMIT,
         storage_request_minimum_price: int = DEFAULT_STORAGE_REQUEST_MINIMUM_PRICE,
         storage_request_price_interval: float = DEFAULT_STORAGE_REQUEST_PRICE_INTERVAL_SECONDS,
         storage_fetch_interval: float = DEFAULT_STORAGE_FETCH_INTERVAL_SECONDS,
@@ -215,6 +221,9 @@ class NodeConfig:
         self.self_lookup_rounds = self_lookup_rounds
         self.self_lookup_interval = self_lookup_interval
         self.storage_index_interval = storage_index_interval
+        self.storage_index_reply_timeout = storage_index_reply_timeout
+        self.storage_index_reply_attempts = storage_index_reply_attempts
+        self.storage_put_retry_limit = storage_put_retry_limit
         self.storage_request_minimum_price = storage_request_minimum_price
         self.storage_request_price_interval = storage_request_price_interval
         self.storage_fetch_interval = storage_fetch_interval
@@ -510,6 +519,25 @@ def _setup_storage_requests(config: Dict) -> None:
         "storage_index_interval",
         config.get("storage_index_interval", DEFAULT_STORAGE_INDEX_INTERVAL_SECONDS),
         1,
+    )
+    config["storage_index_reply_timeout"] = _parse_float(
+        "storage_index_reply_timeout",
+        config.get(
+            "storage_index_reply_timeout", DEFAULT_STORAGE_INDEX_REPLY_TIMEOUT_SECONDS
+        ),
+        False,
+    )
+    config["storage_index_reply_attempts"] = _parse_int(
+        "storage_index_reply_attempts",
+        config.get(
+            "storage_index_reply_attempts", DEFAULT_STORAGE_INDEX_REPLY_ATTEMPTS
+        ),
+        1,
+    )
+    config["storage_put_retry_limit"] = _parse_int(
+        "storage_put_retry_limit",
+        config.get("storage_put_retry_limit", DEFAULT_STORAGE_PUT_RETRY_LIMIT),
+        0,
     )
     config["storage_request_minimum_price"] = _parse_int(
         "storage_request_minimum_price",
