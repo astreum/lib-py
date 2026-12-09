@@ -69,6 +69,7 @@ class TestBlockVerify(unittest.TestCase):
         valid: bool = True,
         cost: int = 5,
         calls: list | None = None,
+        apply_raises: Exception | None = None,
     ) -> tuple[tuple, mock.Mock]:
         tx_hashes = [os.urandom(32) for _ in transactions]
         by_hash = dict(zip(tx_hashes, transactions))
@@ -120,8 +121,10 @@ class TestBlockVerify(unittest.TestCase):
         )
         node = SimpleNamespace(logger=mock.Mock())
 
-        if calls is None:
-            verify = mock.Mock(return_value=(valid, cost))
+        verify = mock.Mock(return_value=(valid, cost))
+        if apply_raises is not None:
+            apply = mock.Mock(side_effect=apply_raises)
+        elif calls is None:
             apply = mock.Mock()
         else:
             verify = mock.Mock(
@@ -170,6 +173,17 @@ class TestBlockVerify(unittest.TestCase):
         calls: list = []
         self._run([_signed(Ed25519PrivateKey.generate())], calls=calls)
         self.assertEqual(calls[:2], ["verify", "apply"])
+
+    def test_a_first_claim_that_fails_apply_rejects_the_block(self) -> None:
+        """A gate-valid claim can still fail apply; that must not raise."""
+        result, _ = self._run(
+            [_signed(Ed25519PrivateKey.generate())],
+            apply_raises=ValueError("new sender claim failed"),
+        )
+        self.assertIsNotNone(result)
+        ok, reason = result
+        self.assertFalse(ok)
+        self.assertTrue(reason.startswith("failed applying transaction tx="))
 
 
 class TestGenesisVerify(unittest.TestCase):

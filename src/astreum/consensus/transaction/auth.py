@@ -10,8 +10,11 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
+from astreum.consensus.constants import STORAGE_ADDRESS
+from astreum.consensus.transaction.code import TransactionCode
 from astreum.consensus.verification.ed25519 import ED25519_AUTH_HASH
 from astreum.expression import Expr, NIL, ZERO32, bytes_, get_expr_builtin_tag, link
+from astreum.expression.helpers import is_nil
 from astreum.expression.refs import ref_expr, stored_ref_target
 from astreum.machine import tokenize
 from astreum.machine.environment import Env
@@ -94,6 +97,131 @@ def validator_account_address(public_key: bytes) -> bytes:
         The hash of the key's credential with the shipped verifier.
     """
     return auth_program_address(ED25519_AUTH_HASH, public_key)
+
+
+def credential_sender(auth_ref: Expr, auth_key: bytes) -> Expr:
+    """Return the wire sender cell for a first transaction.
+
+    Args:
+        auth_ref: The ``(auth_algo_block auth_algo ref)`` expression.
+        auth_key: The key material.
+
+    Returns:
+        ``link(auth_ref, link(bytes_(auth_key), NIL))``.
+    """
+    return link(auth_ref, link(bytes_(auth_key), NIL))
+
+
+def parse_credential_sender(
+    cell: Expr,
+    max_auth_key_bytes: Optional[int] = None,
+) -> Optional[tuple[bytes, bytes, bytes]]:
+    """Read a credential sender cell back to its credential.
+
+    Args:
+        cell: The candidate wire sender cell.
+        max_auth_key_bytes: Reject a key longer than this when not None.
+
+    Returns:
+        ``(auth_algo, auth_algo_block, auth_key)``, or None when the cell
+        holds no valid credential.
+    """
+    if cell is None or get_expr_builtin_tag(cell) != "link":
+        return None
+    tail = cell.tail
+    if tail is None or get_expr_builtin_tag(tail) != "link":
+        return None
+    if is_nil(tail):
+        return None
+    key_leaf = tail.head
+    if key_leaf is None or get_expr_builtin_tag(key_leaf) != "bytes":
+        return None
+    if not _is_empty_tail(tail.tail):
+        return None
+    if cell.head is None:
+        return None
+    target = stored_ref_target(cell.head)
+    if target is None:
+        return None
+    auth_algo_block, auth_algo = target
+    if len(auth_algo) != 32 or auth_algo == ZERO32:
+        return None
+    auth_key = key_leaf.value
+    if not auth_key:
+        return None
+    if max_auth_key_bytes is not None and len(auth_key) > max_auth_key_bytes:
+        return None
+    return auth_algo, auth_algo_block, auth_key
+
+
+def _is_empty_tail(cell: Optional[Expr]) -> bool:
+    """Return True when *cell* is the empty list in any codebase form.
+
+    An in-memory cell uses ``None``, the ``NIL`` singleton, or a link with no
+    head and an empty tail hash. A link decoded from the wire names the empty
+    list by hash only.
+
+    Args:
+        cell: The candidate list tail.
+
+    Returns:
+        True when the cell holds no items.
+    """
+    if cell is None or is_nil(cell):
+        return True
+    return (
+        get_expr_builtin_tag(cell) == "link"
+        and cell.head is None
+        and cell.tail is None
+        and cell.head_hash in (None, ZERO32)
+        and cell.tail_hash in (None, ZERO32)
+    )
+
+
+def _sender_tail_is_empty(cell: Expr) -> bool:
+    """Return True when the last cell of *cell* is the empty list.
+
+    A tail that was not fetched yet names the empty list by the ``ZERO32``
+    hash, so it counts as empty without a read.
+
+    Args:
+        cell: The wire sender cell.
+
+    Returns:
+        True when the cell's tail holds no items.
+    """
+    if cell.tail is not None:
+        return _is_empty_tail(cell.tail)
+    return cell.tail_hash in (None, ZERO32)
+
+
+def sender_id_from_cell(cell: Optional[Expr]) -> Optional[bytes]:
+    """Return the account id named by a wire sender cell.
+
+    The wire sender is a union. An id pointer is ``Link(head_hash=id)`` with
+    an empty tail. A credential is ``Link(auth_ref, Link(Bytes(key), NIL))``
+    and has a non-empty tail. The cell shape decides, not the load state: an
+    id pointer whose head was resolved in place is the same expression with
+    the same hash, so its head's hash is the id.
+
+    Args:
+        cell: The candidate wire sender cell.
+
+    Returns:
+        The 32-byte account id, or None when the cell is not an id pointer.
+    """
+    if cell is None or get_expr_builtin_tag(cell) != "link":
+        return None
+    if not _sender_tail_is_empty(cell):
+        return None
+    digest = cell.head_hash
+    if digest is not None and digest != ZERO32 and len(digest) == 32:
+        return digest
+    if cell.head is not None:
+        digest = cell.head.hash()
+        if digest != ZERO32 and len(digest) == 32:
+            return digest
+    return None
 
 
 def load_verifier(
@@ -188,6 +316,21 @@ def run_verifier(
     return machine.run(run, env)
 
 
+def _is_claim(transaction: Any) -> bool:
+    """Return True when the transaction is a storage claim.
+
+    Args:
+        transaction: The transaction to test.
+
+    Returns:
+        True when the code is a storage payment to the storage account.
+    """
+    return (
+        transaction.code == TransactionCode.STORAGE_PAYMENT
+        and transaction.recipient == STORAGE_ADDRESS
+    )
+
+
 def verify_transaction(node: Any, block: Any, transaction: Any) -> tuple:
     """Run the auth gate for one transaction.
 
@@ -205,16 +348,38 @@ def verify_transaction(node: Any, block: Any, transaction: Any) -> tuple:
     """
     account = block.accounts.get_account(transaction.sender, node)
     if account is None:
+        if not _is_claim(transaction):
+            return False, 0
+        auth_algo = transaction.auth_algo
+        auth_key = transaction.auth_key
+        if auth_algo is None or auth_key is None:
+            return False, 0
+        if len(auth_algo) != 32 or auth_algo == ZERO32:
+            return False, 0
+        if auth_program_address(auth_algo, auth_key) != transaction.sender:
+            return False, 0
+        if transaction.cost_limit < 0:
+            return False, 0
+        auth_algo_block = transaction.auth_algo_block
+    else:
+        auth_algo = account.auth_algo
+        auth_key = account.auth_key
+        auth_algo_block = account.auth_algo_block
+        if auth_algo == ZERO32 or len(auth_algo) != 32:
+            return False, 0
+        if auth_program_address(auth_algo, auth_key) != transaction.sender:
+            return False, 0
+        if transaction.cost_limit < 0:
+            return False, 0
+        if (
+            not _is_claim(transaction)
+            and account.balance
+            < transaction.base_fee + transaction.amount + transaction.cost_limit
+        ):
+            return False, 0
+    if auth_algo_block is None:
         return False, 0
-    if account.auth_algo == ZERO32 or len(account.auth_algo) != 32:
-        return False, 0
-    if auth_program_address(account.auth_algo, account.auth_key) != transaction.sender:
-        return False, 0
-    if transaction.cost_limit < 0:
-        return False, 0
-    if account.balance < transaction.base_fee + transaction.amount + transaction.cost_limit:
-        return False, 0
-    verifier = load_verifier(node, block, account.auth_algo, account.auth_algo_block)
+    verifier = load_verifier(node, block, auth_algo, auth_algo_block)
     if verifier is None:
         return False, 0
     machine = Machine(
@@ -230,7 +395,7 @@ def verify_transaction(node: Any, block: Any, transaction: Any) -> tuple:
             verifier,
             transaction.signing_hash(),
             transaction.signature or b"",
-            account.auth_key,
+            auth_key,
         )
     except Exception:
         return False, machine.meter.eval

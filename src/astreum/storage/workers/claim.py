@@ -3,7 +3,7 @@ from __future__ import annotations
 import sys
 import time
 from fractions import Fraction
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Callable, Optional
 
 from blake3 import blake3
 
@@ -29,7 +29,10 @@ from astreum.consensus.transaction.apply import _claim_bond_terms
 from astreum.consensus.transaction import create_transaction
 from astreum.consensus.transaction.code import TransactionCode
 from astreum.consensus.transaction.storage.model import StorageRecord, storage_record_from_storage
-from astreum.consensus.transaction.auth import validator_account_address
+from astreum.consensus.transaction.auth import (
+    credential_sender,
+    validator_account_address,
+)
 from astreum.consensus.transaction.storage.initial import _single_cell
 from astreum.consensus.transaction.storage.difficulty import fair_interval, shared_prefix_bits
 from astreum.consensus.transaction.storage.payment import (
@@ -1005,6 +1008,7 @@ def _build_multi_claim_tx(
     counter: int,
     base_fee: int,
     prepay_blocks: int = 0,
+    sender_node: Optional[Expr] = None,
 ) -> object:
     """Build a signed STORAGE_PAYMENT transaction with the given claims.
 
@@ -1017,6 +1021,8 @@ def _build_multi_claim_tx(
         prepay_blocks: The service paid ahead, in blocks. The worker sends
             the measured target runway, clamped to keep the prepayment under
             the claim's storage fee.
+        sender_node: The inline credential for a sender account that does
+            not exist yet, or None when the account exists.
 
     Returns:
         The signed transaction object.
@@ -1032,9 +1038,11 @@ def _build_multi_claim_tx(
         recipient=b"\x00" * 32,
         code=TransactionCode.STORAGE_PAYMENT,
         amount=0,
+        cost_limit=node.config.max_auth_cost,
         base_fee=base_fee,
         data=link(int_(prepay_blocks), link(claims_expr, NIL)),
         secret_key=secret_key,
+        sender_node=sender_node,
     )
 
 
@@ -1073,6 +1081,11 @@ def _send_batch(
     runway. The mode is one batch decision because a transaction has one
     bond.
 
+    A first claim from a key with no account must carry the inline
+    credential, because the chain has no account to hold the verifier. The
+    account read at the send height decides: a missing account sends the
+    credential, an existing one sends only the sender address.
+
     Args:
         node: A Node instance for sending transactions.
         head: The latest block when the pass began, used for the payout.
@@ -1089,6 +1102,16 @@ def _send_batch(
     tx_bytes = 0
     try:
         sent = node.latest_block or head
+        own = sent.accounts.get_account(
+            validator_account_address(node.storage_public_key_bytes), node
+        )
+        sender_node = (
+            None
+            if own is not None
+            else credential_sender(
+                node.config.storage_key_algo, node.storage_public_key_bytes
+            )
+        )
         _prune_counters(node, sent)
         if counter is None:
             counter = _reserve_counter(node, sent.height)
@@ -1102,6 +1125,7 @@ def _send_batch(
             counter,
             node.storage_claim_bid,
             prepay_blocks=0,
+            sender_node=sender_node,
         )
         tx_bytes = _tree_bytes(tx.expr())
         cash_share = storage_fee(tx_bytes) + storage_fee(_RECEIPT_OVERHEAD_BYTES)
@@ -1119,6 +1143,7 @@ def _send_batch(
                 counter,
                 node.storage_claim_bid,
                 prepay_blocks=_prepay_blocks(node, sent, cash_share),
+                sender_node=sender_node,
             )
             tx_bytes = _tree_bytes(tx.expr())
         else:

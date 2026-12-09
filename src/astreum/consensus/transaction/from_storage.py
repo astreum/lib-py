@@ -2,8 +2,13 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from astreum.expression import Expr, get_expr_tag, get_expr_builtin_tag, get_expr_value, resolve_inner_exprs, resolve_list_exprs
+from astreum.expression import Expr, ZERO32, get_expr_tag, get_expr_builtin_tag, get_expr_value, resolve_inner_exprs, resolve_list_exprs
 from astreum.storage.exprs import get_expr_list
+from astreum.consensus.transaction.auth import (
+    auth_program_address,
+    parse_credential_sender,
+    sender_id_from_cell,
+)
 from astreum.consensus.transaction.code import TransactionCode
 
 if TYPE_CHECKING:
@@ -86,8 +91,31 @@ def get_transaction_from_storage(
         raise ValueError("expected Int for counter")
     if not get_expr_builtin_tag(recipient_node) == "bytes":
         raise ValueError("expected Bytes for recipient")
-    if not get_expr_builtin_tag(sender_node) == "bytes":
-        raise ValueError("expected Bytes for sender")
+
+    auth_algo = None
+    auth_algo_block = None
+    auth_key = None
+    wire_sender = None
+    sender_id = sender_id_from_cell(sender_node)
+    if sender_id is not None:
+        # Id form: only the account id is carried. Its head names the
+        # canonical credential expr by content hash; that expr is not in
+        # the transaction tree.
+        sender = sender_id
+    else:
+        # Credential form: the transaction carries the verifier ref and the
+        # key, and the account id is derived from them.
+        _, missed = resolve_inner_exprs(
+            node, sender_node, contact=contact, **scope
+        )
+        if missed:
+            raise ValueError("invalid sender credential")
+        credential = parse_credential_sender(sender_node)
+        if credential is None:
+            raise ValueError("invalid sender credential")
+        auth_algo, auth_algo_block, auth_key = credential
+        sender = auth_program_address(auth_algo, auth_key)
+        wire_sender = sender_node
 
     # The handlers read the data whole: a transaction fetched cell by cell has
     # children by hash, which are in the transaction's block. What cannot be
@@ -103,7 +131,11 @@ def get_transaction_from_storage(
         base_fee=get_expr_value(base_fee_node, node, contact, block_hash),
         data=data_node,
         recipient=recipient_node.value,
-        sender=sender_node.value,
+        sender=sender,
+        sender_node=wire_sender,
+        auth_algo=auth_algo,
+        auth_algo_block=auth_algo_block,
+        auth_key=auth_key,
         signature=signature_bytes,
         body_hash=body.hash(),
         expr_id=transaction_id,
@@ -111,3 +143,58 @@ def get_transaction_from_storage(
     )
     tx._expr = header
     return tx
+
+
+def get_block_transaction_senders(
+    node: Any, block: Any, *, contact=None
+) -> set[bytes]:
+    """Return the senders of the transactions whose cells *block* carries.
+
+    The block storage-record walk treats a sender id as an opaque pointer, so
+    the builder, the verifier and the record replay each need the same set.
+    They derive it here from the same block: the in-memory transaction list
+    when it is populated, else the hashes named by ``transactions_hash``.
+
+    Args:
+        node: The node to read storage through.
+        block: The block whose expression is walked.
+        contact: Optional relay endpoint for the fetches. Defaults to the
+            block's own contact.
+
+    Returns:
+        The set of sender ids. Empty when the block has no transactions.
+    """
+    transactions = getattr(block, "transactions", None)
+    if transactions:
+        return {transaction.sender for transaction in transactions}
+
+    transactions_hash = getattr(block, "transactions_hash", None)
+    if not transactions_hash or transactions_hash == ZERO32:
+        return set()
+
+    if contact is None:
+        contact = getattr(block, "contact", None)
+    block_hash = getattr(block, "expr_id", None)
+    if block_hash == ZERO32:
+        block_hash = None
+
+    root = get_expr_list(
+        node, transactions_hash, contact=contact, block_hash=block_hash
+    )
+    if root is None:
+        return set()
+
+    senders: set[bytes] = set()
+    current = root
+    while current is not None and get_expr_builtin_tag(current) == "link":
+        transaction_id = current.head_hash
+        if transaction_id is None and current.head is not None:
+            transaction_id = current.head.hash()
+        if transaction_id is None or transaction_id == ZERO32:
+            break
+        transaction = get_transaction_from_storage(
+            node, transaction_id, contact=contact, block_hash=block_hash
+        )
+        senders.add(transaction.sender)
+        current = current.tail
+    return senders

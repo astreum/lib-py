@@ -225,6 +225,7 @@ def generate_initial_storage_record(
     expr: Expr,
     follow_refs: bool = False,
     collected: dict[bytes, Expr] | None = None,
+    exclude: Iterable[bytes] = (),
 ) -> Tuple[StorageRecord, List[bytes], List[bytes], int] | None:
     """
     Walk expr tree, slot new sub-exprs not yet registered in storage account data.
@@ -249,6 +250,9 @@ def generate_initial_storage_record(
 
     ``collected``, if given, receives every slotted expr by hash, as a single
     cell (children replaced by their hashes), so the caller can store them.
+
+    Hashes in ``exclude`` are opaque references: the cell that names them is
+    slotted, but the hash is neither looked up nor followed.
     """
     storage_account = block.accounts.get_account(STORAGE_ADDRESS, node)
     storage_data = storage_account.data
@@ -272,7 +276,8 @@ def generate_initial_storage_record(
         lookup.nodes = dict(storage_data.nodes)
 
     slot_hashes, found_exprs, total_new_size = walk_record_slots(
-        node, expr, lookup, contact=contact, follow_refs=follow_refs, collected=collected
+        node, expr, lookup, contact=contact, follow_refs=follow_refs, collected=collected,
+        exclude=exclude,
     )
 
     storage_fee = calculate_storage_fee(block, total_new_size)
@@ -302,6 +307,7 @@ def walk_record_slots(
     follow_refs: bool = False,
     collected: dict[bytes, Expr] | None = None,
     on_cell: Any = None,
+    exclude: Iterable[bytes] = (),
 ) -> Tuple[List[bytes], List[bytes], int]:
     """The walk a block record is built from: ``(slot_hashes, found, size)``.
 
@@ -311,6 +317,9 @@ def walk_record_slots(
     record's key and is not slotted. Cells that are not loaded are fetched
     scoped to *expr*'s hash (the block), from *contact* if given.
 
+    A child hash in *exclude* is opaque: it is neither looked up nor fetched.
+    The cell that names it is still slotted; only the reference is skipped.
+
     ``collected`` receives each slotted cell by hash and the callback runs as the walk
     reaches each cell, so a caller can store cells while it walks.
     Raises ``UnresolvedRecordExpr`` if a cell cannot be fetched.
@@ -318,6 +327,7 @@ def walk_record_slots(
     root_hash = expr.hash()
     scope = {"block_hash": root_hash} if follow_refs else {}
     cell_block = root_hash if follow_refs else None
+    excluded = set(exclude)
     slot_hashes: list[bytes] = []
     slotted: set[bytes] = set()
     found_exprs: list[bytes] = []
@@ -328,6 +338,8 @@ def walk_record_slots(
     stack = list(reversed(_cell_children(expr, node, contact, follow_refs, cell_block)))
     while stack:
         sub_expr, h = stack.pop()
+        if h in excluded:
+            continue
         if h in slotted or get_from_radix_tree(lookup, node, h) is not None:
             if h not in slotted:
                 found_exprs.append(h)
@@ -402,7 +414,9 @@ def handle_storage_initial_contract(
             tx_exprs, missed = resolve_inner_exprs(
                 node, transaction.expr(), contact=block.contact, block_hash=block_scope(block)
             )
-            if missed:
+            # The sender id is an opaque pointer; its head, the credential,
+            # is not part of the transaction tree. Only other misses fail.
+            if [expr_hash for expr_hash in missed if expr_hash != transaction.sender]:
                 return None
             data_head = transaction.data.head
             if data_head is None or get_expr_builtin_tag(data_head) != "link":

@@ -196,8 +196,9 @@ def _apply_tx_effects(
     caller to charge to the parent meter. No consensus recording.
 
     A top-level storage claim from a sender with no account starts from an
-    empty account, which pays for its own cell. If that claim fails, the
-    block is restored and ValueError is raised, so no account is created.
+    empty account, or from the credential the transaction carries when it has
+    one. Either account pays for its own cell. If that claim fails, the block
+    is restored and ValueError is raised, so no account is created.
 
     Returns (receipt_status, execution_fee, storage_fee, collected_logs).
     """
@@ -222,7 +223,14 @@ def _apply_tx_effects(
             or transaction.recipient != STORAGE_ADDRESS
         ):
             raise ValueError("sender account not found")
-        sender_account = create_account()
+        if transaction.auth_algo is None:
+            sender_account = create_account()
+        else:
+            sender_account = create_account(
+                auth_algo=transaction.auth_algo,
+                auth_algo_block=transaction.auth_algo_block,
+                auth_key=transaction.auth_key,
+            )
         sender_is_new = True
     storage_account = block.accounts.get_account(address=STORAGE_ADDRESS, node=node)
 
@@ -716,7 +724,12 @@ def _apply_tx_effects(
     # Transaction expr — top-level only. Nothing is registered for it: the
     # block record covers it, and the sender pays for its cells.
     if not nested:
-        transaction_storage_fee = storage_walk_fee(node, block, transaction.expr())
+        transaction_storage_fee = storage_walk_fee(
+            node,
+            block,
+            transaction.expr(),
+            exclude=(transaction.sender,),
+        )
         if transaction_storage_fee is None:
             receipt_status = STATUS_FAILED
         else:

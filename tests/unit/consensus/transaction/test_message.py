@@ -41,17 +41,16 @@ class TestTransactionMessage(unittest.TestCase):
         )
 
     def _roundtrip(self, tx):
-        tx_exprs, missed = resolve_inner_exprs(self.node, tx.expr())
-        self.assertEqual(missed, [])
-        payload = encode_transaction_message(tx_exprs)
+        # Encode from the in-memory tree. A hash-only pointer such as the
+        # account id stays a pointer; resolving it would inline the credential
+        # and change the sender cell's shape.
+        payload = encode_transaction_message([tx.expr()])
         decoded = decode_transaction_message(payload)
         self.assertIsNotNone(decoded)
         return decoded, payload
 
     def _payload(self, tx) -> bytes:
-        tx_exprs, missed = resolve_inner_exprs(self.node, tx.expr())
-        self.assertEqual(missed, [])
-        return encode_transaction_message(tx_exprs)
+        return encode_transaction_message([tx.expr()])
 
     def test_encode_skips_builtin_type_symbols(self) -> None:
         tx = _make_tx(
@@ -74,7 +73,7 @@ class TestTransactionMessage(unittest.TestCase):
             secret_key=self.sender_key,
         )
         tx_exprs, missed = resolve_inner_exprs(self.node, tx.expr())
-        self.assertEqual(missed, [])
+        self.assertEqual(missed, [tx.sender])
         root = tx_exprs[0]
         self.assertEqual(
             encode_transaction_message([root]),
@@ -190,6 +189,103 @@ class TestTransactionMessage(unittest.TestCase):
             self.block.accounts.get_account(recipient, self.node).balance,
             100_000,
         )
+
+
+class TestCredentialSenderMessage(unittest.TestCase):
+    def test_a_credential_sender_roundtrips_over_the_message(self):
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+            Ed25519PrivateKey,
+        )
+        from cryptography.hazmat.primitives.serialization import (
+            Encoding,
+            PublicFormat,
+        )
+        from astreum.consensus.transaction.auth import (
+            credential_sender,
+            validator_account_address,
+        )
+        from astreum.consensus.verification.ed25519 import ED25519_AUTH_HASH
+        from astreum.expression import NIL, ZERO32, resolve_inner_exprs
+        from astreum.expression.refs import ref_expr
+
+        node = _FakeNode()
+        key = Ed25519PrivateKey.generate()
+        pk = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        address = validator_account_address(pk)
+        tx = Transaction(
+            chain_id=0,
+            amount=0,
+            code=TransactionCode.STORAGE_PAYMENT,
+            counter=0,
+            cost_limit=0,
+            base_fee=1,
+            data=NIL,
+            recipient=ZERO32,
+            sender=address,
+            sender_node=credential_sender(ref_expr(ZERO32, ED25519_AUTH_HASH), pk),
+        )
+        tx.sign(key)
+
+        exprs, missed = resolve_inner_exprs(node, tx.expr())
+        self.assertEqual(missed, [])
+        payload = encode_transaction_message(exprs)
+        loaded = decode_transaction_message(payload)
+
+        self.assertIsNotNone(loaded)
+        self.assertEqual(loaded.sender, address)
+        self.assertEqual(loaded.auth_algo, ED25519_AUTH_HASH)
+        self.assertEqual(loaded.auth_key, pk)
+        self.assertEqual(loaded.signing_hash(), tx.body_hash)
+
+    def test_a_resolved_credential_still_decodes_to_the_id_pointer(self):
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+            Ed25519PrivateKey,
+        )
+        from cryptography.hazmat.primitives.serialization import (
+            Encoding,
+            PublicFormat,
+        )
+        from astreum.communication.storage_response.storage_found import (
+            decode_found_page,
+            encode_found_pages,
+        )
+        from astreum.consensus.transaction.auth import (
+            credential_expr,
+            validator_account_address,
+        )
+        from astreum.consensus.verification.ed25519 import ED25519_AUTH_HASH
+        from astreum.expression import NIL, ZERO32
+
+        key = Ed25519PrivateKey.generate()
+        pk = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        address = validator_account_address(pk)
+        tx = Transaction(
+            chain_id=0,
+            amount=0,
+            code=TransactionCode.STORAGE_PAYMENT,
+            counter=0,
+            cost_limit=0,
+            base_fee=1,
+            data=NIL,
+            recipient=ZERO32,
+            sender=address,
+        )
+        tx.sign(key)
+        credential = credential_expr(ED25519_AUTH_HASH, pk)
+        self.assertEqual(credential.hash(), address)
+
+        # The message also carries the credential expression. The id pointer
+        # must still decode as an opaque pointer.
+        _, _, tx_exprs = decode_found_page(
+            encode_transaction_message([tx.expr()])
+        )
+        payload = encode_found_pages(tx_exprs + [credential])[0]
+        loaded = decode_transaction_message(payload)
+
+        self.assertIsNotNone(loaded)
+        self.assertEqual(loaded.sender, address)
+        self.assertIsNone(loaded.sender_node)
+        self.assertEqual(loaded.signing_hash(), tx.body_hash)
 
 
 if __name__ == "__main__":

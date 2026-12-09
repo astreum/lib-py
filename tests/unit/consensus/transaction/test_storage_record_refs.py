@@ -18,14 +18,27 @@ HELPERS_DIR = Path(__file__).resolve().parent.parent / "validation"
 if str(HELPERS_DIR) not in sys.path:
     sys.path.insert(0, str(HELPERS_DIR))
 
-from _helpers import _FakeNode, make_block, make_previous_block, seed_storage_account
+from _helpers import (
+    _FakeNode,
+    make_block,
+    make_previous_block,
+    seed_sender_account,
+    seed_storage_account,
+    seed_expr_list,
+    store_tx,
+)
 
 from astreum.consensus.constants import STORAGE_ADDRESS
+from astreum.consensus.block.encoding.expr import get_block_expr
+from astreum.consensus.transaction import create_transaction
+from astreum.consensus.transaction.code import TransactionCode
+from astreum.consensus.transaction.from_storage import get_block_transaction_senders
 from astreum.consensus.transaction.storage.model import storage_record_to_expr
 from astreum.consensus.transaction.storage.initial import (
     UnresolvedRecordExpr,
     _flat_size,
     generate_initial_storage_record,
+    walk_record_slots,
 )
 from astreum.expression import Expr, NIL, ZERO32, bytes_, int_, link
 from astreum.expression.expr import TAG_BYTE_ENCODINGS, get_expr_head_hash, get_expr_tail_hash
@@ -259,6 +272,81 @@ class TestFollowRefs(unittest.TestCase):
         number.tail = int_(0).tail
         number.tail_hash = None
         self.assertEqual(_flat_size(number, self.node, None), 2)
+
+    def test_an_excluded_reference_stays_opaque(self):
+        target_id = b"\x55" * 32  # no stored expr has this hash
+        pointer = Expr("link", head_hash=target_id, tail=NIL)
+        root = link(pointer, NIL)
+        store_flat(self.node, root)
+        _, slots, _, _ = generate_initial_storage_record(
+            self.node,
+            self.block,
+            root,
+            follow_refs=True,
+            exclude=(target_id,),
+        )
+        # The pointer cell itself is still a slot; only its head is skipped.
+        self.assertIn(pointer.hash(), slots)
+        self.assertNotIn(target_id, slots)
+
+    def test_the_block_record_skips_an_id_pointer_sender(self):
+        """A block with an id-pointer sender builds and replays its record."""
+        sender_pk, sender_key = seed_sender_account(self.block, balance=1_000_000)
+        tx = create_transaction(
+            chain_id=1,
+            counter=0,
+            sender=sender_pk,
+            recipient=b"\x99" * 32,
+            amount=1,
+            code=TransactionCode.TRANSFER,
+            secret_key=sender_key,
+        )
+        store_tx(self.node, tx)
+
+        tx_block = make_block(self.node, self.prev_block, height=2)
+        tx_block.transactions = []
+        tx_block.transactions_hash = seed_expr_list(self.node, [tx.expr()])
+        # A real node holds the head the block extends; the walk follows it.
+        previous_expr = get_block_expr(self.prev_block)
+        self.node.hot_storage[previous_expr.hash()] = previous_expr
+
+        next_block = make_block(self.node, tx_block, height=3)
+        seed_storage_account(next_block)
+
+        # No credential expression is stored: the sender id cannot be fetched.
+        senders = get_block_transaction_senders(self.node, tx_block)
+        self.assertEqual(senders, {sender_pk})
+        with self.assertRaises(UnresolvedRecordExpr) as caught:
+            generate_initial_storage_record(
+                self.node, next_block, get_block_expr(tx_block), follow_refs=True
+            )
+        self.assertEqual(caught.exception.expr_id, sender_pk)
+
+        record, slots, _, _ = generate_initial_storage_record(
+            self.node,
+            next_block,
+            get_block_expr(tx_block),
+            follow_refs=True,
+            exclude=senders,
+        )
+        self.assertNotIn(sender_pk, slots)
+        self.assertIn(tx.expr().hash(), slots)
+        self.assertIn(Expr("link", head_hash=sender_pk).hash(), slots)
+        self.assertEqual(record.new_count, len(slots))
+
+        # The replay derives the same set and walks the same slots.
+        replay_node = _FakeNode()
+        replay_node.hot_storage = dict(self.node.hot_storage)
+        replay_block = make_block(replay_node, self.prev_block, height=3)
+        replay_storage = seed_storage_account(replay_block)
+        replay_slots, _, _ = walk_record_slots(
+            replay_node,
+            get_block_expr(tx_block),
+            replay_storage.data,
+            follow_refs=True,
+            exclude=get_block_transaction_senders(replay_node, tx_block),
+        )
+        self.assertEqual(replay_slots, slots)
 
     def test_a_long_chain_does_not_hit_the_recursion_limit(self):
         # Built from hashes only: a chain this long cannot be built loaded.

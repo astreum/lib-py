@@ -69,7 +69,7 @@ class TestSigningHash(unittest.TestCase):
         node = _FakeNode()
         tx = _signed(Ed25519PrivateKey.generate())
         exprs, missed = resolve_inner_exprs(node, tx.expr())
-        self.assertEqual(missed, [])
+        self.assertEqual(missed, [tx.sender])
         for expr in exprs:
             put_expr_in_hot_storage(node, expr)
         loaded = get_transaction_from_storage(node, tx.expr().hash())
@@ -121,6 +121,189 @@ class TestWorkerQueue(unittest.TestCase):
         self.assertIs(
             _next_signed_transaction(self._node_with(unverified)), unverified
         )
+
+
+class TestCredentialSenderWire(unittest.TestCase):
+    def test_a_credential_sender_round_trips(self):
+        from astreum.consensus.transaction.auth import (
+            credential_sender,
+            validator_account_address,
+        )
+        from astreum.consensus.transaction.from_storage import (
+            get_transaction_from_storage,
+        )
+        from astreum.consensus.verification.ed25519 import ED25519_AUTH_HASH
+        from astreum.expression import NIL, ZERO32, resolve_inner_exprs
+        from astreum.expression.refs import ref_expr
+        from astreum.storage.exprs import put_expr_in_hot_storage
+        from astreum.consensus.transaction.model import Transaction
+        from tests.unit.consensus.transaction.test_apply import _FakeNode
+
+        key = Ed25519PrivateKey.generate()
+        pk = _public(key)
+        address = validator_account_address(pk)
+        tx = Transaction(
+            chain_id=0,
+            amount=0,
+            code=TransactionCode.STORAGE_PAYMENT,
+            counter=0,
+            cost_limit=60_000_000,
+            base_fee=1,
+            data=NIL,
+            recipient=ZERO32,
+            sender=address,
+            sender_node=credential_sender(ref_expr(ZERO32, ED25519_AUTH_HASH), pk),
+        )
+        tx.sign(key)
+
+        node = _FakeNode()
+        exprs, missed = resolve_inner_exprs(node, tx.expr())
+        self.assertEqual(missed, [])
+        for expr in exprs:
+            put_expr_in_hot_storage(node, expr)
+        loaded = get_transaction_from_storage(node, tx.expr().hash())
+
+        self.assertEqual(loaded.sender, address)
+        self.assertEqual(loaded.auth_algo, ED25519_AUTH_HASH)
+        self.assertEqual(loaded.auth_algo_block, ZERO32)
+        self.assertEqual(loaded.auth_key, pk)
+        self.assertEqual(loaded.signing_hash(), tx.body_hash)
+        self.assertEqual(loaded.expr().hash(), tx.expr().hash())
+
+    def test_an_id_sender_round_trips_as_a_hash_pointer(self):
+        from astreum.consensus.transaction.from_storage import (
+            get_transaction_from_storage,
+        )
+        from astreum.expression import (
+            NIL,
+            ZERO32,
+            get_expr_builtin_tag,
+            resolve_inner_exprs,
+        )
+        from astreum.storage.exprs import put_expr_in_hot_storage
+        from astreum.consensus.transaction.model import Transaction
+        from tests.unit.consensus.transaction.test_apply import _FakeNode
+
+        key = Ed25519PrivateKey.generate()
+        sender = b"\x11" * 32
+        tx = Transaction(
+            chain_id=0,
+            amount=0,
+            code=TransactionCode.TRANSFER,
+            counter=0,
+            cost_limit=0,
+            base_fee=1,
+            data=NIL,
+            recipient=ZERO32,
+            sender=sender,
+        )
+        tx.sign(key)
+
+        sender_cell = None
+        cell = tx._body()
+        while cell is not None and cell.base == "link" and cell.head is not None:
+            sender_cell = cell.head
+            cell = cell.tail
+        self.assertEqual(get_expr_builtin_tag(sender_cell), "link")
+        self.assertIsNone(sender_cell.head)
+        self.assertEqual(sender_cell.head_hash, sender)
+
+        node = _FakeNode()
+        exprs, _missed = resolve_inner_exprs(node, tx.expr())
+        for expr in exprs:
+            put_expr_in_hot_storage(node, expr)
+        loaded = get_transaction_from_storage(node, tx.expr().hash())
+
+        self.assertEqual(loaded.sender, sender)
+        self.assertIsNone(loaded.sender_node)
+        self.assertEqual(loaded.signing_hash(), tx.body_hash)
+
+    def test_an_id_sender_resolved_in_place_still_decodes_as_an_id(self):
+        """The decoder classifies by shape, not by whether the head is cached."""
+        from astreum.consensus.transaction.auth import credential_expr
+        from astreum.consensus.transaction.from_storage import (
+            get_transaction_from_storage,
+        )
+        from astreum.consensus.verification.ed25519 import ED25519_AUTH_HASH
+        from astreum.expression import (
+            NIL,
+            ZERO32,
+            get_expr_builtin_tag,
+            resolve_inner_exprs,
+        )
+        from astreum.storage.exprs import put_expr_in_hot_storage
+        from astreum.consensus.transaction.model import Transaction
+        from tests.unit.consensus.transaction.test_apply import _FakeNode
+
+        key = Ed25519PrivateKey.generate()
+        credential = credential_expr(ED25519_AUTH_HASH, _public(key))
+        sender = credential.hash()
+        tx = Transaction(
+            chain_id=0,
+            amount=0,
+            code=TransactionCode.TRANSFER,
+            counter=0,
+            cost_limit=0,
+            base_fee=1,
+            data=NIL,
+            recipient=ZERO32,
+            sender=sender,
+        )
+        tx.sign(key)
+
+        node = _FakeNode()
+        exprs, _missed = resolve_inner_exprs(node, tx.expr())
+        for expr in exprs:
+            put_expr_in_hot_storage(node, expr)
+        # The credential is retrievable, so a node can resolve the id's head.
+        put_expr_in_hot_storage(node, credential)
+
+        cell = tx.expr()
+        sender_cell = None
+        stack = [cell]
+        while stack:
+            candidate = stack.pop()
+            if candidate is None or get_expr_builtin_tag(candidate) != "link":
+                continue
+            if candidate.head is None and candidate.head_hash == sender:
+                sender_cell = candidate
+                break
+            stack.extend((candidate.head, candidate.tail))
+        self.assertIsNotNone(sender_cell)
+        # Resolve the head in place, as the hot-storage cache does.
+        sender_cell.head = credential
+        sender_cell.head_hash = None
+
+        loaded = get_transaction_from_storage(node, tx.expr().hash())
+        self.assertEqual(loaded.sender, sender)
+        self.assertIsNone(loaded.auth_algo)
+
+    def test_the_credential_changes_the_body_hash(self):
+        from astreum.consensus.transaction.auth import credential_sender
+        from astreum.consensus.verification.ed25519 import ED25519_AUTH_HASH
+        from astreum.expression import NIL, ZERO32
+        from astreum.expression.refs import ref_expr
+        from astreum.consensus.transaction.model import Transaction
+
+        key = Ed25519PrivateKey.generate()
+        pk = _public(key)
+        common = dict(
+            chain_id=0,
+            amount=0,
+            code=TransactionCode.STORAGE_PAYMENT,
+            counter=0,
+            cost_limit=0,
+            base_fee=1,
+            data=NIL,
+            recipient=ZERO32,
+            sender=b"\x11" * 32,
+        )
+        plain = Transaction(**common)
+        wire = Transaction(
+            **common,
+            sender_node=credential_sender(ref_expr(ZERO32, ED25519_AUTH_HASH), pk),
+        )
+        self.assertNotEqual(plain.signing_hash(), wire.signing_hash())
 
 
 if __name__ == "__main__":

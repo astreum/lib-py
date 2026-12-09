@@ -153,11 +153,48 @@ def _reconstruct_builtin_composites(root: Expr) -> None:
     _rec(root)
 
 
+def _part(cell: Expr, expr_map: dict[bytes, Expr], side: str) -> Expr | None:
+    """Return the loaded or mapped head or tail of *cell*; None if absent."""
+    part = cell.head if side == "head" else cell.tail
+    if part is not None:
+        return part
+    h = cell.head_hash if side == "head" else cell.tail_hash
+    if h is None or h == ZERO32:
+        return None
+    return expr_map.get(h)
+
+
+def _find_sender_cell(root: Expr, expr_map: dict[bytes, Expr]) -> Expr | None:
+    """Return the sender cell of a raw decoded transaction, None if malformed.
+
+    The body is the head of the inner header, and the sender is the head of the
+    body's last cell. Reading it from hashes avoids linking the tree first.
+    """
+    inner = _part(root, expr_map, "head")
+    if inner is None or inner.base != "link":
+        return None
+    body = _part(inner, expr_map, "head")
+    if body is None or body.base != "link":
+        return None
+    current = body
+    seen: set[int] = set()
+    while current is not None and current.base == "link":
+        if id(current) in seen:
+            return None
+        seen.add(id(current))
+        if _has_empty_tail(current):
+            return _part(current, expr_map, "head")
+        current = _part(current, expr_map, "tail")
+    return None
+
+
 def _link_tree(root: Expr, expr_map: dict[bytes, Expr]) -> None:
     """Back-fill ``head_hash``/``tail_hash`` pointers from the decoded set.
 
     Makes the tree fully linked in-memory so resolution never touches storage.
+    The sender id pointer is the one head that stays opaque.
     """
+    sender_cell = _find_sender_cell(root, expr_map)
     visited = set()
 
     def _link(e: Expr) -> None:
@@ -167,13 +204,19 @@ def _link_tree(root: Expr, expr_map: dict[bytes, Expr]) -> None:
             return
         visited.add(id(e))
 
-        if e.head is None:
-            if e.head_hash is not None:
-                if e.head_hash == ZERO32:
-                    e.head = NIL
-                else:
-                    e.head = expr_map[e.head_hash]
+        if e.head is None and e.head_hash is not None:
+            if e.head_hash == ZERO32:
+                e.head = NIL
                 e.head_hash = None
+            elif e is sender_cell and _has_empty_tail(e):
+                # The account id keeps its head hash even when the message
+                # also carries the credential expression.
+                pass
+            elif e.head_hash in expr_map:
+                e.head = expr_map[e.head_hash]
+                e.head_hash = None
+            else:
+                raise KeyError(e.head_hash)
         if e.tail is None:
             if e.tail_hash is not None:
                 if e.tail_hash == ZERO32:
@@ -188,6 +231,39 @@ def _link_tree(root: Expr, expr_map: dict[bytes, Expr]) -> None:
             _link(e.tail)
 
     _link(root)
+
+
+def _has_empty_tail(cell: Expr) -> bool:
+    """Return True when *cell* names the empty list as its tail."""
+    return (
+        cell.base == "link"
+        and cell.tail is None
+        and cell.tail_hash in (None, ZERO32)
+    )
+
+
+def _assert_only_sender_is_unresolved(root: Expr, sender_node: Expr) -> None:
+    """Reject any unresolved head except the sender id pointer.
+
+    The account id is opaque and stays a hash pointer. Any other unresolved
+    head means the message did not carry a cell the transaction needs.
+    """
+    visited: set[int] = set()
+    stack: List[Expr] = [root]
+    while stack:
+        expr = stack.pop()
+        if expr is None or expr.base != "link" or id(expr) in visited:
+            continue
+        visited.add(id(expr))
+        if (
+            expr is not sender_node
+            and expr.head is None
+            and expr.head_hash is not None
+            and expr.head_hash != ZERO32
+        ):
+            raise ValueError("unresolved transaction cell")
+        stack.append(expr.head)
+        stack.append(expr.tail)
 
 
 def _list_items(head: Expr) -> List[Expr]:
@@ -258,8 +334,33 @@ def _parse_transaction(root: Expr) -> "Transaction":
         raise ValueError("expected Int for counter")
     if get_expr_builtin_tag(recipient_node) != "bytes":
         raise ValueError("expected Bytes for recipient")
-    if get_expr_builtin_tag(sender_node) != "bytes":
-        raise ValueError("expected Bytes for sender")
+
+    from astreum.consensus.transaction.auth import (
+        auth_program_address,
+        parse_credential_sender,
+        sender_id_from_cell,
+    )
+
+    auth_algo = None
+    auth_algo_block = None
+    auth_key = None
+    wire_sender = None
+    _assert_only_sender_is_unresolved(root, sender_node)
+    sender_id = sender_id_from_cell(sender_node)
+    if sender_id is not None:
+        # Id form: only the account id is carried. Its head names the
+        # canonical credential expr by content hash; that expr is not in
+        # the transaction tree.
+        sender = sender_id
+    else:
+        # Credential form: the message carries the verifier ref and the key,
+        # and the account id is derived from them.
+        credential = parse_credential_sender(sender_node)
+        if credential is None:
+            raise ValueError("invalid sender credential")
+        auth_algo, auth_algo_block, auth_key = credential
+        sender = auth_program_address(auth_algo, auth_key)
+        wire_sender = sender_node
 
     tx_hash = root.hash()
     tx = Transaction(
@@ -271,7 +372,11 @@ def _parse_transaction(root: Expr) -> "Transaction":
         base_fee=base_fee_node.value,
         data=data_node,
         recipient=recipient_node.value,
-        sender=sender_node.value,
+        sender=sender,
+        sender_node=wire_sender,
+        auth_algo=auth_algo,
+        auth_algo_block=auth_algo_block,
+        auth_key=auth_key,
         signature=signature_bytes,
         body_hash=body.hash(),
         expr_id=tx_hash,

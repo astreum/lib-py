@@ -4,6 +4,10 @@ from typing import Optional, Union
 
 from astreum.expression import Expr, NIL, bytes_, int_, link
 from astreum.expression.refs import stored_ref_target
+from astreum.consensus.transaction.auth import (
+    auth_program_address,
+    parse_credential_sender,
+)
 from astreum.consensus.transaction.code import TransactionCode
 from astreum.consensus.transaction.model import Transaction
 from astreum.consensus.transaction.treasury.record import BondType
@@ -41,6 +45,7 @@ def create_transaction(
     auth_ref: Optional[Expr] = None,
     auth_key: Optional[bytes] = None,
     data: Expr = NIL,
+    sender_node: Optional[Expr] = None,
 ) -> Transaction:
     _validate_params(
         code=code,
@@ -87,6 +92,18 @@ def create_transaction(
         recipient=recipient,
         sender=sender,
     )
+
+    if sender_node is not None:
+        credential = parse_credential_sender(sender_node)
+        if credential is None:
+            raise ValueError("sender_node is not a credential")
+        auth_algo, auth_algo_block, credential_key = credential
+        if auth_program_address(auth_algo, credential_key) != sender:
+            raise ValueError("sender_node does not match the sender")
+        tx.sender_node = sender_node
+        tx.auth_algo = auth_algo
+        tx.auth_algo_block = auth_algo_block
+        tx.auth_key = credential_key
 
     if secret_key is not None:
         tx.sign(secret_key)

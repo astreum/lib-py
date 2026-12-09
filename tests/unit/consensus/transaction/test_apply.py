@@ -45,6 +45,7 @@ class _FakeNode:
         self.hot_storage_lock = threading.Lock()
         self.hot_storage_timestamps: dict[bytes, float] = {}
         self.hot_storage_size = 0
+        self.is_connected = False
         self.config = NodeConfig(hot_storage_limit=10 * 1024 * 1024)
         self.logger = type(
             "FakeLogger",
@@ -259,6 +260,31 @@ class TestApplyTransaction(unittest.TestCase):
         self.assertEqual(
             sender.balance,
             1_000_000 - amount - receipt.total_fee,
+        )
+
+    def test_an_id_form_transaction_applies_without_the_credential(self):
+        """The account id is opaque: apply must not follow its head."""
+        sender = b"\x11" * 32
+        self.block.accounts.set_account(sender, create_account(balance=1_000_000))
+        recipient = os.urandom(32)
+        tx = _make_tx(
+            chain_id=1,
+            sender_pk=sender,
+            recipient=recipient,
+            amount=100_000,
+            secret_key=Ed25519PrivateKey.generate(),
+        )
+        self.assertNotIn(sender, self.node.hot_storage)
+        tx_hash = _store_tx(self.node, tx)
+
+        apply_transaction(self.node, self.block, tx_hash)
+
+        receipt = self.block.receipts[-1]
+        self.assertEqual(receipt.status, STATUS_SUCCESS)
+        self.assertIsNotNone(self.block.accounts.get_account(sender, self.node))
+        self.assertEqual(
+            self.block.accounts.get_account(recipient, self.node).balance,
+            100_000,
         )
 
     def test_insufficient_balance_raises(self):
@@ -476,7 +502,9 @@ class TestStorageFees(unittest.TestCase):
 
     def _components(self, block, tx, receipt, recipient_is_new):
         """Fees the receipt's storage_fee is made of, apart from its own."""
-        tx_fee = storage_walk_fee(self.node, block, tx.expr())
+        tx_fee = storage_walk_fee(
+            self.node, block, tx.expr(), exclude=(tx.sender,)
+        )
         bloom = calculate_storage_fee(
             block,
             2 * len(make_search_variants(

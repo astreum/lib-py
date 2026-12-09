@@ -47,7 +47,9 @@ def calculate_transaction_costs(
     Includes its own fee plus its receipt's, both on the size the block record
     counts for them. *transaction* must be held whole (as a client builds it).
     """
-    tx_fee = storage_walk_fee(node, block, transaction.expr())
+    tx_fee = storage_walk_fee(
+        node, block, transaction.expr(), exclude=(transaction.sender,)
+    )
     if tx_fee is None:
         raise ValueError("transaction cannot be sized")
 

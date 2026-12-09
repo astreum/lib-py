@@ -43,7 +43,13 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from astreum.consensus.transaction import apply as apply_module
 from astreum.consensus.transaction import apply_transaction
+from astreum.consensus.transaction.auth import (
+    auth_program_address,
+    credential_sender,
+    verify_transaction,
+)
 from astreum.consensus.transaction.code import TransactionCode
+from astreum.consensus.transaction.from_storage import get_transaction_from_storage
 from astreum.consensus.transaction.model import Transaction
 from astreum.consensus.transaction.storage.model import (
     StorageLane,
@@ -70,8 +76,11 @@ from astreum.storage.radix import (
 )
 from astreum.storage.radix.node import radix_node_hash
 from astreum.expression import Expr, ZERO32, NIL, int_, bytes_, link
+from astreum.expression.refs import ref_expr
+from astreum.machine import parse, tokenize
 from astreum.consensus.block.encoding.expr import get_block_expr
 from astreum.consensus.constants import STORAGE_ADDRESS, TREASURY_ADDRESS
+from astreum.consensus.verification.ed25519 import ED25519_AUTH_HASH
 from astreum.consensus.transaction.treasury.bonds import load_user_bond
 from astreum.consensus.transaction.treasury.record import BondType
 from astreum.consensus.models.receipt import STATUS_FAILED, STATUS_SUCCESS
@@ -111,6 +120,14 @@ def _build_claim_payload(claims, prepay_blocks: int = 0) -> Expr:
     for claim in reversed(claims):
         claims_expr = link(_build_claim_expr(claim), claims_expr)
     return link(int_(prepay_blocks), link(claims_expr, NIL))
+
+
+def _constant_verifier(value: bytes = b"\x01") -> Expr:
+    """A verifier that drops its three inputs and returns *value*."""
+    expr, rest = parse(tokenize(f"(((drop drop drop 0x{value.hex()}) ed25519_auth def))"))
+    if rest:
+        raise ValueError(f"trailing tokens: {rest}")
+    return expr
 
 
 def _wrap_claim_exprs(claim_exprs, prepay_blocks: int = 0) -> Expr:
@@ -1136,6 +1153,107 @@ class TestStoragePayment(unittest.TestCase):
         self.assertEqual(account.counter, 1)
         self.assertTrue(self.block.bloom_tree.new_exprs())
 
+    def test_new_sender_claim_creates_the_account_with_its_credential(self):
+        pk = _new_key()
+        address = auth_program_address(ED25519_AUTH_HASH, pk)
+        _list_id, claim = self._incumbent_claim(address)
+        payload = _build_claim_payload([claim])
+        store_expr_tree(self.node, payload)
+        tx = Transaction(
+            chain_id=1,
+            amount=0,
+            code=TransactionCode.STORAGE_PAYMENT,
+            counter=0,
+            cost_limit=0,
+            data=payload,
+            recipient=STORAGE_ADDRESS,
+            sender=address,
+            sender_node=credential_sender(
+                ref_expr(ZERO32, ED25519_AUTH_HASH), pk
+            ),
+            auth_algo=ED25519_AUTH_HASH,
+            auth_algo_block=ZERO32,
+            auth_key=pk,
+        )
+        tx_hash = store_tx(self.node, tx)
+        apply_transaction(self.node, self.block, tx_hash)
+
+        account = self.block.accounts.get_account(address, self.node)
+        self.assertIsNotNone(account)
+        self.assertEqual(account.auth_algo, ED25519_AUTH_HASH)
+        self.assertEqual(account.auth_key, pk)
+        self.assertEqual(self.block.receipts[-1].status, STATUS_SUCCESS)
+
+    def _first_claim_creates_the_account(self) -> tuple[bytes, bytes, bytes]:
+        """Run a credential-bearing first claim through the gate and apply."""
+        verifier = _constant_verifier()
+        store_expr_tree(self.node, verifier)
+        algo = verifier.hash()
+        key = Ed25519PrivateKey.generate()
+        pk = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        address = auth_program_address(algo, pk)
+        _, claim = self._incumbent_claim(address)
+        payload = _build_claim_payload([claim])
+        store_expr_tree(self.node, payload)
+        tx = Transaction(
+            chain_id=1,
+            amount=0,
+            code=TransactionCode.STORAGE_PAYMENT,
+            counter=0,
+            cost_limit=60_000_000,
+            data=payload,
+            recipient=STORAGE_ADDRESS,
+            sender=address,
+            sender_node=credential_sender(ref_expr(ZERO32, algo), pk),
+        )
+        tx.signature = b"\x01" * 64
+        tx_hash = store_tx(self.node, tx)
+
+        self.assertIsNone(self.block.accounts.get_account(address, self.node))
+        decoded = get_transaction_from_storage(self.node, tx_hash)
+        valid, _ = verify_transaction(self.node, self.block, decoded)
+        self.assertTrue(valid, "the gate rejected a valid first claim")
+        apply_transaction(self.node, self.block, tx_hash)
+        self.assertEqual(self.block.receipts[-1].status, STATUS_SUCCESS)
+        return address, algo, pk
+
+    def test_gate_accepts_a_first_claim_from_a_new_key(self):
+        address, algo, pk = self._first_claim_creates_the_account()
+        account = self.block.accounts.get_account(address, self.node)
+        self.assertIsNotNone(account)
+        self.assertEqual(account.auth_algo, algo)
+        self.assertEqual(account.auth_key, pk)
+        self.assertEqual(account.auth_algo_block, ZERO32)
+
+    def test_gate_accepts_the_next_claim_with_the_stored_credential(self):
+        address, _, _ = self._first_claim_creates_the_account()
+        _, claim = self._incumbent_claim(address)
+        payload = _build_claim_payload([claim])
+        store_expr_tree(self.node, payload)
+        tx = Transaction(
+            chain_id=1,
+            amount=0,
+            code=TransactionCode.STORAGE_PAYMENT,
+            counter=1,
+            cost_limit=60_000_000,
+            data=payload,
+            recipient=STORAGE_ADDRESS,
+            sender=address,
+        )
+        tx.signature = b"\x01" * 64
+        tx_hash = store_tx(self.node, tx)
+
+        decoded = get_transaction_from_storage(self.node, tx_hash)
+        self.assertIsNone(decoded.auth_algo)
+        self.assertEqual(decoded.sender, address)
+        valid, _ = verify_transaction(self.node, self.block, decoded)
+        self.assertTrue(valid, "the gate rejected a claim with the stored credential")
+
+        apply_transaction(self.node, self.block, tx_hash)
+        self.assertEqual(self.block.receipts[-1].status, STATUS_SUCCESS)
+        account = self.block.accounts.get_account(address, self.node)
+        self.assertEqual(account.counter, 2)
+
     def test_new_sender_pays_for_its_cell(self):
         pk = _new_key()
         _, claim = self._incumbent_claim(pk)
@@ -1206,10 +1324,10 @@ class TestStoragePayment(unittest.TestCase):
         # At the fee step the new sender holds the payout: 20000 * 1.
         sender_cell = create_account(balance=20000).to_expr().hash()
 
-        def no_fee_for_sender(node, block, expr):
+        def no_fee_for_sender(node, block, expr, **kwargs):
             if expr.hash() == sender_cell:
                 return None
-            return real_fee(node, block, expr)
+            return real_fee(node, block, expr, **kwargs)
 
         with patch.object(apply_module, "storage_walk_fee", side_effect=no_fee_for_sender) as fee:
             with self.assertRaisesRegex(ValueError, "new sender claim failed"):

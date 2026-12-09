@@ -85,6 +85,9 @@ def fetch_and_store_record(
     from astreum.consensus.block.encoding.decode import get_block_from_storage
     from astreum.consensus.block.holders import block_holder
     from astreum.consensus.constants import STORAGE_ADDRESS
+    from astreum.consensus.transaction.from_storage import (
+        get_block_transaction_senders,
+    )
     from astreum.consensus.transaction.storage.initial import (
         UnresolvedRecordExpr,
         walk_record_slots,
@@ -112,6 +115,9 @@ def fetch_and_store_record(
             contact=contact,
             follow_refs=True,
             on_cell=lambda _h, cell: put_expr_in_cold_storage(node, cell),
+            exclude=get_block_transaction_senders(
+                node, block, contact=contact
+            ),
         )
     except (UnresolvedRecordExpr, ValueError):
         return False

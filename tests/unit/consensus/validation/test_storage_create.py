@@ -82,6 +82,24 @@ class TestStorageCreate(unittest.TestCase):
             items_fee + receipt.storage_fee,
         )
 
+    def test_an_id_form_create_applies_without_the_credential(self):
+        """An id-form sender applies with no credential expression in storage."""
+        sender_pk, sender_key = seed_sender_account(self.block, balance=1_000_000)
+        exprs = [bytes_(b"atom-alpha")]
+        list_id = seed_expr_list(self.node, exprs)
+
+        tx = create_transaction(
+            chain_id=1, counter=0, sender=sender_pk, recipient=STORAGE_ADDRESS,
+            amount=0, code=TransactionCode.STORAGE_CREATE,
+            expr_list_id=list_id, secret_key=sender_key,
+        )
+        self.assertIsNone(tx.sender_node)
+        tx_hash = store_tx(self.node, tx)
+        self.assertNotIn(tx.sender, self.node.hot_storage)
+
+        apply_transaction(self.node, self.block, tx_hash)
+        self.assertEqual(self.block.receipts[-1].status, STATUS_SUCCESS)
+
     # --- failures ---
 
     def test_recipient_not_burn_creates_no_record(self):

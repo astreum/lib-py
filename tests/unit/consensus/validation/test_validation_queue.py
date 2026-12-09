@@ -119,7 +119,8 @@ class TestValidationQueue(unittest.TestCase):
             tx_hash = tx.expr().hash()
 
             tx_exprs, missed = resolve_inner_exprs(node, tx.expr())
-            self.assertEqual(missed, [])
+            # The id pointer is opaque: the sender is the one expected miss.
+            self.assertEqual(missed, [sender])
             for expr in tx_exprs:
                 put_expr_in_hot_storage(node, expr)
 

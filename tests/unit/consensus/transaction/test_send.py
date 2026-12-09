@@ -167,6 +167,29 @@ class TestSendTransaction(unittest.TestCase):
         send_transaction(node, _signed())
         self.assertTrue(node._validation_transaction_queue.empty())
 
+    def test_an_id_form_transaction_sends_without_the_credential(self) -> None:
+        node = _node(validator=True)
+        tx = _signed()
+        with mock.patch.object(
+            send_module,
+            "resolve_inner_exprs",
+            return_value=([tx.expr()], [tx.sender]),
+        ):
+            tx_hash = send_transaction(node, tx)
+        self.assertEqual(tx_hash, tx.expr().hash())
+        node.logger.warning.assert_not_called()
+
+    def test_a_miss_other_than_the_sender_id_still_raises(self) -> None:
+        node = _node(validator=True)
+        tx = _signed()
+        with mock.patch.object(
+            send_module,
+            "resolve_inner_exprs",
+            return_value=([tx.expr()], [tx.sender, b"\x22" * 32]),
+        ):
+            with self.assertRaises(RuntimeError):
+                send_transaction(node, tx)
+
     def test_not_connected_raises(self) -> None:
         node = _node(validator=False)
         node.is_connected = False

@@ -319,6 +319,37 @@ class TestSendBatch(unittest.TestCase):
             result, _ = _send_batch(self.node, self.head, self._entries(payout=1000), 5, 10**9)
         self.assertIsNone(result)
 
+    def test_send_batch_uses_the_credential_when_the_account_is_missing(self):
+        self.node.latest_block.accounts = _AccountsStub(account=None)
+        result, mock_send = self._send(self._entries(payout=1000))
+        self.assertIsInstance(result, InFlight)
+        tx = mock_send.call_args.args[1]
+        self.assertIsNotNone(tx.sender_node)
+        self.assertEqual(tx.auth_key, self.pk)
+        self.assertEqual(tx.cost_limit, self.node.config.max_auth_cost)
+
+    def test_send_batch_uses_the_address_when_the_account_exists(self):
+        self.node.latest_block.accounts = _AccountsStub(
+            account=SimpleNamespace(counter=0, balance=10**9)
+        )
+        result, mock_send = self._send(self._entries(payout=1000))
+        self.assertIsInstance(result, InFlight)
+        tx = mock_send.call_args.args[1]
+        self.assertIsNone(tx.sender_node)
+
+    def test_send_batch_uses_the_credential_on_the_financed_build(self):
+        self.node.latest_block.accounts = _AccountsStub(account=None)
+        with patch.object(claim_mod, "storage_fee", return_value=10), patch(
+            "astreum.consensus.transaction.send.send_transaction"
+        ) as mock_send:
+            result, _ = _send_batch(
+                self.node, self.head, self._entries(payout=1000), 5, 0
+            )
+        self.assertIsInstance(result, InFlight)
+        tx = mock_send.call_args.args[1]
+        self.assertIsNotNone(tx.sender_node)
+        self.assertEqual(tx.cost_limit, self.node.config.max_auth_cost)
+
 
 class TestComputeClaim(unittest.TestCase):
     """_build_claims: the slot, its proof and a PoW nonce, from the records table."""

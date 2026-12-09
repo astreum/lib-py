@@ -45,13 +45,20 @@ def send_transaction(
 
     tx_hash = transaction.expr().hash()
     tx_exprs, missed = resolve_inner_exprs(node, transaction.expr())
-    if missed:
+    if missed and missed != [transaction.sender]:
         node.logger.warning(
             "Transaction resolution failed for tx %s: missed=%s",
             tx_hash.hex(),
             [m.hex()[:8] for m in missed],
         )
         raise RuntimeError("transaction data unavailable locally; cannot broadcast whole message")
+    if missed:
+        # The account id is an opaque pointer. Its head, the credential, is
+        # not part of the transaction tree.
+        node.logger.debug(
+            "Transaction %s keeps an opaque sender id; credential not carried",
+            tx_hash.hex(),
+        )
     hot_store_failures = 0
 
     for tx_expr in tx_exprs:

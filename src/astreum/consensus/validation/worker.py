@@ -20,6 +20,7 @@ from astreum.consensus.block.encoding.decode import (
     get_previous_block_hash_local,
 )
 from astreum.consensus.transaction import Transaction, apply_transaction_obj
+from astreum.consensus.transaction.from_storage import get_block_transaction_senders
 from astreum.consensus.transaction.auth import verify_transaction
 from astreum.consensus.account.model import ACCOUNT_SHAPE
 from astreum.consensus.block.verify.transactions import _fetch_new_nodes
@@ -204,7 +205,8 @@ def included_transaction_exprs(node: Any, transactions: list) -> list:
         except Exception:
             node.logger.exception("Unable to collect exprs for transaction %s", tx.hash)
             continue
-        if missed:
+        # The sender id is an opaque pointer; its head is not in the tree.
+        if [expr_hash for expr_hash in missed if expr_hash != tx.sender]:
             node.logger.warning(
                 "Transaction %s has unresolved exprs; peers may not be able to fetch it",
                 tx.hash,
@@ -496,6 +498,9 @@ def make_validation_worker(
                         get_block_expr(previous_block),
                         follow_refs=True,
                         collected=previous_block_exprs,
+                        exclude=get_block_transaction_senders(
+                            node, previous_block, contact=head_holder
+                        ),
                     )
                 except (UnresolvedRecordExpr, ValueError) as exc:
                     # ValueError: a storage trie node could not be read.

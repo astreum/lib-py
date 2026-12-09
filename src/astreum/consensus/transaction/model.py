@@ -18,6 +18,10 @@ class Transaction:
     data: Expr = NIL
     recipient: bytes = b""
     sender: bytes = b""
+    sender_node: Optional[Expr] = None
+    auth_algo: Optional[bytes] = None
+    auth_algo_block: Optional[bytes] = None
+    auth_key: Optional[bytes] = None
     signature: Optional[bytes] = None
     expr_id: Optional[bytes] = None
     body_hash: Optional[bytes] = None
@@ -29,7 +33,12 @@ class Transaction:
 
     def _body(self) -> Expr:
         """Build the signed body: the list of the nine transaction fields."""
-        body: Expr = link(bytes_(self.sender), NIL)
+        sender = (
+            self.sender_node
+            if self.sender_node is not None
+            else Expr("link", head_hash=self.sender)
+        )
+        body: Expr = link(sender, NIL)
         body = link(bytes_(self.recipient), body)
         body = link(self.data, body)
         body = link(int_(self.counter), body)

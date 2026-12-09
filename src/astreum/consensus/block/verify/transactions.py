@@ -22,7 +22,10 @@ from astreum.consensus.block.create import create_block
 from astreum.consensus.block.encoding.expr import get_block_expr
 from astreum.consensus.transaction import apply_transaction_obj
 from astreum.consensus.transaction.auth import verify_transaction
-from astreum.consensus.transaction.from_storage import get_transaction_from_storage
+from astreum.consensus.transaction.from_storage import (
+    get_block_transaction_senders,
+    get_transaction_from_storage,
+)
 from astreum.consensus.transaction.storage.difficulty import next_storage_difficulty
 from astreum.consensus.transaction.storage.initial import (
     UnresolvedRecordExpr,
@@ -388,8 +391,11 @@ def verify_block_transactions(node: Any, block: Any) -> tuple[bool, Optional[str
                 work_block,
                 get_block_expr(prev_block),
                 follow_refs=True,
+                exclude=get_block_transaction_senders(
+                    node, prev_block, contact=block.contact
+                ),
             )
-        except UnresolvedRecordExpr as exc:
+        except (UnresolvedRecordExpr, ValueError) as exc:
             node.logger.debug(
                 "Block verify cannot build parent record block=%s error=%s",
                 _hex(block.expr_id),
@@ -423,7 +429,14 @@ def verify_block_transactions(node: Any, block: Any) -> tuple[bool, Optional[str
                 _hex(block.expr_id), _hex(tx_hash),
             )
             return False, f"invalid base fee tx={_hex(tx_hash)}"
-        apply_transaction_obj(node, work_block, transaction)
+        try:
+            apply_transaction_obj(node, work_block, transaction)
+        except Exception as exc:
+            node.logger.debug(
+                "Block verify apply failed block=%s tx=%s error=%s",
+                _hex(block.expr_id), _hex(tx_hash), exc,
+            )
+            return False, f"failed applying transaction tx={_hex(tx_hash)}"
 
     # Derive totals from collected receipts
     total_transaction_fee = sum(

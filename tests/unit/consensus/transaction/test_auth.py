@@ -15,12 +15,16 @@ for path in (ROOT, ROOT / "src"):
 
 from astreum.consensus.account import create_account  # noqa: E402
 from astreum.consensus.block.encoding.expr import get_block_expr  # noqa: E402
+from astreum.consensus.constants import STORAGE_ADDRESS  # noqa: E402
 from astreum.consensus.transaction.accounts.create import (  # noqa: E402
     handle_expression_account_create,
 )
 from astreum.consensus.transaction.auth import (  # noqa: E402
     auth_program_address,
     credential_expr,
+    credential_sender,
+    parse_credential_sender,
+    validator_account_address,
     verify_transaction,
 )
 from astreum.consensus.transaction.code import TransactionCode  # noqa: E402
@@ -208,6 +212,85 @@ class TestVerifyTransaction(unittest.TestCase):
         self.assertNotEqual(seen["body_hash"], tx.body_hash)
 
 
+class TestFirstClaim(unittest.TestCase):
+    def setUp(self):
+        self.node = _FakeNode()
+        self.verifier = constant_verifier(b"\x01")
+        store_expr_tree(self.node, self.verifier)
+        self.block = make_auth_block(self.node)
+        self.algo = self.verifier.hash()
+        self.address = auth_program_address(self.algo, KEY)
+        self.sender_node = credential_sender(ref_expr(ZERO32, self.algo), KEY)
+
+    def _claim(self, **overrides):
+        fields = dict(
+            chain_id=1,
+            amount=0,
+            code=TransactionCode.STORAGE_PAYMENT,
+            counter=0,
+            cost_limit=60_000_000,
+            base_fee=1,
+            data=NIL,
+            recipient=STORAGE_ADDRESS,
+            sender=self.address,
+            sender_node=self.sender_node,
+            auth_algo=self.algo,
+            auth_algo_block=ZERO32,
+            auth_key=KEY,
+            signature=b"\x01" * 64,
+        )
+        fields.update(overrides)
+        return Transaction(**fields)
+
+    def test_a_claim_from_a_new_key_is_accepted(self):
+        valid, _ = verify_transaction(self.node, self.block, self._claim())
+        self.assertTrue(valid)
+
+    def test_a_claim_from_a_new_key_without_a_credential_is_rejected(self):
+        tx = self._claim(
+            sender_node=None,
+            auth_algo=None,
+            auth_algo_block=None,
+            auth_key=None,
+        )
+        valid, cost = verify_transaction(self.node, self.block, tx)
+        self.assertFalse(valid)
+        self.assertEqual(cost, 0)
+
+    def test_a_transfer_from_a_new_key_is_rejected(self):
+        tx = self._claim(
+            code=TransactionCode.TRANSFER,
+            recipient=RECIPIENT,
+            sender_node=None,
+            auth_algo=None,
+            auth_algo_block=None,
+            auth_key=None,
+        )
+        valid, _ = verify_transaction(self.node, self.block, tx)
+        self.assertFalse(valid)
+
+    def test_a_claim_from_a_zero_balance_account_is_accepted(self):
+        seed_account(self.block, self.algo, KEY, balance=0)
+        tx = self._claim(
+            sender_node=None,
+            auth_algo=None,
+            auth_algo_block=None,
+            auth_key=None,
+        )
+        valid, _ = verify_transaction(self.node, self.block, tx)
+        self.assertTrue(valid)
+
+    def test_a_claim_with_an_unknown_verifier_is_rejected(self):
+        unknown = b"\x66" * 32
+        tx = self._claim(
+            auth_algo=unknown,
+            sender_node=credential_sender(ref_expr(ZERO32, unknown), KEY),
+            sender=auth_program_address(unknown, KEY),
+        )
+        valid, _ = verify_transaction(self.node, self.block, tx)
+        self.assertFalse(valid)
+
+
 class TestShippedVerifier(unittest.TestCase):
     def setUp(self):
         self.node = _FakeNode()
@@ -352,6 +435,53 @@ class TestCreateRule(unittest.TestCase):
             handle_expression_account_create(
                 self.node, self.block, tx, b"\x99" * 32
             )
+        )
+
+
+class TestCredentialSender(unittest.TestCase):
+    def test_it_round_trips_the_credential(self):
+        cell = credential_sender(ref_expr(ZERO32, ED25519_AUTH_HASH), KEY)
+        self.assertEqual(
+            parse_credential_sender(cell), (ED25519_AUTH_HASH, ZERO32, KEY)
+        )
+
+    def test_it_derives_the_account_address(self):
+        algo, _block, key = parse_credential_sender(
+            credential_sender(ref_expr(ZERO32, ED25519_AUTH_HASH), KEY)
+        )
+        self.assertEqual(
+            auth_program_address(algo, key), validator_account_address(key)
+        )
+
+    def test_a_plain_address_is_not_a_credential(self):
+        self.assertIsNone(parse_credential_sender(bytes_(KEY)))
+
+    def test_a_missing_key_is_rejected(self):
+        cell = link(ref_expr(ZERO32, ED25519_AUTH_HASH), NIL)
+        self.assertIsNone(parse_credential_sender(cell))
+
+    def test_an_oversized_key_is_rejected(self):
+        cell = credential_sender(ref_expr(ZERO32, ED25519_AUTH_HASH), b"\x2a" * 33)
+        self.assertIsNone(parse_credential_sender(cell, max_auth_key_bytes=32))
+
+    def test_a_wire_round_trip_is_parsed(self):
+        from astreum.expression import resolve_inner_exprs
+        from astreum.expression.encoding.decoder import decode_expr_from_bytes
+        from astreum.expression.encoding.encoder import encode_expr_to_bytes
+        from astreum.storage.exprs import put_expr_in_hot_storage
+
+        cell = credential_sender(ref_expr(ZERO32, ED25519_AUTH_HASH), KEY)
+        node = _FakeNode()
+        exprs, missed = resolve_inner_exprs(node, cell)
+        self.assertEqual(missed, [])
+        for expr in exprs:
+            put_expr_in_hot_storage(node, expr)
+
+        decoded = decode_expr_from_bytes(encode_expr_to_bytes(cell))
+        _exprs, missed = resolve_inner_exprs(node, decoded)
+        self.assertEqual(missed, [])
+        self.assertEqual(
+            parse_credential_sender(decoded), (ED25519_AUTH_HASH, ZERO32, KEY)
         )
 
 

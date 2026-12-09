@@ -79,6 +79,7 @@ class TestClaimLoop(unittest.TestCase):
             storage_profit_records={},
             storage_lane_losses=0,
             storage_lane_blocks_held=0,
+            storage_public_key_bytes=A,
             config=SimpleNamespace(
                 storage_claim_fee_window=64,
                 storage_claim_poll_seconds=2,
