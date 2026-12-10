@@ -330,6 +330,7 @@ class TestWorkerBuildTime(unittest.TestCase):
             validation_address=self.ADDRESS,
             validation_secret_key=mock.Mock(),
             chain_id=0,
+            verification_max_stale_seconds=10,
         )
         node._validation_stop_event = threading.Event()
         node._validation_transaction_queue = mock.Mock()
@@ -429,7 +430,7 @@ class TestWorkerBuildTime(unittest.TestCase):
         node, _ = self._run(build_time_ms=7000)
         self.assertEqual(node.build_time_ms, self.BUILD_SECONDS * 1000)
         self.assertEqual(node.previous_build_time_ms, 7000)
-        self.assertIn("already elapsed", node.logger.warning.call_args[0][0])
+        self.assertIn("adoption window", node.logger.warning.call_args[0][0])
 
     def test_next_attempt_uses_the_stored_build_time(self):
         # The first pass has no history: the estimate is 1 s and the slot ends at 1002.

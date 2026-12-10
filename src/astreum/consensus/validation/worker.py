@@ -305,6 +305,27 @@ def _announce_block(node: Any, block: Block) -> None:
     node.logger.debug("Announced block #%s to %d validators", block.height, sent)
 
 
+def _block_is_unadoptable(block: Any, now: float, max_stale: int) -> bool:
+    """Return True when peers would refuse this block for its age.
+
+    A fork whose timestamp is older than the adoption window is skipped, so a
+    block past that point cannot be adopted by anyone. Until then it still
+    can, even when its slot has already passed.
+
+    Args:
+        block: The block just built.
+        now: The current time in seconds.
+        max_stale: The age peers tolerate in seconds, or a negative value to
+            disable the check.
+
+    Returns:
+        True when the block is too old to propagate.
+    """
+    if max_stale < 0:
+        return False
+    return now > (block.timestamp + max_stale)
+
+
 def make_validation_worker(
     node: Any,
 ) -> Callable[[], None]:
@@ -723,10 +744,13 @@ def make_validation_worker(
             )
 
             now = time.time()
-            if now > (new_block.timestamp + 2):
+            if _block_is_unadoptable(
+                new_block, now, node.config.verification_max_stale_seconds
+            ):
                 node.logger.warning(
-                    "Skipping block #%s propagation; timestamp %s already elapsed (now=%s)",
+                    "Skipping block #%s propagation; older than the %ss adoption window (timestamp=%s now=%s)",
                     new_block.height,
+                    node.config.verification_max_stale_seconds,
                     new_block.timestamp,
                     now,
                 )
