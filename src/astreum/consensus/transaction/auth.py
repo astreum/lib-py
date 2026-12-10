@@ -12,6 +12,7 @@ from typing import Any, Optional
 
 from astreum.consensus.constants import STORAGE_ADDRESS
 from astreum.consensus.transaction.code import TransactionCode
+from astreum.consensus.transaction.deferred import TransactionDeferred
 from astreum.consensus.verification.ed25519 import ED25519_AUTH_HASH
 from astreum.expression import Expr, NIL, ZERO32, bytes_, get_expr_builtin_tag, link
 from astreum.expression.helpers import is_nil
@@ -243,7 +244,10 @@ def load_verifier(
         auth_algo_block: The block whose record holds the verifier.
 
     Returns:
-        The verifier expression, or None when it does not resolve.
+        The verifier expression, or None when the ref does not resolve. A
+        miss here does not say whose fault it is: the caller decides. A
+        locator the chain supplied is read locally and deferred; a locator a
+        transaction supplied is the sender's.
     """
     target = stored_ref_target(ref_expr(auth_algo_block, auth_algo))
     if target is None:
@@ -345,6 +349,11 @@ def verify_transaction(node: Any, block: Any, transaction: Any) -> tuple:
     Returns:
         ``(valid, auth_eval)``: whether the transaction holds, and the eval
         units the verifier run used.
+
+    Raises:
+        TransactionDeferred: The account's own verifier cannot be read on this
+            node. That is not an outcome: no receipt is written, no fee is
+            taken, and the caller retries.
     """
     account = block.accounts.get_account(transaction.sender, node)
     if account is None:
@@ -381,6 +390,15 @@ def verify_transaction(node: Any, block: Any, transaction: Any) -> tuple:
         return False, 0
     verifier = load_verifier(node, block, auth_algo, auth_algo_block)
     if verifier is None:
+        if account is not None:
+            # The locator came from chain state: the account committed to this
+            # verifier in an earlier block. A miss is this node's, not the
+            # sender's, so the transaction is retried, never charged.
+            raise TransactionDeferred(
+                f"account verifier {auth_algo.hex()} is not readable"
+            )
+        # The transaction named its own credential. A cell it names and this
+        # node cannot fetch is the sender's fault, as for any other tx cell.
         return False, 0
     machine = Machine(
         node=node,
@@ -397,6 +415,8 @@ def verify_transaction(node: Any, block: Any, transaction: Any) -> tuple:
             transaction.signature or b"",
             auth_key,
         )
+    except TransactionDeferred:
+        raise
     except Exception:
         return False, machine.meter.eval
     valid = get_expr_builtin_tag(result) == "bytes" and result.value == b"\x01"

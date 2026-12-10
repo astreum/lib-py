@@ -141,6 +141,39 @@ class TestApplyPendingTransactions(unittest.TestCase):
         self.assertEqual(requeued, [second, third])
         self.assertEqual(applied, [first, second])
 
+    def test_a_deferred_authorization_requeues_it_and_the_tail(self):
+        from astreum.consensus.transaction.deferred import TransactionDeferred
+
+        first = SimpleNamespace(hash=b"\x01" * 32)
+        second = SimpleNamespace(hash=b"\x02" * 32)
+        third = SimpleNamespace(hash=b"\x03" * 32)
+        applied = []
+
+        def authorize(node, block, transaction):
+            if transaction is second:
+                raise TransactionDeferred("verifier not readable")
+            return True, 0
+
+        def apply(node, block, transaction):
+            applied.append(transaction)
+
+        node = _node()
+        with mock.patch.object(
+            worker_module, "apply_transaction_obj", side_effect=apply
+        ), mock.patch.object(worker_module.time, "sleep"), mock.patch.object(
+            worker_module, "verify_transaction", side_effect=authorize
+        ):
+            _apply_pending_transactions(node, None, [first, second, third])
+
+        requeued = []
+        while True:
+            try:
+                requeued.append(node._validation_transaction_queue.get_nowait())
+            except Empty:
+                break
+        self.assertEqual(requeued, [second, third])
+        self.assertEqual(applied, [first])
+
 
 if __name__ == "__main__":
     unittest.main()

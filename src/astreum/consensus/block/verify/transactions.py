@@ -419,7 +419,14 @@ def verify_block_transactions(node: Any, block: Any) -> tuple[bool | None, Optio
         transaction = get_transaction_from_storage(
             node, tx_hash, contact=block.contact, block_hash=block.expr_id
         )
-        valid, _auth_eval = verify_transaction(node, work_block, transaction)
+        try:
+            valid, _auth_eval = verify_transaction(node, work_block, transaction)
+        except TransactionDeferred as exc:
+            node.logger.info(
+                "Block verify deferred block=%s tx=%s reason=%s",
+                _hex(block.expr_id), _hex(tx_hash), exc,
+            )
+            return None, f"deferred: {exc}"
         if not valid:
             node.logger.debug(
                 "Block verify invalid transaction block=%s tx=%s",

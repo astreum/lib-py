@@ -185,13 +185,24 @@ class TestVerifyTransaction(unittest.TestCase):
         valid, _ = verify_transaction(self.node, block, make_tx(address))
         self.assertFalse(valid)
 
-    def test_missing_expression_is_rejected(self):
+    def test_an_unreadable_account_verifier_defers(self):
+        from astreum.consensus.transaction.deferred import TransactionDeferred
+
         unknown = b"\x66" * 32
         block = make_auth_block(self.node)
         address = seed_account(block, unknown, KEY)
-        valid, cost = verify_transaction(self.node, block, make_tx(address))
-        self.assertFalse(valid)
-        self.assertEqual(cost, 0)
+        with self.assertRaises(TransactionDeferred):
+            verify_transaction(self.node, block, make_tx(address))
+
+    def test_a_deferral_inside_the_verifier_run_is_not_swallowed(self):
+        from astreum.consensus.transaction.deferred import TransactionDeferred
+
+        with mock.patch(
+            "astreum.consensus.transaction.auth.run_verifier",
+            side_effect=TransactionDeferred("cell not found"),
+        ):
+            with self.assertRaises(TransactionDeferred):
+                verify_transaction(self.node, self.block, make_tx(self.address))
 
     def test_body_hash_is_recomputed(self):
         tx = make_tx(self.address)
@@ -289,6 +300,16 @@ class TestFirstClaim(unittest.TestCase):
         )
         valid, _ = verify_transaction(self.node, self.block, tx)
         self.assertFalse(valid)
+
+    def test_a_claim_from_an_account_with_an_unreadable_verifier_defers(self):
+        from astreum.consensus.transaction.deferred import TransactionDeferred
+
+        unknown = b"\x66" * 32
+        block = make_auth_block(self.node)
+        address = seed_account(block, unknown, KEY)
+        tx = self._claim(sender=address)
+        with self.assertRaises(TransactionDeferred):
+            verify_transaction(self.node, block, tx)
 
 
 class TestShippedVerifier(unittest.TestCase):
