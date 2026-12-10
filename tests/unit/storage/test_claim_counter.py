@@ -84,19 +84,19 @@ class TestChainCounter(unittest.TestCase):
         node = _make_node(self.pk, _AccountsStub(account=None))
         self.assertEqual(_chain_counter(node), 0)
 
-    def test_fetch_failure_is_zero(self):
+    def test_fetch_failure_is_none(self):
         node = _make_node(self.pk, _AccountsStub(raises=True))
-        self.assertEqual(_chain_counter(node), 0)
+        self.assertIsNone(_chain_counter(node))
 
     def test_reads_the_given_block(self):
         node = _make_node(self.pk, _AccountsStub(account=SimpleNamespace(counter=7)))
         other = SimpleNamespace(accounts=_AccountsStub(account=SimpleNamespace(counter=9)))
         self.assertEqual(_chain_counter(node, other), 9)
 
-    def test_no_latest_block_is_zero(self):
+    def test_no_latest_block_is_none(self):
         node = _make_node(self.pk, _AccountsStub(account=SimpleNamespace(counter=6)))
         node.latest_block = None
-        self.assertEqual(_chain_counter(node), 0)
+        self.assertIsNone(_chain_counter(node))
 
 
 class TestCounterReservations(unittest.TestCase):
@@ -110,6 +110,11 @@ class TestCounterReservations(unittest.TestCase):
         )
         self.node.storage_outstanding_counters = []
         self.node.storage_counter_reserved_at = {}
+
+    def test_no_reservation_without_a_chain_counter(self):
+        with patch.object(claim_mod, "_chain_counter", lambda *a, **k: None):
+            self.assertIsNone(claim_mod._reserve_counter(self.node, 40))
+        self.assertEqual(self.node.storage_outstanding_counters, [])
 
     def test_prune_drops_a_consumed_counter(self):
         self.node.storage_outstanding_counters = [2, 3]
@@ -324,6 +329,16 @@ class TestSendBatch(unittest.TestCase):
         ):
             result, _ = _send_batch(self.node, self.head, self._entries(payout=1000), 5, 10**9)
         self.assertIsNone(result)
+
+    def test_a_batch_defers_without_a_chain_counter(self):
+        with patch.object(claim_mod, "_chain_counter", lambda *a, **k: None), patch(
+            "astreum.consensus.transaction.send.send_transaction"
+        ) as send:
+            result, _ = _send_batch(
+                self.node, self.head, self._entries(payout=1000), None, 10**9
+            )
+        self.assertIsNone(result)
+        send.assert_not_called()
 
     def test_send_batch_uses_the_credential_when_the_account_is_missing(self):
         self.node.latest_block.accounts = _AccountsStub(account=None)
@@ -586,7 +601,13 @@ class TestClaimStep(unittest.TestCase):
                 exception=lambda *a, **k: None,
             ),
         )
-        self.head = SimpleNamespace(height=60, storage_difficulty=0)
+        self.head = SimpleNamespace(
+            height=60,
+            storage_difficulty=0,
+            previous_block=SimpleNamespace(
+                statistics=SimpleNamespace(weighted_fees=1, weighted_balance=100)
+            ),
+        )
         self.queue = ClaimQueue()
         self.held = {}
 
@@ -612,7 +633,7 @@ class TestClaimStep(unittest.TestCase):
         ), patch.object(
             claim_mod, "storage_record_from_storage", return_value=record
         ), patch.object(claim_mod, "fair_interval", return_value=interval), patch.object(
-            claim_mod, "calculate_rate_fraction", return_value=Fraction(0)
+            claim_mod, "calculate_rate_fraction", return_value=Fraction(1, 1000)
         ), patch.object(
             claim_mod, "_build_claims", build
         ), patch(
@@ -691,7 +712,7 @@ class TestClaimStep(unittest.TestCase):
         with patch.object(claim_mod, "get_from_radix_tree_with_block", side_effect=radix), patch.object(
             claim_mod, "storage_record_from_storage", return_value=record
         ), patch.object(claim_mod, "fair_interval", return_value=50), patch.object(
-            claim_mod, "calculate_rate_fraction", return_value=Fraction(0)
+            claim_mod, "calculate_rate_fraction", return_value=Fraction(1, 1000)
         ), patch.object(
             claim_mod, "_build_claims", MagicMock(return_value=[])
         ), patch(
@@ -725,7 +746,7 @@ class TestClaimStep(unittest.TestCase):
             return_value=(SimpleNamespace(hash=lambda: b"\x0e" * 32), None),
         ), patch.object(claim_mod, "storage_record_from_storage", return_value=record), patch.object(
             claim_mod, "fair_interval", return_value=50
-        ), patch.object(claim_mod, "calculate_rate_fraction", return_value=Fraction(0)), patch.object(claim_mod, "_build_claims", build), patch(
+        ), patch.object(claim_mod, "calculate_rate_fraction", return_value=Fraction(1, 1000)), patch.object(claim_mod, "_build_claims", build), patch(
             "astreum.storage.workers.claim_schedule.storage_fee",
             return_value=0,
         ):

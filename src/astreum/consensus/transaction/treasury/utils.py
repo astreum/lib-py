@@ -152,7 +152,7 @@ def default_premium(
 
 def bond_price(
     coupon: int,
-    rate: Fraction,
+    rate: Fraction | None,
 ) -> int | None:
     """Price a perpetual bond at the discount rate.
 
@@ -161,13 +161,14 @@ def bond_price(
 
     Args:
         coupon: The bond's coupon per block.
-        rate: The discount rate ``r`` of the buying block.
+        rate: The discount rate ``r`` of the buying block, or None when the
+            rate cannot be measured.
 
     Returns:
-        The bond price, or ``None`` when the coupon or the rate is not
-        positive.
+        The bond price, or ``None`` when the coupon is not positive or the
+        rate is absent or not positive.
     """
-    if coupon <= 0 or rate <= 0:
+    if coupon <= 0 or rate is None or rate <= 0:
         return None
     return (coupon * rate.denominator + rate.numerator - 1) // rate.numerator
 

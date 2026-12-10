@@ -103,12 +103,14 @@ class TestClaimLoop(unittest.TestCase):
 
     def _head(self, height):
         tree = object()
-        account = SimpleNamespace(data=tree)
+        account = SimpleNamespace(data=tree, counter=0)
         head = SimpleNamespace(
             height=height,
             tree=tree,
             accounts=SimpleNamespace(get_account=lambda address, node: account),
-            previous_block=SimpleNamespace(statistics=None),
+            previous_block=SimpleNamespace(
+                statistics=SimpleNamespace(weighted_fees=1, weighted_balance=100)
+            ),
         )
         return head
 
@@ -288,13 +290,35 @@ class TestClaimLoop(unittest.TestCase):
         ), patch.object(
             claim_mod, "storage_record_from_storage", MagicMock(return_value=record)
         ), patch.object(claim_mod, "fair_interval", lambda h: None), patch.object(
-            claim_mod, "calculate_rate_fraction", lambda h: Fraction(0)
+            claim_mod, "calculate_rate_fraction", lambda h: Fraction(1, 1000)
         ), patch.object(claim_mod, "_build_claims", build):
             claim_mod._claim_step(
                 self.node, head, object(), [A], queue, {}, 0, lambda: False
             )
         self.assertEqual(queue.heap, [(expected, A)])
         build.assert_not_called()
+
+    def test_the_step_defers_at_an_unknown_rate(self):
+        queue = _queue()
+        build = MagicMock(return_value=[])
+        with patch.object(
+            claim_mod, "calculate_rate_fraction", lambda b: None
+        ), patch.object(claim_mod, "fair_interval", lambda h: 50), patch.object(
+            claim_mod, "_build_claims", build
+        ):
+            entries = claim_mod._claim_step(
+                self.node, self._head(10), object(), [A], queue, {}, 0,
+                lambda: False,
+            )
+        self.assertEqual(entries, [])
+        build.assert_not_called()
+        self.assertEqual(queue.heap, [(60, A)])
+
+    def test_an_unknown_counter_stays_pending(self):
+        from astreum.storage.workers.claim_flow import in_flight_status
+
+        in_flight = InFlight(counter=3, sent_height=10, entries=[])
+        self.assertEqual(in_flight_status(in_flight, None, 40), "pending")
 
     def test_released_lane_leaves_the_snapshot(self):
         self.fair = 10
@@ -630,6 +654,24 @@ class TestClaimLoop(unittest.TestCase):
         self.assertEqual([claim[5] for claim in build.call_args.args[1]], [1])
         self.assertEqual(build.call_count, 1)
 
+    def test_an_unreadable_premium_does_not_finance(self):
+        self.node.storage_lane_losses = 1
+        self.node.storage_lane_blocks_held = 10
+        with patch.object(
+            claim_mod, "_block_rate", lambda n, b: Fraction(1, 100)
+        ), patch.object(
+            claim_mod,
+            "estimate_rate",
+            lambda *a, **k: {"projected_rate": Fraction(11, 100)},
+        ), patch.object(
+            claim_mod, "_prepay_blocks", lambda *a: 13
+        ), patch.object(
+            claim_mod, "_default_premium", lambda *a: None
+        ):
+            self.assertFalse(
+                claim_mod._bond_is_cheaper(self.node, self._head(10), 1000)
+            )
+
     def test_a_bond_is_taken_when_it_is_cheaper_than_cash(self):
         # The pre-ceil coupon_payment is 22.99, so the payment is not a floor.
         # The estimated rate is above the current rate, so the redemption price
@@ -937,7 +979,7 @@ class TestClaimLoop(unittest.TestCase):
         else:
             from fractions import Fraction
 
-            rate_value = Fraction(0)
+            rate_value = Fraction(1, 1000)
         patches.append(
             patch.object(
                 claim_mod, "calculate_rate_fraction", lambda h: rate_value
@@ -1097,7 +1139,7 @@ class TestClaimLoop(unittest.TestCase):
         self.node.storage_public_key_bytes = A
         self.node.storage_claim_bid = 1
         with patch.object(claim_mod, "get_from_radix_tree_with_block", MagicMock(return_value=(None, None))), \
-             patch.object(claim_mod, "calculate_rate_fraction", lambda h: Fraction(0)), \
+             patch.object(claim_mod, "calculate_rate_fraction", lambda h: Fraction(1, 1000)), \
              patch.object(claim_mod, "fair_interval", lambda h: None):
             claim_mod._claim_step(
                 self.node, self._head(10), object(), [A], _queue(), {}, 0, lambda: False
@@ -1119,7 +1161,7 @@ class TestClaimLoop(unittest.TestCase):
         ), patch.object(
             claim_mod, "storage_record_from_storage", side_effect=read
         ), patch.object(
-            claim_mod, "calculate_rate_fraction", lambda h: Fraction(0)
+            claim_mod, "calculate_rate_fraction", lambda h: Fraction(1, 1000)
         ), patch.object(claim_mod, "fair_interval", lambda h: None):
             with self.assertLogs("test_claim_loop", level="DEBUG") as logs:
                 claim_mod._claim_step(
@@ -1157,7 +1199,7 @@ class TestClaimLoop(unittest.TestCase):
         head.storage_difficulty = 0
         with patch.object(claim_mod, "get_from_radix_tree_with_block", MagicMock(return_value=(_record_head(), None))), \
              patch.object(claim_mod, "storage_record_from_storage", MagicMock(return_value=record)), \
-             patch.object(claim_mod, "calculate_rate_fraction", lambda h: Fraction(0)), \
+             patch.object(claim_mod, "calculate_rate_fraction", lambda h: Fraction(1, 1000)), \
              patch.object(claim_mod, "fair_interval", lambda h: None), \
              patch.object(claim_mod, "plan_record", MagicMock(return_value=(None, 60))):
             with self.assertLogs("test_claim_loop", level="INFO") as logs:
@@ -1198,7 +1240,7 @@ class TestClaimLoop(unittest.TestCase):
             "storage_record_from_storage",
             lambda node, storage_id, **kwargs: records[storage_id],
         ), patch.object(claim_mod, "fair_interval", lambda h: 50), patch.object(
-            claim_mod, "calculate_rate_fraction", lambda h: Fraction(0)
+            claim_mod, "calculate_rate_fraction", lambda h: Fraction(1, 1000)
         ), patch.object(
             claim_mod, "plan_record", MagicMock(return_value=(LaneChoice(0, 0), 10))
         ), patch.object(claim_mod, "_build_claims", build):

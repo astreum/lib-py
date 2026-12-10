@@ -9,7 +9,7 @@ from astreum.consensus.models.statistics import (
 from astreum.consensus.constants import PROVIDERS_PER_RECORD
 
 
-def calculate_rate_fraction(block: object) -> Fraction:
+def calculate_rate_fraction(block: object) -> Fraction | None:
     """Return the discount rate fraction of *block*.
 
     The rate is ``weighted_fees / weighted_balance`` from the previous
@@ -20,17 +20,19 @@ def calculate_rate_fraction(block: object) -> Fraction:
         block: The block whose previous block is read.
 
     Returns:
-        The rate as an exact Fraction. It is zero when the previous block
-        or its statistics are missing, or the weighted balance is zero.
+        The rate as an exact Fraction, or None when the previous block or
+        its statistics are missing, or the weighted balance is zero. A
+        positive weighted balance with zero weighted fees is a real rate of
+        ``Fraction(0)``, not an unknown one.
     """
     rate_fraction = weighted_rate_fraction(block)
     if rate_fraction is None:
-        return Fraction(0)
+        return None
     weighted_fees, weighted_balance = rate_fraction
     return Fraction(weighted_fees, weighted_balance)
 
 
-def calculate_discount_rate(block: object, node=None) -> float:
+def calculate_discount_rate(block: object, node=None) -> float | None:
     """Calculate the discount rate of *block* as a float.
 
     The rate is ``r = weighted_fees / weighted_balance`` from the previous
@@ -43,14 +45,14 @@ def calculate_discount_rate(block: object, node=None) -> float:
         node: Optional node for storage access.
 
     Returns:
-        The discount rate as a float. It is zero when the rate is
-        unavailable.
+        The discount rate as a float, or None when the rate is unavailable.
     """
     if node is not None and block.previous_block is None:
         from astreum.consensus.block.previous import get_previous_block
         block.previous_block = get_previous_block(node, block)
 
-    return float(calculate_rate_fraction(block))
+    rate = calculate_rate_fraction(block)
+    return None if rate is None else float(rate)
 
 
 def calculate_storage_fee(block: object, total_bytes: int) -> int:

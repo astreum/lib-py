@@ -51,7 +51,7 @@ from astreum.consensus.transaction.fees import settle_fees
 from astreum.expression.helpers import get_expr_builtin_tag
 
 
-def _claim_fee_per_block(claim_fee: int, rate: Fraction) -> int:
+def _claim_fee_per_block(claim_fee: int, rate: Fraction | None) -> int:
     """Return the per-block service of a financed claim storage fee.
 
     The service is ``ceil(claim_fee * r)`` with ``r`` the block's
@@ -59,13 +59,15 @@ def _claim_fee_per_block(claim_fee: int, rate: Fraction) -> int:
 
     Args:
         claim_fee: The claim's storage fee ``C``.
-        rate: The block's discount rate ``r``, an exact `Fraction`.
+        rate: The block's discount rate ``r``, an exact `Fraction`, or None
+            when the rate cannot be measured.
 
     Returns:
-        The per-block payment. Zero when the rate or the fee is not
-        positive; the caller fails the issue when the rate is zero.
+        The per-block payment. Zero when the fee is not positive or the rate
+        is absent or not positive; the caller fails the issue when the rate
+        is zero.
     """
-    if claim_fee <= 0 or rate <= 0:
+    if claim_fee <= 0 or rate is None or rate <= 0:
         return 0
     return (
         claim_fee * rate.numerator + rate.denominator - 1
@@ -113,7 +115,7 @@ def _claim_fee_shares(
 def _claim_bond_terms(
     *,
     financed_total: int,
-    rate: Fraction,
+    rate: Fraction | None,
     prepay_blocks: int,
     claim_fee: int,
 ) -> tuple[int, int] | None:
@@ -130,7 +132,8 @@ def _claim_bond_terms(
 
     Args:
         financed_total: The fee share the bond finances.
-        rate: The block's discount rate, an exact `Fraction`.
+        rate: The block's discount rate, an exact `Fraction`, or None when
+            the rate cannot be measured.
         prepay_blocks: The service paid ahead, in blocks.
         claim_fee: The claim's storage fee ``C``.
 
@@ -138,7 +141,13 @@ def _claim_bond_terms(
         ``(principal, coupon_per_block)``, or None when the bond cannot be
         priced or the prepayment breaks the cap.
     """
-    if financed_total <= 0 or rate <= 0 or prepay_blocks < 0 or claim_fee <= 0:
+    if (
+        financed_total <= 0
+        or rate is None
+        or rate <= 0
+        or prepay_blocks < 0
+        or claim_fee <= 0
+    ):
         return None
     if prepay_blocks * rate >= 1:
         return None

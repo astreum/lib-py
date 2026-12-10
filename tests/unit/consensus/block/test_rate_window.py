@@ -133,9 +133,9 @@ class TestCalculateDiscountRate(unittest.TestCase):
         with self.assertRaises(TypeError):
             calculate_discount_rate(block, range_blocks=1024)
 
-    def test_zero_rate_when_the_weighted_balance_is_zero(self) -> None:
+    def test_no_rate_when_the_weighted_balance_is_zero(self) -> None:
         block = _rate_block(BlockStatistics(3, 0, 6, 0), height=1)
-        self.assertEqual(calculate_discount_rate(block), 0.0)
+        self.assertIsNone(calculate_discount_rate(block))
 
 
 class TestCalculateRateFraction(unittest.TestCase):
@@ -159,19 +159,19 @@ class TestCalculateRateFraction(unittest.TestCase):
         )
         self.assertEqual(calculate_rate_fraction(high), Fraction(1, 2))
 
-    def test_genesis_rate_is_zero(self) -> None:
+    def test_genesis_rate_is_unknown(self) -> None:
         genesis = SimpleNamespace(height=0, previous_block=None)
-        self.assertEqual(calculate_rate_fraction(genesis), Fraction(0))
+        self.assertIsNone(calculate_rate_fraction(genesis))
 
-    def test_rate_is_zero_when_statistics_are_missing(self) -> None:
+    def test_rate_is_unknown_when_statistics_are_missing(self) -> None:
         block = SimpleNamespace(
             height=3, previous_block=_previous_block(None, 2)
         )
-        self.assertEqual(calculate_rate_fraction(block), Fraction(0))
+        self.assertIsNone(calculate_rate_fraction(block))
 
-    def test_rate_is_zero_when_the_weighted_balance_is_zero(self) -> None:
+    def test_rate_is_unknown_when_the_weighted_balance_is_zero(self) -> None:
         block = _rate_block(BlockStatistics(1, 0, 2, 0), height=3)
-        self.assertEqual(calculate_rate_fraction(block), Fraction(0))
+        self.assertIsNone(calculate_rate_fraction(block))
 
     def test_rate_is_zero_when_the_weighted_fees_are_zero(self) -> None:
         block = _rate_block(

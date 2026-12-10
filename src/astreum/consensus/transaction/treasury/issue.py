@@ -85,7 +85,7 @@ def secured_bond_remaining_total(
     return remaining_total
 
 
-def _coupon_at_rate(*, principal: int, rate: Fraction) -> int | None:
+def _coupon_at_rate(*, principal: int, rate: Fraction | None) -> int | None:
     """Lock the coupon at the discount rate.
 
     The formula is ``ceil(L * r)`` with ``r`` the exact discount-rate
@@ -93,13 +93,14 @@ def _coupon_at_rate(*, principal: int, rate: Fraction) -> int | None:
 
     Args:
         principal: The principal ``L``.
-        rate: The discount rate ``r`` of the issue block.
+        rate: The discount rate ``r`` of the issue block, or None when the
+            rate cannot be measured.
 
     Returns:
-        The coupon, or ``None`` when the principal or the rate is
-        not positive.
+        The coupon, or ``None`` when the principal is not positive or the
+        rate is absent or not positive.
     """
-    if principal <= 0 or rate <= 0:
+    if principal <= 0 or rate is None or rate <= 0:
         return None
     return (principal * rate.numerator + rate.denominator - 1) // rate.denominator
 

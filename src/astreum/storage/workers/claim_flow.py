@@ -85,7 +85,11 @@ def confirm_inclusion(
     return "lost", None
 
 
-def in_flight_status(in_flight: InFlight, chain_counter: int, head_height: int) -> str:
+def in_flight_status(
+    in_flight: InFlight, chain_counter: int | None, head_height: int
+) -> str:
+    if chain_counter is None:
+        return "pending"
     if chain_counter > in_flight.counter:
         return "included"
     if head_height >= in_flight.sent_height + 2:

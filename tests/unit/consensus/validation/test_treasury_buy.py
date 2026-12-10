@@ -359,6 +359,7 @@ class TestTreasuryBuy(unittest.TestCase):
         # block has no fee income, so the handler reaches the division and the
         # guard is load-bearing.
         self.assertIsNone(bond_price(coupon=PAYMENT, rate=Fraction(0)))
+        self.assertIsNone(bond_price(coupon=PAYMENT, rate=None))
         self.assertIsNone(bond_price(coupon=0, rate=Fraction(1, 100)))
 
     def test_buy_recipient_not_treasury_fails(self):

@@ -1,7 +1,6 @@
 import sys
 import tempfile
 import unittest
-from fractions import Fraction
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[4]
@@ -250,9 +249,9 @@ class TestBlockExprColdStorage(unittest.TestCase):
 
 
 class TestBlockCounters(unittest.TestCase):
-    def test_genesis_rate_is_zero(self):
+    def test_genesis_rate_is_unknown(self):
         b = _make_block(height=0, statistics=BlockStatistics(0, 1, 1, 0, 0, 0, 0))
-        self.assertEqual(calculate_rate_fraction(b), Fraction(0))
+        self.assertIsNone(calculate_rate_fraction(b))
 
     def test_block_body_has_18_fields(self):
         b = _make_block()

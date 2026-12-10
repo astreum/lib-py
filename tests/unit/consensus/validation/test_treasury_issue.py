@@ -327,6 +327,7 @@ class TestTreasuryIssue(unittest.TestCase):
 
     def test_coupon_at_rate_rejects_non_positive_inputs(self):
         self.assertIsNone(_coupon_at_rate(principal=100, rate=Fraction(0)))
+        self.assertIsNone(_coupon_at_rate(principal=100, rate=None))
         self.assertIsNone(_coupon_at_rate(principal=0, rate=Fraction(1, 20)))
         self.assertEqual(
             _coupon_at_rate(principal=100, rate=Fraction(1, 20)),

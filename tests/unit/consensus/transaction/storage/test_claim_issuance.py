@@ -697,5 +697,29 @@ class TestClaimFeeShares(unittest.TestCase):
         self.assertIsNone(apply_module._claim_fee_shares(10, []))
 
 
+class TestClaimBondRate(unittest.TestCase):
+    """A financed claim needs a measured rate, not a zero one."""
+
+    def test_claim_bond_terms_fail_without_a_rate(self):
+        self.assertIsNone(
+            apply_module._claim_bond_terms(
+                financed_total=10_000,
+                rate=None,
+                prepay_blocks=10,
+                claim_fee=10_000,
+            )
+        )
+
+    def test_claim_bond_terms_fail_at_a_zero_rate(self):
+        self.assertIsNone(
+            apply_module._claim_bond_terms(
+                financed_total=10_000,
+                rate=Fraction(0),
+                prepay_blocks=10,
+                claim_fee=10_000,
+            )
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -240,21 +240,23 @@ def _build_claims(
     return entries
 
 
-def _chain_counter(node: Node, block=None) -> int:
+def _chain_counter(node: Node, block=None) -> int | None:
     """Read the chain counter of the storage account at a block.
 
-    A missing block, a missing account or a failed read all mean 0.
+    A missing account means 0, its first counter. A missing block or a
+    failed read returns None, so the caller defers instead of signing with a
+    counter it did not measure.
 
     Args:
         node: A Node instance with account access.
         block: The block to read. Defaults to ``node.latest_block``.
 
     Returns:
-        The account counter at the block.
+        The account counter at the block, or None when it cannot be read.
     """
     latest_block = block if block is not None else node.latest_block
     if latest_block is None:
-        return 0
+        return None
     try:
         account = latest_block.accounts.get_account(
             address=validator_account_address(node.storage_public_key_bytes),
@@ -262,7 +264,7 @@ def _chain_counter(node: Node, block=None) -> int:
         )
         return account.counter if account is not None else 0
     except Exception:
-        return 0
+        return None
 
 
 # A counter reservation older than this many blocks is treated as lost and
@@ -271,7 +273,7 @@ def _chain_counter(node: Node, block=None) -> int:
 COUNTER_RESERVATION_BLOCKS = 64
 
 
-def _reserve_counter(node: Node, height: int) -> int:
+def _reserve_counter(node: Node, height: int) -> int | None:
     """Take the next unused transaction counter for this account.
 
     Coupons and claims share one key. A counter stays reserved until the
@@ -283,9 +285,12 @@ def _reserve_counter(node: Node, height: int) -> int:
         height: The block height at which the reservation is taken.
 
     Returns:
-        The counter to sign the next transaction with.
+        The counter to sign the next transaction with, or None when the
+        chain counter cannot be read.
     """
     chain = _chain_counter(node)
+    if chain is None:
+        return None
     reserved = getattr(node, "storage_counter_reserved_at", None)
     if reserved is None:
         reserved = {}
@@ -340,6 +345,8 @@ def _prune_counters(node: Node, head) -> None:
     if not outstanding:
         return
     chain = _chain_counter(node)
+    if chain is None:
+        return
     reserved = getattr(node, "storage_counter_reserved_at", None) or {}
     kept: list[int] = []
     for counter in outstanding:
@@ -460,7 +467,7 @@ def _block_rate(node: Node, block) -> Fraction | None:
         rate = calculate_rate_fraction(block)
     except Exception:
         return None
-    if rate <= 0:
+    if rate is None or rate <= 0:
         return None
     return rate
 
@@ -517,12 +524,11 @@ def _expected_life_blocks(node: Node) -> int | None:
     return held // losses
 
 
-def _default_premium(node: Node, block, principal: int) -> int:
+def _default_premium(node: Node, block, principal: int) -> int | None:
     """Return the per-block insurance premium for a would-be claim bond.
 
-    A failed read prices the premium at zero. The coupon and the redemption
-    price dominate the comparison, so a missing premium does not hide the
-    larger cost.
+    The premium prices the bond's expected default. A failed read returns
+    None, so the caller does not finance a bond whose cost it cannot state.
 
     Args:
         node: A Node instance with the storage account.
@@ -530,12 +536,12 @@ def _default_premium(node: Node, block, principal: int) -> int:
         principal: The bond principal.
 
     Returns:
-        The per-block premium, or 0 when it cannot be measured.
+        The per-block premium, or None when it cannot be measured.
     """
     try:
         treasury = block.accounts.get_account(TREASURY_ADDRESS, node)
         if treasury is None:
-            return 0
+            return None
         record = load_user_record(
             node,
             treasury.data,
@@ -550,9 +556,9 @@ def _default_premium(node: Node, block, principal: int) -> int:
             defaulted=defaulted,
             block=block,
         )
-        return fee or 0
+        return fee
     except Exception:
-        return 0
+        return None
 
 
 # Policy: the most rate points the estimate fits. The horizon is measured, so
@@ -694,6 +700,8 @@ def _bond_is_cheaper(node: Node, block, claim_fee: int) -> bool:
     if redemption_price is None:
         return False
     premium = _default_premium(node, block, principal)
+    if premium is None:
+        return False
     return (payment + premium) * expected_life + redemption_price < claim_fee
 
 
@@ -782,6 +790,8 @@ def _send_coupons(
         return 0
     _prune_counters(node, head)
     chain = _chain_counter(node)
+    if chain is None:
+        return 0
     if any(
         counter >= chain
         for counter in getattr(node, "storage_outstanding_counters", None) or ()
@@ -828,6 +838,8 @@ def _send_coupons(
             continue
         amount = blocks * payment
         counter = _reserve_counter(node, head.height)
+        if counter is None:
+            break
         try:
             send_transaction(node, _coupon_tx(node, bond_id, amount, counter))
         except Exception as exc:
@@ -911,6 +923,8 @@ def _send_redeems(node: Node, head, balance: int, book: dict) -> int:
         return 0
     _prune_counters(node, head)
     chain = _chain_counter(node)
+    if chain is None:
+        return 0
     if any(
         counter >= chain
         for counter in getattr(node, "storage_outstanding_counters", None) or ()
@@ -940,6 +954,8 @@ def _send_redeems(node: Node, head, balance: int, book: dict) -> int:
             )
             continue
         counter = _reserve_counter(node, head.height)
+        if counter is None:
+            break
         try:
             send_transaction(
                 node, _redeem_tx(node, row["bond_id"], price, counter)
@@ -1149,6 +1165,11 @@ def _send_batch(
         _prune_counters(node, sent)
         if counter is None:
             counter = _reserve_counter(node, sent.height)
+            if counter is None:
+                node.logger.info(
+                    "Claim worker: cannot read the chain counter; deferring"
+                )
+                return None, tx_bytes
         # Measure the cash build first: the mode is one small integer either
         # way, so its encoded size is the same as the financed build.
         cash_entries = _with_mode(entries, 1)
@@ -1284,11 +1305,11 @@ def _claim_step(
     band = node.storage_claim_band
     interval = fair_interval(head)
     retry = head.height + (interval or 1)
-    try:
-        calculate_discount_rate(head, node)
-    except Exception:
-        pass
-    rate = calculate_rate_fraction(head)
+    rate = _block_rate(node, head)
+    if rate is None:
+        for storage_id in ids:
+            queue_push(queue, storage_id, retry)
+        return []
     cost = claim_cost(node.storage_claim_bid, bytes_per_claim, band)
     service = claim_service(cost, rate)
     records: list[tuple[bytes, StorageRecord]] = []
@@ -1586,10 +1607,6 @@ def claim_storage(node: Node) -> None:
 
             losses = (node.storage_lane_losses, node.storage_lane_blocks_held)
             try:
-                try:
-                    calculate_discount_rate(head, node)
-                except Exception:
-                    pass
                 rate = _block_rate(node, head) or Fraction(0)
                 book = build_bond_book(
                     bonds=bonds,
@@ -1637,11 +1654,12 @@ def claim_storage(node: Node) -> None:
                 spent = _send_redeems(node, head, balance, book)
                 _send_coupons(node, head, bonds, max(0, balance - spent), book)
 
-            if fair is not None and need(len(held), fair) > capacity_min(capacity, head.height, fair):
-                try:
-                    discount_rate = calculate_discount_rate(head, node)
-                except ValueError:
-                    discount_rate = 0.0
+            discount_rate = calculate_discount_rate(head, node)
+            if (
+                fair is not None
+                and discount_rate is not None
+                and need(len(held), fair) > capacity_min(capacity, head.height, fair)
+            ):
                 cost = claim_cost(
                     node.storage_claim_bid, bytes_per_claim, band
                 )
