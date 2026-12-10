@@ -16,11 +16,12 @@ from astreum.storage.exprs import get_expr, get_expr_list
 from astreum.storage.radix import RadixTree, get_from_radix_tree
 from astreum.consensus.constants import PROVIDERS_PER_RECORD, STORAGE_ADDRESS
 from astreum.consensus.transaction.model import Transaction
+from astreum.consensus.transaction.deferred import TransactionDeferred
 from astreum.consensus.transaction.storage.model import StorageLane, StorageRecord
 from astreum.crypto.merkle import create_merkle_tree
 from astreum.expression.helpers import get_expr_builtin_tag
 
-class UnresolvedRecordExpr(Exception):
+class UnresolvedRecordExpr(TransactionDeferred):
     """An expr the record walk had to follow could not be fetched."""
 
     def __init__(self, expr_id: bytes):
@@ -415,7 +416,9 @@ def handle_storage_initial_contract(
                 node, transaction.expr(), contact=block.contact, block_hash=block_scope(block)
             )
             # The sender id is an opaque pointer; its head, the credential,
-            # is not part of the transaction tree. Only other misses fail.
+            # is not part of the transaction tree. Any other miss means the
+            # sender named a cell the chain does not hold, which is the
+            # sender's fault.
             if [expr_hash for expr_hash in missed if expr_hash != transaction.sender]:
                 return None
             data_head = transaction.data.head
@@ -428,22 +431,26 @@ def handle_storage_initial_contract(
                 node, list_expr, contact=block.contact, block_hash=block_scope(block)
             )
             if missed:
-                return None
+                raise TransactionDeferred("storage list cells are not resolvable")
         else:
             list_expr = get_expr_list(
                 node, expr_list_id, contact=block.contact, **_scope(block_scope(block))
             )
             if list_expr is None:
+                # The sender named a list that no block holds. That is the
+                # sender's fault, not a fetch miss on this node.
                 return None
-            list_items, _ = resolve_list_exprs(
+            list_items, missed = resolve_list_exprs(
                 node, list_expr, contact=block.contact, block_hash=block_scope(block)
             )
+            if missed:
+                raise TransactionDeferred("storage list cells are not resolvable")
 
         total_bytes = 0
         for item in list_items:
             item_size = storage_walk_size(node, block, item)
             if item_size is None:
-                return None
+                raise TransactionDeferred("storage item cells are not resolvable")
             total_bytes += item_size
 
         storage_cost = calculate_storage_fee(block, total_bytes)
@@ -453,5 +460,7 @@ def handle_storage_initial_contract(
         storage_account.balance += storage_cost
         sender_account.balance -= storage_cost
         return storage_cost
+    except TransactionDeferred:
+        raise
     except Exception:
         return None

@@ -329,6 +329,13 @@ class Fork:
                     node.logger.debug("Fork verify skipping slow pass for self-validated block=%s", _hex(heavy_pending.expr_id))
                 else:
                     verified, reason = verify_block_transactions(node, heavy_pending)
+                    if verified is None:
+                        node.logger.info(
+                            "Block verification deferred block=%s reason=%s",
+                            _hex(heavy_pending.expr_id),
+                            reason,
+                        )
+                        return False
                     if not verified:
                         self.malicious_block_hash = (
                             heavy_pending.expr_id
@@ -359,6 +366,13 @@ class Fork:
                     node.logger.debug("Fork verify skipping slow pass for self-validated anchor=%s", _hex(heavy_pending.expr_id))
                 else:
                     verified, reason = verify_block_transactions(node, heavy_pending)
+                    if verified is None:
+                        node.logger.info(
+                            "Block verification deferred block=%s reason=%s",
+                            _hex(heavy_pending.expr_id),
+                            reason,
+                        )
+                        return False
                     if not verified:
                         self.malicious_block_hash = (
                             heavy_pending.expr_id

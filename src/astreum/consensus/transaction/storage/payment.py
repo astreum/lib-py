@@ -11,6 +11,7 @@ from astreum.expression.encoding import decode_expr_from_bytes
 from astreum.expression import ZERO32, NIL
 from astreum.storage.radix import get_from_radix_tree_with_block, put_in_radix_tree
 from astreum.consensus.transaction.model import Transaction
+from astreum.consensus.transaction.deferred import TransactionDeferred
 from astreum.consensus.transaction.storage.initial import block_scope, storage_walk_size
 from astreum.consensus.constants import PROVIDERS_PER_RECORD, TREASURY_ADDRESS
 from astreum.consensus.transaction.storage.difficulty import (
@@ -254,13 +255,21 @@ def _parse_header(
         Link(Int(prepay_blocks), Link(<claims list>, NIL))
 
     Returns ``(prepay_blocks, claims_head)`` or None. A negative or
-    non-integer prepayment fails the whole transaction.
+    non-integer prepayment fails the whole transaction. A header cell the
+    node cannot fetch raises ``TransactionDeferred``.
+
+    Raises:
+        TransactionDeferred: A header cell is not resolvable on this node.
     """
     scope = block_scope(block)
     header, missed = resolve_list_exprs(
         node, payload, contact=block.contact, block_hash=scope
     )
-    if missed or len(header) != 2:
+    if missed:
+        raise TransactionDeferred(
+            f"claim header has {len(missed)} unresolved cell(s)"
+        )
+    if len(header) != 2:
         return None
     prepay_node, claims_node = header
     try:
@@ -305,7 +314,12 @@ def handle_storage_payment_contract(
     gross payouts of the valid claims; 0 means no claim was valid. ``items``
     is ``(mode, weight)`` for every payload item in payload order. An item
     that does not parse is recorded as cash, ``(1, weight)``. A malformed
-    header returns ``(0, 0, [])``, which fails the transaction.
+    header returns ``(0, 0, [])``, which fails the transaction. A cell the
+    node cannot fetch raises ``TransactionDeferred``: the transaction is not
+    included and the sender is not charged.
+
+    Raises:
+        TransactionDeferred: A claim cell is not resolvable on this node.
     """
     try:
         header = _parse_header(payload, node, block)
@@ -317,14 +331,16 @@ def handle_storage_payment_contract(
             node, claims_head, contact=block.contact, block_hash=block_scope(block)
         )
         if missed:
-            return 0, prepay_blocks, []
+            raise TransactionDeferred(
+                f"claim list has {len(missed)} unresolved cell(s)"
+            )
 
         parsed_claims: list[Claim] = []
         items: list[tuple[int, int]] = []
         for claim_node in claims_nodes:
             weight = storage_walk_size(node, block, claim_node)
             if weight is None:
-                return 0, prepay_blocks, []
+                raise TransactionDeferred("claim cell is not resolved")
             parsed = _parse_claim(claim_node, node, block.contact, block_scope(block))
             if parsed is None:
                 items.append((1, weight))
@@ -399,5 +415,7 @@ def handle_storage_payment_contract(
                 )
 
         return minted, prepay_blocks, items
+    except TransactionDeferred:
+        raise
     except Exception:
         return 0, 0, []

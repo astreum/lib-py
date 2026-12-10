@@ -21,6 +21,7 @@ from astreum.consensus.models.receipt import Receipt
 from astreum.consensus.block.create import create_block
 from astreum.consensus.block.encoding.expr import get_block_expr
 from astreum.consensus.transaction import apply_transaction_obj
+from astreum.consensus.transaction.deferred import TransactionDeferred
 from astreum.consensus.transaction.auth import verify_transaction
 from astreum.consensus.transaction.from_storage import (
     get_block_transaction_senders,
@@ -89,7 +90,7 @@ def _fetch_new_nodes(
         node.logger.debug("Block verify batch fetch failed root=%s error=%s", _hex(root_hash), exc)
 
 
-def verify_block_transactions(node: Any, block: Any) -> tuple[bool, Optional[str]]:
+def verify_block_transactions(node: Any, block: Any) -> tuple[bool | None, Optional[str]]:
     """Verify receipts, transactions, and accounts hashes for this block.
 
     Args:
@@ -97,7 +98,9 @@ def verify_block_transactions(node: Any, block: Any) -> tuple[bool, Optional[str
         block: The block to verify.
 
     Returns:
-        Tuple of (success, error_message).
+        Tuple of (success, error_message). ``None`` means the node could not
+        read a cell the block needs, so the block is neither accepted nor
+        rejected and verification is retried later.
     """
     if node is None:
         raise ValueError("node required for block verification")
@@ -431,6 +434,12 @@ def verify_block_transactions(node: Any, block: Any) -> tuple[bool, Optional[str
             return False, f"invalid base fee tx={_hex(tx_hash)}"
         try:
             apply_transaction_obj(node, work_block, transaction)
+        except TransactionDeferred as exc:
+            node.logger.info(
+                "Block verify deferred block=%s tx=%s reason=%s",
+                _hex(block.expr_id), _hex(tx_hash), exc,
+            )
+            return None, f"deferred: {exc}"
         except Exception as exc:
             node.logger.debug(
                 "Block verify apply failed block=%s tx=%s error=%s",

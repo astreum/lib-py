@@ -20,6 +20,7 @@ from astreum.consensus.block.encoding.decode import (
     get_previous_block_hash_local,
 )
 from astreum.consensus.transaction import Transaction, apply_transaction_obj
+from astreum.consensus.transaction.deferred import TransactionDeferred
 from astreum.consensus.transaction.from_storage import get_block_transaction_senders
 from astreum.consensus.transaction.auth import verify_transaction
 from astreum.consensus.account.model import ACCOUNT_SHAPE
@@ -154,7 +155,9 @@ def _apply_pending_transactions(
 
     A transaction whose account verifier does not return 0x01 is dropped
     without effects. On NotImplementedError, the current transaction and the
-    unapplied tail go back to the queue, in order.
+    unapplied tail go back to the queue, in order. On TransactionDeferred,
+    the node could not read a cell the transaction names: the transaction is
+    put back and retried on a later pass, with no receipt and no fee.
 
     Args:
         node: The node that holds the queue.
@@ -173,6 +176,14 @@ def _apply_pending_transactions(
                 )
                 continue
             apply_transaction_obj(node, block, current_tx)
+        except TransactionDeferred as exc:
+            node.logger.info(
+                "Transaction %s deferred: %s", current_tx.hash.hex(), exc
+            )
+            for rest in pending[index:]:
+                node._validation_transaction_queue.put(rest)
+            time.sleep(0.5)
+            break
         except NotImplementedError:
             tx_hex = current_tx.hash
             node.logger.warning("Transaction %s unsupported; re-queued", tx_hex)

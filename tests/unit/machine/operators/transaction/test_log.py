@@ -82,13 +82,15 @@ class TestTxLogOperator(unittest.TestCase):
         self.assertEqual(len(self.fee_calls), 1)
         self.assertFalse(hasattr(self.block, 'pending_storage_contracts'))
 
-    def test_unsizable_log_fails_the_operator(self):
+    def test_unsizable_log_defers_the_operator(self):
+        from astreum.consensus.transaction.deferred import TransactionDeferred
+
         with mock.patch(
             'astreum.machine.operators.transaction.log.storage_walk_fee',
             return_value=None,
         ):
             expr, _ = parse(tokenize("('value tx.log)"))
-            with self.assertRaises(RuntimeError):
+            with self.assertRaises(TransactionDeferred):
                 self.machine.run(expr=expr)
         self.assertEqual(self.machine.logs, [])
 

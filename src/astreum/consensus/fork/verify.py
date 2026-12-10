@@ -81,6 +81,13 @@ def verify_fork(node: Any, head_id: bytes) -> bool:
             update_fork(node, head_id, {"transactions_verified_up_to": current_hash})
         else:
             verified, reason = verify_block_transactions(node, block)
+            if verified is None:
+                node.logger.info(
+                    "Block verification deferred block=%s reason=%s",
+                    _hex(block.expr_id) if isinstance(block.expr_id, (bytes, bytearray)) else str(current_hash),
+                    reason,
+                )
+                return False
             if verified:
                 update_fork(node, head_id, {"transactions_verified_up_to": current_hash})
             else:

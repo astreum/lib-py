@@ -11,6 +11,7 @@ from astreum.storage.radix import RadixTree, get_from_radix_tree, put_in_radix_t
 from astreum.consensus.constants import STORAGE_ADDRESS, TREASURY_ADDRESS
 from astreum.consensus.account import create_account
 from astreum.consensus.models.receipt import STATUS_FAILED, STATUS_SUCCESS, Receipt
+from astreum.consensus.transaction.deferred import TransactionDeferred
 from astreum.consensus.block.rate import calculate_rate_fraction, calculate_storage_fee
 from astreum.crypto.bloom_search import make_involved_variants, make_search_variants
 from astreum.consensus.transaction.code import TransactionCode
@@ -577,15 +578,20 @@ def _apply_tx_effects(
                             if nodes[0].head_hash is not None
                             else nodes[0].head.hash()
                         )
-                        initial_contract_storage_fee = handle_storage_initial_contract(
-                            node=node,
-                            block=block,
-                            transaction=transaction,
-                            sender_account=sender_account,
-                            storage_account=storage_account,
-                            expr_list_id=expr_list_id,
-                            current_fees=tx_fee + transfer_amount,
-                        )
+                        try:
+                            initial_contract_storage_fee = handle_storage_initial_contract(
+                                node=node,
+                                block=block,
+                                transaction=transaction,
+                                sender_account=sender_account,
+                                storage_account=storage_account,
+                                expr_list_id=expr_list_id,
+                                current_fees=tx_fee + transfer_amount,
+                            )
+                        except TransactionDeferred:
+                            if not nested:
+                                _rollback()
+                            raise
                         if initial_contract_storage_fee is None:
                             receipt_status = STATUS_FAILED
                 if transfer_amount > 0:
@@ -598,16 +604,21 @@ def _apply_tx_effects(
                 pass
             else:
                 if receipt_status == STATUS_SUCCESS:
-                    minted, prepay_blocks, claim_items = (
-                        handle_storage_payment_contract(
-                            node=node,
-                            block=block,
-                            transaction=transaction,
-                            sender_account=sender_account,
-                            storage_account=storage_account,
-                            payload=transaction.data,
+                    try:
+                        minted, prepay_blocks, claim_items = (
+                            handle_storage_payment_contract(
+                                node=node,
+                                block=block,
+                                transaction=transaction,
+                                sender_account=sender_account,
+                                storage_account=storage_account,
+                                payload=transaction.data,
+                            )
                         )
-                    )
+                    except TransactionDeferred:
+                        if not nested:
+                            _rollback()
+                        raise
                     if minted == 0:
                         receipt_status = STATUS_FAILED
                 # The fee split is applied after the receipt prices the fee.
@@ -740,6 +751,8 @@ def _apply_tx_effects(
             exclude=(transaction.sender,),
         )
         if transaction_storage_fee is None:
+            # The transaction's own tree references a cell it does not carry.
+            # That is the sender's fault, so the transaction fails.
             receipt_status = STATUS_FAILED
         else:
             current_storage_fee += transaction_storage_fee
@@ -752,28 +765,25 @@ def _apply_tx_effects(
         logs_expr = exprs_to_linked_expr(collected_logs)
         logs_storage_fee = storage_walk_fee(node, block, logs_expr)
         if logs_storage_fee is None:
+            raise TransactionDeferred("log cells are not resolvable")
+        current_storage_fee += logs_storage_fee
+        if not nested and sender_account.balance < _cash_due():
             receipt_status = STATUS_FAILED
-        else:
-            current_storage_fee += logs_storage_fee
-            if not nested and sender_account.balance < _cash_due():
-                receipt_status = STATUS_FAILED
 
     # New account: the sender pays for its cell before the balance is deducted.
     # (to_expr, not expr(): expr() caches, and the account changes later.)
     if is_recipient_new:
         new_account_fee = storage_walk_fee(node, block, recipient_account.to_expr())
         if new_account_fee is None:
-            receipt_status = STATUS_FAILED
-        else:
-            current_storage_fee += new_account_fee
+            raise TransactionDeferred("new account cells are not resolvable")
+        current_storage_fee += new_account_fee
 
     # New sender: it pays for its own cell, as for a new recipient.
     if sender_is_new:
         new_sender_fee = storage_walk_fee(node, block, sender_account.to_expr())
         if new_sender_fee is None:
-            receipt_status = STATUS_FAILED
-        else:
-            current_storage_fee += new_sender_fee
+            raise TransactionDeferred("new sender cells are not resolvable")
+        current_storage_fee += new_sender_fee
 
     # Receipt — top-level only. Its own fee is part of its storage_fee, which
     # changes its size, so the fee is a fixed point.
@@ -807,8 +817,7 @@ def _apply_tx_effects(
             node, block, _build_receipt, current_storage_fee, named
         )
         if receipt is None:
-            receipt_status = STATUS_FAILED
-            receipt = _build_receipt(current_storage_fee)
+            raise TransactionDeferred("receipt cells are not resolvable")
         current_storage_fee = receipt.storage_fee
 
         # Claim issuance: the claim items carry the payment mode, and the
@@ -818,6 +827,12 @@ def _apply_tx_effects(
         if claim_elects_fee and receipt_status == STATUS_SUCCESS:
             claim_fee = receipt.storage_fee
             claim_rate = calculate_rate_fraction(block)
+            if claim_rate is None and any(
+                mode == 0 for mode, _weight in claim_items
+            ):
+                if not nested:
+                    _rollback()
+                raise TransactionDeferred("claim rate is not available")
             if transaction.amount != 0:
                 receipt_status = STATUS_FAILED
                 transfer_amount = 0
@@ -1029,7 +1044,13 @@ def apply_transaction(node: Any, block: object, transaction_hash: bytes) -> None
         block: The block to apply to.
         transaction_hash: The transaction hash.
 
-    Returns: None
+    Returns:
+        None
+
+    Raises:
+        TransactionDeferred: The node could not read a cell the transaction
+            names. The block is restored, no receipt is written, and the
+            caller retries the transaction later.
     """
     # A verified block's transactions are asked from its provider.
     block_hash = block.expr_id
@@ -1037,7 +1058,7 @@ def apply_transaction(node: Any, block: object, transaction_hash: bytes) -> None
     transaction = get_transaction_from_storage(
         node, transaction_hash, contact=block.contact, **scope
     )
-    _apply_tx_effects(node, block, transaction, transaction_hash)
+    _apply_with_restore(node, block, transaction, transaction_hash)
 
 
 def apply_transaction_obj(node: Any, block: object, transaction: Any) -> None:
@@ -1050,6 +1071,32 @@ def apply_transaction_obj(node: Any, block: object, transaction: Any) -> None:
         block: The block to apply to.
         transaction: The transaction object.
 
-    Returns: None
+    Returns:
+        None
+
+    Raises:
+        TransactionDeferred: The node could not read a cell the transaction
+            names. The block is restored, no receipt is written, and the
+            caller retries the transaction later.
     """
-    _apply_tx_effects(node, block, transaction, transaction.hash)
+    _apply_with_restore(node, block, transaction, transaction.hash)
+
+
+def _apply_with_restore(node: Any, block: object, transaction: Any, transaction_hash: bytes) -> None:
+    """Apply a transaction and restore the block when it is deferred.
+
+    Args:
+        node: The node.
+        block: The block to apply to.
+        transaction: The decoded transaction.
+        transaction_hash: The transaction hash.
+
+    Raises:
+        TransactionDeferred: The apply needs a cell this node cannot read.
+    """
+    snapshot = block.snapshot()
+    try:
+        _apply_tx_effects(node, block, transaction, transaction_hash)
+    except TransactionDeferred:
+        block.restore(snapshot)
+        raise

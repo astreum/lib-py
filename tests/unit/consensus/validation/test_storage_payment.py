@@ -310,6 +310,46 @@ class TestStoragePayment(unittest.TestCase):
         self.assertEqual(updated.lanes[0].winner, sender_pk)
         self.assertEqual(updated.lanes[0].block_hash, self.block.previous_block_hash)
 
+    def test_a_missed_claim_list_defers_without_a_receipt(self):
+        from astreum.consensus.transaction.deferred import TransactionDeferred
+        from astreum.consensus.transaction.storage import payment as payment_mod
+
+        sender_pk, _ = seed_sender_account(self.block, balance=1_000_000)
+        list_id = os.urandom(32)
+        record, slots = self._seed_storage_record(
+            list_id, last_payment_winner=sender_pk, new_size=100
+        )
+        sender_before = self.block.accounts.get_account(sender_pk, self.node).balance
+        with patch.object(payment_mod, "storage_walk_size", return_value=None):
+            with self.assertRaises(TransactionDeferred):
+                self._submit_claims(
+                    sender_pk, [self._valid_claim(record, slots, list_id)]
+                )
+        self.assertEqual(self.block.receipts, [])
+        sender_after = self.block.accounts.get_account(sender_pk, self.node).balance
+        self.assertEqual(sender_after, sender_before)
+
+    def test_an_unresolved_claim_header_defers_without_a_receipt(self):
+        from astreum.consensus.transaction.deferred import TransactionDeferred
+        from astreum.consensus.transaction.storage import payment as payment_mod
+
+        sender_pk, _ = seed_sender_account(self.block, balance=1_000_000)
+        list_id = os.urandom(32)
+        record, slots = self._seed_storage_record(
+            list_id, last_payment_winner=sender_pk, new_size=100
+        )
+        sender_before = self.block.accounts.get_account(sender_pk, self.node).balance
+        with patch.object(
+            payment_mod, "resolve_list_exprs", return_value=([], [b"\x00" * 32])
+        ):
+            with self.assertRaises(TransactionDeferred):
+                self._submit_claims(
+                    sender_pk, [self._valid_claim(record, slots, list_id)]
+                )
+        self.assertEqual(self.block.receipts, [])
+        sender_after = self.block.accounts.get_account(sender_pk, self.node).balance
+        self.assertEqual(sender_after, sender_before)
+
     def test_payment_keeps_slots_root_count_size_and_creation(self):
         sender_pk, _ = seed_sender_account(self.block, balance=1_000_000)
         list_id = os.urandom(32)
@@ -1316,7 +1356,9 @@ class TestStoragePayment(unittest.TestCase):
         self.assertIsNone(self.block.accounts.get_account(pk, self.node))
         self.assertEqual(self._state(), before)
 
-    def test_new_sender_missing_cell_fee_is_rejected(self):
+    def test_new_sender_missing_cell_fee_defers(self):
+        from astreum.consensus.transaction.deferred import TransactionDeferred
+
         pk = _new_key()
         _, claim = self._incumbent_claim(pk)
         before = self._state()
@@ -1330,7 +1372,7 @@ class TestStoragePayment(unittest.TestCase):
             return real_fee(node, block, expr, **kwargs)
 
         with patch.object(apply_module, "storage_walk_fee", side_effect=no_fee_for_sender) as fee:
-            with self.assertRaisesRegex(ValueError, "new sender claim failed"):
+            with self.assertRaises(TransactionDeferred):
                 self._submit_claims(pk, [claim])
         self.assertIn(sender_cell, [c.args[2].hash() for c in fee.call_args_list])
         self.assertIsNone(self.block.accounts.get_account(pk, self.node))
