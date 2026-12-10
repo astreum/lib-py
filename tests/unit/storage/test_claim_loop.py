@@ -108,6 +108,7 @@ class TestClaimLoop(unittest.TestCase):
             height=height,
             tree=tree,
             accounts=SimpleNamespace(get_account=lambda address, node: account),
+            previous_block=SimpleNamespace(statistics=None),
         )
         return head
 
@@ -472,6 +473,35 @@ class TestClaimLoop(unittest.TestCase):
     def test_no_target_before_the_first_gap(self):
         self.assertIsNone(claim_mod._target_runway(self.node))
 
+    def test_block_rate_loads_and_attaches_the_parent(self):
+        head = SimpleNamespace(previous_block=None)
+        parent = SimpleNamespace()
+        with patch.object(claim_mod, "get_previous_block", lambda n, b: parent), \
+             patch.object(
+                 claim_mod, "calculate_rate_fraction", lambda b: Fraction(1, 100)
+             ):
+            self.assertEqual(
+                claim_mod._block_rate(self.node, head), Fraction(1, 100)
+            )
+        self.assertIs(head.previous_block, parent)
+
+    def test_block_rate_is_none_without_a_parent(self):
+        head = SimpleNamespace(previous_block=None)
+        with patch.object(claim_mod, "get_previous_block", lambda n, b: None):
+            self.assertIsNone(claim_mod._block_rate(self.node, head))
+
+    def test_block_rate_is_none_at_a_zero_rate(self):
+        head = SimpleNamespace(previous_block=SimpleNamespace())
+        with patch.object(
+            claim_mod, "calculate_rate_fraction", lambda b: Fraction(0)
+        ):
+            self.assertIsNone(claim_mod._block_rate(self.node, head))
+
+    def test_prepay_is_none_when_the_rate_is_unknown(self):
+        head = self._head(10)
+        with patch.object(claim_mod, "_block_rate", lambda n, b: None):
+            self.assertIsNone(claim_mod._prepay_blocks(self.node, head, 10))
+
     def _built(
         self,
         gap=None,
@@ -516,7 +546,9 @@ class TestClaimLoop(unittest.TestCase):
         ), patch(
             "astreum.consensus.transaction.send.send_transaction"
         ):
-            claim_mod._send_batch(self.node, head, [entry], 0, balance)
+            self.batch_result = claim_mod._send_batch(
+                self.node, head, [entry], 0, balance
+            )
         return build
 
     def _built_prepay(self, **kwargs):
@@ -563,6 +595,13 @@ class TestClaimLoop(unittest.TestCase):
             claim_mod._first_prepay_blocks(20, Fraction(0)), 0
         )
 
+    def test_first_prepay_solves_at_a_tiny_rate(self):
+        # The rate that priced the live bond. The linear step-down walks
+        # ~13.7M blocks; the half fee is 4,251 of 8,502.
+        self.assertEqual(
+            claim_mod._first_prepay_blocks(8502, Fraction(1, 41_104_126)), 4251
+        )
+
     def test_first_prepay_uses_the_measured_delay_as_a_floor(self):
         self.assertEqual(
             self._built_prepay(gap=None, delay=40, fee=1000), 40
@@ -579,8 +618,17 @@ class TestClaimLoop(unittest.TestCase):
     def test_prepay_stops_one_block_below_the_wall(self):
         self.assertEqual(self._built_prepay(gap=100, delay=10), 49)
 
-    def test_prepay_is_zero_at_a_zero_rate(self):
-        self.assertEqual(self._built_prepay(gap=10, rate=Fraction(0)), 0)
+    def test_a_financed_batch_defers_at_an_unknown_rate(self):
+        build = self._built(gap=10, balance=0, rate=Fraction(0))
+        self.assertIsNone(self.batch_result[0])
+        self.assertEqual(self.batch_result[1], 100)
+        self.assertEqual(build.call_count, 1)
+
+    def test_a_funded_batch_stays_cash_at_an_unknown_rate(self):
+        build = self._built(gap=10, balance=10**9, rate=Fraction(0), fee=0)
+        self.assertIsNotNone(self.batch_result[0])
+        self.assertEqual([claim[5] for claim in build.call_args.args[1]], [1])
+        self.assertEqual(build.call_count, 1)
 
     def test_a_bond_is_taken_when_it_is_cheaper_than_cash(self):
         # The pre-ceil coupon_payment is 22.99, so the payment is not a floor.

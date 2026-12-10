@@ -387,7 +387,7 @@ def _first_prepay_blocks(claim_fee: int, rate: Fraction) -> int:
     whose prepaid service is at most that share of the fee, below the
     chain's convergence wall. The continuous solution is
     ``fee_share / ((1 + fee_share) * rate)``; the integer payment ceiling
-    can push the service over the share, so the code steps down from that
+    can push the service over the share, so the code bisects below that
     point and checks the exact fixed point.
 
     Args:
@@ -406,28 +406,66 @@ def _first_prepay_blocks(claim_fee: int, rate: Fraction) -> int:
     )
     if target_service <= 0:
         return 0
-    # The continuous half-fee point: share / ((1 + share) * rate).
-    blocks = (
+    # The continuous half-fee point: share / ((1 + share) * rate), clamped
+    # below the convergence wall. ``blocks * payment`` is non-decreasing in
+    # ``blocks`` because the coupon fixed point is non-decreasing, so the
+    # valid counts are a prefix and the largest one is found by bisection.
+    continuous = (
         rate.denominator * share_numerator
         // ((share_numerator + share_denominator) * rate.numerator)
         - 1
     )
     wall = rate.denominator // (2 * rate.numerator) - 1
-    blocks = min(max(0, blocks), max(0, wall))
-    while blocks > 0:
+    low = 0
+    high = max(0, min(continuous, wall))
+    best = 0
+    while low <= high:
+        middle = (low + high) // 2
         terms = _claim_bond_terms(
             financed_total=claim_fee,
             rate=rate,
-            prepay_blocks=blocks,
+            prepay_blocks=middle,
             claim_fee=claim_fee,
         )
-        if terms is not None and blocks * terms[1] <= target_service:
-            return blocks
-        blocks -= 1
-    return 0
+        if terms is not None and middle * terms[1] <= target_service:
+            best = middle
+            low = middle + 1
+        else:
+            high = middle - 1
+    return best
 
 
-def _prepay_blocks(node: Node, block, claim_fee: int) -> int:
+def _block_rate(node: Node, block) -> Fraction | None:
+    """Return the block's discount rate, loading its parent when needed.
+
+    The rate is ``weighted_fees / weighted_balance`` from the previous
+    block's statistics. A block that was just loaded often has no parent
+    attached, so the parent is fetched on demand. ``None`` means the chain
+    cannot price a bond at this block, and a financed claim must not be sent.
+
+    Args:
+        node: A Node instance used to load the parent.
+        block: The block whose parent's statistics price the rate.
+
+    Returns:
+        The exact rate, or None when the parent is not loadable, the parent
+        has no statistics, or the rate is not positive.
+    """
+    if getattr(block, "previous_block", None) is None:
+        previous = get_previous_block(node, block)
+        if previous is None:
+            return None
+        block.previous_block = previous
+    try:
+        rate = calculate_rate_fraction(block)
+    except Exception:
+        return None
+    if rate <= 0:
+        return None
+    return rate
+
+
+def _prepay_blocks(node: Node, block, claim_fee: int) -> int | None:
     """Return the prepayment depth for a new claim header.
 
     The depth is the measured target runway when the claim gap is known.
@@ -442,14 +480,11 @@ def _prepay_blocks(node: Node, block, claim_fee: int) -> int:
         claim_fee: The claim's storage fee, the cash cost of the batch.
 
     Returns:
-        The non-negative prepayment in blocks.
+        The prepayment in blocks, or None when the rate cannot be priced.
     """
-    try:
-        rate = calculate_rate_fraction(block)
-    except Exception:
-        return 0
-    if rate <= 0:
-        return 0
+    rate = _block_rate(node, block)
+    if rate is None:
+        return None
     limit = max(0, rate.denominator // (2 * rate.numerator) - 1)
     target = _target_runway(node)
     if target is None:
@@ -632,11 +667,8 @@ def _bond_is_cheaper(node: Node, block, claim_fee: int) -> bool:
     expected_life = _expected_life_blocks(node)
     if expected_life is None or expected_life <= 0:
         return False
-    try:
-        rate = calculate_rate_fraction(block)
-    except Exception:
-        return False
-    if rate <= 0:
+    rate = _block_rate(node, block)
+    if rate is None:
         return False
     estimate = estimate_rate(node, block, expected_life)
     if estimate is None:
@@ -645,6 +677,8 @@ def _bond_is_cheaper(node: Node, block, claim_fee: int) -> bool:
     if projected_rate <= 0:
         return False
     prepay_blocks = _prepay_blocks(node, block, claim_fee)
+    if prepay_blocks is None:
+        return False
     terms = _claim_bond_terms(
         financed_total=claim_fee,
         rate=rate,
@@ -1135,18 +1169,30 @@ def _send_batch(
             financed = True
             reason = "expected rate"
         if financed:
-            entries = _with_mode(entries, 0)
-            tx = _build_multi_claim_tx(
-                node,
-                [entry[:6] for entry in entries],
-                node.storage_secret_key,
-                counter,
-                node.storage_claim_bid,
-                prepay_blocks=_prepay_blocks(node, sent, cash_share),
-                sender_node=sender_node,
-            )
-            tx_bytes = _tree_bytes(tx.expr())
-        else:
+            prepay_blocks = _prepay_blocks(node, sent, cash_share)
+            if prepay_blocks is None or prepay_blocks <= 0:
+                if balance < cash_share:
+                    _release_counter(node, counter)
+                    node.logger.info(
+                        "Claim worker: cannot price the claim bond; "
+                        "deferring %d claim(s)",
+                        len(entries),
+                    )
+                    return None, tx_bytes
+                financed = False
+            else:
+                entries = _with_mode(entries, 0)
+                tx = _build_multi_claim_tx(
+                    node,
+                    [entry[:6] for entry in entries],
+                    node.storage_secret_key,
+                    counter,
+                    node.storage_claim_bid,
+                    prepay_blocks=prepay_blocks,
+                    sender_node=sender_node,
+                )
+                tx_bytes = _tree_bytes(tx.expr())
+        if not financed:
             entries = cash_entries
         cost = (
             node.storage_claim_bid
@@ -1544,7 +1590,7 @@ def claim_storage(node: Node) -> None:
                     calculate_discount_rate(head, node)
                 except Exception:
                     pass
-                rate = calculate_rate_fraction(head)
+                rate = _block_rate(node, head) or Fraction(0)
                 book = build_bond_book(
                     bonds=bonds,
                     head=head,

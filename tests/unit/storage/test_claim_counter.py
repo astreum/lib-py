@@ -55,7 +55,13 @@ def _make_node(storage_public_key_bytes, accounts, chain_id=1):
         storage_public_key_bytes=storage_public_key_bytes,
         storage_secret_key=None,
         storage_claim_bid=1,
-        latest_block=SimpleNamespace(accounts=accounts, height=40),
+        latest_block=SimpleNamespace(
+            accounts=accounts,
+            height=40,
+            previous_block=SimpleNamespace(
+                statistics=SimpleNamespace(weighted_fees=1, weighted_balance=100)
+            ),
+        ),
         logger=SimpleNamespace(
             info=lambda *a, **k: None,
             warning=lambda *a, **k: None,
