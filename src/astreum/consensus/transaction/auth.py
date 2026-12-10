@@ -14,7 +14,16 @@ from astreum.consensus.constants import STORAGE_ADDRESS
 from astreum.consensus.transaction.code import TransactionCode
 from astreum.consensus.transaction.deferred import TransactionDeferred
 from astreum.consensus.verification.ed25519 import ED25519_AUTH_HASH
-from astreum.expression import Expr, NIL, ZERO32, bytes_, get_expr_builtin_tag, link
+from astreum.expression import (
+    Expr,
+    NIL,
+    ZERO32,
+    bytes_,
+    get_expr_builtin_tag,
+    link,
+    resolve_inner_exprs,
+)
+from astreum.expression.expr import TAG_BYTE_DECODINGS
 from astreum.expression.helpers import is_nil
 from astreum.expression.refs import ref_expr, stored_ref_target
 from astreum.machine import tokenize
@@ -225,6 +234,49 @@ def sender_id_from_cell(cell: Optional[Expr]) -> Optional[bytes]:
     return None
 
 
+def _normalize_typed_cells(root: Expr) -> int:
+    """Rewrite decoded typed cells to the parser's in-memory shape.
+
+    A cell decoded from storage carries its payload in ``head`` as a bytes
+    cell and leaves ``value`` unset. The parser builds the same cell with the
+    Python value in ``value`` and no head. The hashes are equal either way.
+    The auth machine compares values through ``value``, so the storage shape
+    must be normalised before a program runs.
+
+    Args:
+        root: The resolved expression tree to rewrite in place.
+
+    Returns:
+        The number of cells rewritten.
+    """
+    seen: set[int] = set()
+    stack = [root]
+    changed = 0
+    while stack:
+        expr = stack.pop()
+        if id(expr) in seen:
+            continue
+        seen.add(id(expr))
+        if expr.base != "link":
+            continue
+        if expr.tail is not None and expr.tail.base == "symbol" and expr.value is None:
+            decoder = TAG_BYTE_DECODINGS.get(expr.tail.value)
+            if decoder is not None and expr.head is not None and expr.head.base == "bytes":
+                try:
+                    expr.value = decoder(expr.head.value)
+                except Exception:
+                    pass
+                else:
+                    expr.head = None
+                    expr.head_hash = None
+                    changed += 1
+        if expr.head is not None:
+            stack.append(expr.head)
+        if expr.tail is not None:
+            stack.append(expr.tail)
+    return changed
+
+
 def load_verifier(
     node: Any,
     block: Any,
@@ -233,9 +285,10 @@ def load_verifier(
 ) -> Optional[Expr]:
     """Resolve ``(auth_algo_block auth_algo ref)`` to the verifier expression.
 
-    The ref is read locally, then the cell is fetched. A ``ZERO32`` locator
-    names the pre-genesis record: its cells are content addressed and every
-    node holds them from genesis, so the read needs no block routing.
+    The root cell is fetched, every inner cell is resolved, and decoded typed
+    cells are rewritten to the parser's shape. A shallow root binds no
+    definitions, and a decoded number keeps its payload behind a hash, so both
+    steps are needed before the auth machine can run the program.
 
     Args:
         node: The node to fetch from.
@@ -244,21 +297,35 @@ def load_verifier(
         auth_algo_block: The block whose record holds the verifier.
 
     Returns:
-        The verifier expression, or None when the ref does not resolve. A
-        miss here does not say whose fault it is: the caller decides. A
-        locator the chain supplied is read locally and deferred; a locator a
-        transaction supplied is the sender's.
+        The verifier expression, or None when the ref does not resolve or a
+        cell below it cannot be read. A miss here does not say whose fault it
+        is: the caller decides. A locator the chain supplied is read locally
+        and deferred; a locator a transaction supplied is the sender's.
     """
     target = stored_ref_target(ref_expr(auth_algo_block, auth_algo))
     if target is None:
         return None
     block_id, expr_id = target
     if block_id == ZERO32:
-        resolved = get_expr(node, expr_id, local=True)
-        if resolved is None:
-            resolved = get_expr(node, expr_id)
-        return resolved
-    return get_expr(node, expr_id, block_hash=block_id)
+        verifier = get_expr(node, expr_id, local=True)
+        if verifier is None:
+            verifier = get_expr(node, expr_id)
+        scope = {}
+    else:
+        verifier = get_expr(node, expr_id, block_hash=block_id)
+        scope = {"block_hash": block_id}
+    if verifier is None:
+        return None
+    _, missed = resolve_inner_exprs(node, verifier, **scope)
+    if missed:
+        node.logger.debug(
+            "Verifier read missed %d cell(s) (algo=%s)",
+            len(missed),
+            auth_algo.hex(),
+        )
+        return None
+    _normalize_typed_cells(verifier)
+    return verifier
 
 
 def definition_env(verifier: Expr) -> Env:

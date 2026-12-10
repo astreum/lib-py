@@ -506,5 +506,68 @@ class TestCredentialSender(unittest.TestCase):
         )
 
 
+class TestColdVerifier(unittest.TestCase):
+    """A verifier read cell by cell must still authorize."""
+
+    @staticmethod
+    def _store_cold(node, expr):
+        """Store every cell of *expr* the way a cold-storage read returns it."""
+        from astreum.expression.encoding import (
+            decode_expr_from_bytes,
+            encode_expr_to_bytes,
+        )
+        from astreum.expression.helpers import builtin_composite_payload
+
+        def walk(cell):
+            if cell.base == "link":
+                for child in (cell.head, cell.tail):
+                    if child is not None:
+                        walk(child)
+                payload = builtin_composite_payload(cell)
+                if payload is not None:
+                    node.hot_storage[payload.hash()] = payload
+            shallow = decode_expr_from_bytes(encode_expr_to_bytes(cell))
+            node.hot_storage[shallow.hash()] = shallow
+
+        walk(expr)
+        return expr.hash()
+
+    def test_a_shallow_verifier_authorizes(self):
+        node = _FakeNode()
+        algo = self._store_cold(node, constant_verifier(b"\x01"))
+        block = make_auth_block(node)
+        address = seed_account(block, algo, KEY)
+        valid, _ = verify_transaction(node, block, make_tx(address))
+        self.assertTrue(valid)
+
+    def test_a_shallow_verifier_that_does_arithmetic_authorizes(self):
+        node = _FakeNode()
+        verifier = parse_one(
+            "(((drop drop drop 2 2 + 4 is_eq '(0x01) '(0x00) if)"
+            " ed25519_auth def))"
+        )
+        algo = self._store_cold(node, verifier)
+        block = make_auth_block(node)
+        address = seed_account(block, algo, KEY)
+        valid, _ = verify_transaction(node, block, make_tx(address))
+        self.assertTrue(valid)
+
+    def test_a_verifier_with_a_missing_inner_cell_defers(self):
+        from astreum.consensus.transaction.deferred import TransactionDeferred
+        from astreum.expression.encoding import (
+            decode_expr_from_bytes,
+            encode_expr_to_bytes,
+        )
+
+        node = _FakeNode()
+        verifier = constant_verifier(b"\x01")
+        shallow = decode_expr_from_bytes(encode_expr_to_bytes(verifier))
+        node.hot_storage[shallow.hash()] = shallow
+        block = make_auth_block(node)
+        address = seed_account(block, shallow.hash(), KEY)
+        with self.assertRaises(TransactionDeferred):
+            verify_transaction(node, block, make_tx(address))
+
+
 if __name__ == "__main__":
     unittest.main()
