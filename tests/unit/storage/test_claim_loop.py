@@ -84,6 +84,7 @@ class TestClaimLoop(unittest.TestCase):
                 storage_claim_fee_window=64,
                 storage_claim_poll_seconds=2,
                 storage_target_return=0.0261,
+                ed25519_verify_cost=0,
             ),
             logger=logging.getLogger("test_claim_loop"),
         )
@@ -540,7 +541,7 @@ class TestClaimLoop(unittest.TestCase):
     ):
         self.node.storage_secret_key = object()
         self.node.storage_claim_bid = 1
-        self.node.config = SimpleNamespace(chain_id=1)
+        self.node.config = SimpleNamespace(chain_id=1, ed25519_verify_cost=0)
         self.node.storage_claim_gap = gap
         self.node.storage_claim_gap_count = 0 if gap is None else 1
         self.node.storage_claim_inclusion_delay = delay
@@ -742,7 +743,9 @@ class TestClaimLoop(unittest.TestCase):
 
     def _coupon_node(self, autopay=True, height=80):
         return SimpleNamespace(
-            config=SimpleNamespace(chain_id=1, storage_bond_autopay=autopay),
+            config=SimpleNamespace(
+                chain_id=1, storage_bond_autopay=autopay, ed25519_verify_cost=0
+            ),
             storage_public_key_bytes=A,
             storage_secret_key=object(),
             storage_claim_bid=0,
@@ -1039,7 +1042,7 @@ class TestClaimLoop(unittest.TestCase):
     def test_low_payout_batch_is_still_sent(self):
         self.node.storage_secret_key = object()
         self.node.storage_claim_bid = 1
-        self.node.config = SimpleNamespace(chain_id=1)
+        self.node.config = SimpleNamespace(chain_id=1, ed25519_verify_cost=0)
         head = self._head(10)
         self.node.latest_block = head
         tx = SimpleNamespace(hash=b"h", expr=lambda: None)
@@ -1057,7 +1060,7 @@ class TestClaimLoop(unittest.TestCase):
     def _send_one(self, payout, bid=10, tx_bytes=100, fee=lambda n: 0):
         self.node.storage_secret_key = object()
         self.node.storage_claim_bid = bid
-        self.node.config = SimpleNamespace(chain_id=1)
+        self.node.config = SimpleNamespace(chain_id=1, ed25519_verify_cost=0)
         head = self._head(10)
         self.node.latest_block = head
         entry = (A, b"slot", [b"\x00" * 32], 1, 0, 1, payout)

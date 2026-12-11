@@ -222,6 +222,8 @@ class TestSendBatch(unittest.TestCase):
         self.pk = _public_bytes(self.public)
         self.node = _make_node(self.pk, _AccountsStub())
         self.node.storage_secret_key = self.secret
+        # The auth term has its own tests; keep it out of the sizing cases.
+        self.node.config.ed25519_verify_cost = 0
         self.head = SimpleNamespace(height=40)
 
     def _entries(self, payout, count=1):
@@ -271,6 +273,19 @@ class TestSendBatch(unittest.TestCase):
         result, mock_send = self._send(self._entries(payout=1))
         self.assertIsNone(result)
         mock_send.assert_not_called()
+
+    def test_send_batch_below_the_auth_cost_is_dropped(self):
+        # The payout clears the fees but cannot pay the validator's auth run.
+        self.node.config.ed25519_verify_cost = 5000
+        result, mock_send = self._send(self._entries(payout=1000))
+        self.assertIsNone(result)
+        mock_send.assert_not_called()
+
+    def test_send_batch_that_covers_the_auth_cost_is_sent(self):
+        self.node.config.ed25519_verify_cost = 500
+        result, mock_send = self._send(self._entries(payout=1000))
+        self.assertIsInstance(result, InFlight)
+        mock_send.assert_called_once()
 
     def test_send_batch_below_cost_releases_the_reserved_counter(self):
         # A dropped batch is never broadcast, so its counter must go back.
@@ -778,7 +793,7 @@ class TestClaimBid(unittest.TestCase):
     def test_the_claim_tx_carries_the_head_bid(self):
         node = _make_node(b"\x01" * 32, _AccountsStub())
         node.storage_claim_bid = 7
-        node.config = NodeConfig(chain_id=1)
+        node.config = NodeConfig(chain_id=1, ed25519_verify_cost=0)
         head = SimpleNamespace(height=40)
         built = {}
 

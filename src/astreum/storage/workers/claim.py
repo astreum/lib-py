@@ -1215,10 +1215,14 @@ def _send_batch(
                 tx_bytes = _tree_bytes(tx.expr())
         if not financed:
             entries = cash_entries
+        # The validator charges the auth run for this transaction, and the
+        # payout must cover it. The fee is the configured verify cost.
+        auth_cost = max(0, int(node.config.ed25519_verify_cost))
         cost = (
             node.storage_claim_bid
             + storage_fee(tx_bytes)
             + storage_fee(_RECEIPT_OVERHEAD_BYTES)
+            + auth_cost
         )
         total_payout = sum(entry[6] for entry in entries)
         if total_payout <= cost:
