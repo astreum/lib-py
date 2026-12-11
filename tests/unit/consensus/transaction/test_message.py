@@ -182,7 +182,7 @@ class TestTransactionMessage(unittest.TestCase):
             secret_key=self.sender_key,
         )
         decoded, _ = self._roundtrip(tx)
-        apply_transaction_obj(self.node, self.block, decoded)
+        apply_transaction_obj(self.node, self.block, decoded, auth_eval=0)
         receipt = self.block.receipts[-1]
         self.assertEqual(receipt.status, STATUS_SUCCESS)
         self.assertEqual(

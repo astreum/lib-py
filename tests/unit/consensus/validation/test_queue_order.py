@@ -89,7 +89,7 @@ class TestApplyPendingTransactions(unittest.TestCase):
         third = SimpleNamespace(hash=b"\x03" * 32)
         applied = []
 
-        def apply(node, block, transaction):
+        def apply(node, block, transaction, *, auth_eval):
             applied.append(transaction)
             if transaction is second:
                 raise NotImplementedError
@@ -119,7 +119,7 @@ class TestApplyPendingTransactions(unittest.TestCase):
         third = SimpleNamespace(hash=b"\x03" * 32)
         applied = []
 
-        def apply(node, block, transaction):
+        def apply(node, block, transaction, *, auth_eval):
             applied.append(transaction)
             if transaction is second:
                 raise TransactionDeferred("cell not found")
@@ -154,7 +154,7 @@ class TestApplyPendingTransactions(unittest.TestCase):
                 raise TransactionDeferred("verifier not readable")
             return True, 0
 
-        def apply(node, block, transaction):
+        def apply(node, block, transaction, *, auth_eval):
             applied.append(transaction)
 
         node = _node()

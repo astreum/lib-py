@@ -195,6 +195,7 @@ def _apply_tx_effects(
     transaction_hash: bytes,
     *,
     nested: bool = False,
+    auth_eval: int = 0,
 ) -> Tuple[int, int, int, list]:
     """Apply a transaction's effects.
 
@@ -209,6 +210,10 @@ def _apply_tx_effects(
     empty account, or from the credential the transaction carries when it has
     one. Either account pays for its own cell. If that claim fails, the block
     is restored and ValueError is raised, so no account is created.
+
+    The execution fee is the auth fee plus the code processing fee.
+    *auth_eval* is the auth fee the gate already metered; a nested transaction
+    runs no gate, so it is ignored.
 
     Returns (receipt_status, execution_fee, storage_fee, collected_logs).
     """
@@ -252,9 +257,12 @@ def _apply_tx_effects(
     claim_items: list[tuple[int, int]] = []
     # The sender's bid. Consensus rejects a bid below 1, so it is read as is.
     bid = transaction.base_fee
-    # The base fee, plus the evaluation fee once a call has run: tx_fee already
-    # holds the execution, so it is charged once and counted once.
-    tx_fee = bid if not nested else 0
+    # The execution fee is the auth fee plus the code processing fee. The auth
+    # fee was metered before apply; the code fee is added when a call runs.
+    # tx_fee holds the base fee and the whole execution fee, so the sender is
+    # charged once and the receipt reports both parts once.
+    execution_fee = max(0, auth_eval) if not nested else 0
+    tx_fee = bid + execution_fee if not nested else 0
 
     # A claim's fee is elected by its amount when it applies: zero finances
     # its storage fee as a bond, an amount of at least that fee pays it. The
@@ -645,6 +653,7 @@ def _apply_tx_effects(
                     transaction=transaction,
                 )
                 current_evaluation_fee = int(used_eval)
+                execution_fee += current_evaluation_fee
                 tx_fee += current_evaluation_fee
                 if receipt_status != STATUS_SUCCESS:
                     transfer_amount = 0
@@ -798,13 +807,17 @@ def _apply_tx_effects(
             Returns:
                 The constructed Receipt.
             """
-            base_fee_value = min(bid, tx_fee)
+            # The execution fee is the auth run plus the code run. A sender
+            # that cannot pay the full bill sees it clamped to what was taken;
+            # the base fee is the rest.
+            execution_fee_value = min(execution_fee, tx_fee)
+            base_fee_value = tx_fee - execution_fee_value
             return Receipt(
                 transaction_hash=transaction_hash,
                 base_fee=base_fee_value,
                 storage_fee=storage_fee,
                 data_fee=current_data_fee,
-                execution_fee=tx_fee - base_fee_value,
+                execution_fee=execution_fee_value,
                 status=receipt_status,
                 logs_hash=logs_expr.hash(),
                 mint=minted if receipt_status == STATUS_SUCCESS else 0,
@@ -1034,7 +1047,13 @@ def _apply_tx_effects(
     return receipt_status, current_evaluation_fee, storage_fee, collected_logs
 
 
-def apply_transaction(node: Any, block: object, transaction_hash: bytes) -> None:
+def apply_transaction(
+    node: Any,
+    block: object,
+    transaction_hash: bytes,
+    *,
+    auth_eval: int = 0,
+) -> None:
     """Apply a transaction, collecting results on *block*.
 
     This is the top-level entry point used by block verification / production.
@@ -1043,6 +1062,7 @@ def apply_transaction(node: Any, block: object, transaction_hash: bytes) -> None
         node: The node.
         block: The block to apply to.
         transaction_hash: The transaction hash.
+        auth_eval: The eval units the auth gate metered for this transaction.
 
     Returns:
         None
@@ -1058,10 +1078,12 @@ def apply_transaction(node: Any, block: object, transaction_hash: bytes) -> None
     transaction = get_transaction_from_storage(
         node, transaction_hash, contact=block.contact, **scope
     )
-    _apply_with_restore(node, block, transaction, transaction_hash)
+    _apply_with_restore(node, block, transaction, transaction_hash, auth_eval=auth_eval)
 
 
-def apply_transaction_obj(node: Any, block: object, transaction: Any) -> None:
+def apply_transaction_obj(
+    node: Any, block: object, transaction: Any, *, auth_eval: int
+) -> None:
     """Apply an already-decoded Transaction.
 
     This is the whole-message path without re-parsing or fetching from storage.
@@ -1070,6 +1092,8 @@ def apply_transaction_obj(node: Any, block: object, transaction: Any) -> None:
         node: The node.
         block: The block to apply to.
         transaction: The transaction object.
+        auth_eval: The eval units the auth gate metered for this transaction.
+            The gate runs before apply, so the caller always has the number.
 
     Returns:
         None
@@ -1079,10 +1103,19 @@ def apply_transaction_obj(node: Any, block: object, transaction: Any) -> None:
             names. The block is restored, no receipt is written, and the
             caller retries the transaction later.
     """
-    _apply_with_restore(node, block, transaction, transaction.hash)
+    _apply_with_restore(
+        node, block, transaction, transaction.hash, auth_eval=auth_eval
+    )
 
 
-def _apply_with_restore(node: Any, block: object, transaction: Any, transaction_hash: bytes) -> None:
+def _apply_with_restore(
+    node: Any,
+    block: object,
+    transaction: Any,
+    transaction_hash: bytes,
+    *,
+    auth_eval: int = 0,
+) -> None:
     """Apply a transaction and restore the block when it is deferred.
 
     Args:
@@ -1090,13 +1123,16 @@ def _apply_with_restore(node: Any, block: object, transaction: Any, transaction_
         block: The block to apply to.
         transaction: The decoded transaction.
         transaction_hash: The transaction hash.
+        auth_eval: The eval units the auth gate metered for this transaction.
 
     Raises:
         TransactionDeferred: The apply needs a cell this node cannot read.
     """
     snapshot = block.snapshot()
     try:
-        _apply_tx_effects(node, block, transaction, transaction_hash)
+        _apply_tx_effects(
+            node, block, transaction, transaction_hash, auth_eval=auth_eval
+        )
     except TransactionDeferred:
         block.restore(snapshot)
         raise

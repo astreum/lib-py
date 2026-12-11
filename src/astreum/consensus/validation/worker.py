@@ -169,13 +169,13 @@ def _apply_pending_transactions(
     """
     for index, current_tx in enumerate(pending):
         try:
-            valid, _auth_eval = verify_transaction(node, block, current_tx)
+            valid, auth_eval = verify_transaction(node, block, current_tx)
             if not valid:
                 node.logger.debug(
                     "Dropped queued transaction: authorization failed",
                 )
                 continue
-            apply_transaction_obj(node, block, current_tx)
+            apply_transaction_obj(node, block, current_tx, auth_eval=auth_eval)
         except TransactionDeferred as exc:
             node.logger.info(
                 "Transaction %s deferred: %s", current_tx.hash.hex(), exc

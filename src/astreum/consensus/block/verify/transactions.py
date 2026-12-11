@@ -420,7 +420,7 @@ def verify_block_transactions(node: Any, block: Any) -> tuple[bool | None, Optio
             node, tx_hash, contact=block.contact, block_hash=block.expr_id
         )
         try:
-            valid, _auth_eval = verify_transaction(node, work_block, transaction)
+            valid, auth_eval = verify_transaction(node, work_block, transaction)
         except TransactionDeferred as exc:
             node.logger.info(
                 "Block verify deferred block=%s tx=%s reason=%s",
@@ -440,7 +440,9 @@ def verify_block_transactions(node: Any, block: Any) -> tuple[bool | None, Optio
             )
             return False, f"invalid base fee tx={_hex(tx_hash)}"
         try:
-            apply_transaction_obj(node, work_block, transaction)
+            apply_transaction_obj(
+                node, work_block, transaction, auth_eval=auth_eval
+            )
         except TransactionDeferred as exc:
             node.logger.info(
                 "Block verify deferred block=%s tx=%s reason=%s",
