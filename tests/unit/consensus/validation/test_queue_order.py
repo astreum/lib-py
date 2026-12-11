@@ -20,8 +20,12 @@ from astreum.consensus.transaction import Transaction, TransactionCode
 from astreum.consensus.validation.worker import (
     _apply_pending_transactions,
     _drain_pending_transactions,
+    _transaction_claim_count,
 )
 from astreum.consensus.validation import worker as worker_module
+from astreum.consensus.constants import STORAGE_ADDRESS
+from astreum.expression import NIL, bytes_, int_, link
+from astreum.utils.config import NodeConfig
 
 
 def _public(key: Ed25519PrivateKey) -> bytes:
@@ -42,9 +46,29 @@ def _signed(key: Ed25519PrivateKey, *, base_fee: int, amount: int = 5) -> Transa
     return tx
 
 
+def _claim_tx(key: Ed25519PrivateKey, *, base_fee: int, claims: int) -> Transaction:
+    items = NIL
+    for index in range(claims):
+        items = link(bytes_(bytes([index]) * 4), items)
+    data = link(int_(0), link(items, NIL))
+    tx = Transaction(
+        chain_id=0,
+        amount=0,
+        code=TransactionCode.STORAGE_PAYMENT,
+        counter=0,
+        base_fee=base_fee,
+        data=data,
+        recipient=STORAGE_ADDRESS,
+        sender=_public(key),
+    )
+    tx.sign(key)
+    return tx
+
+
 def _node(*transactions):
     node = SimpleNamespace(
         _validation_transaction_queue=Queue(),
+        config=NodeConfig(max_tx_per_block=0, max_storage_proofs_per_block=0),
         logger=SimpleNamespace(
             debug=lambda *a, **k: None,
             info=lambda *a, **k: None,
@@ -55,6 +79,10 @@ def _node(*transactions):
     for transaction in transactions:
         node._validation_transaction_queue.put(transaction)
     return node
+
+
+def _block():
+    return SimpleNamespace(contact=None, expr_id=None)
 
 
 class TestDrainPendingTransactions(unittest.TestCase):
@@ -80,6 +108,44 @@ class TestDrainPendingTransactions(unittest.TestCase):
 
     def test_an_empty_queue_drains_empty(self):
         self.assertEqual(_drain_pending_transactions(_node()), [])
+
+    def test_the_tx_cap_keeps_the_rest_queued(self):
+        txs = [_signed(self.key, base_fee=b) for b in (5, 1, 9, 3)]
+        node = _node(*txs)
+        node.config.max_tx_per_block = 2
+        order = _drain_pending_transactions(node)
+        self.assertEqual([tx.base_fee for tx in order], [9, 5])
+        rest = _drain_pending_transactions(node)
+        self.assertEqual([tx.base_fee for tx in rest], [3, 1])
+
+    def test_a_zero_tx_cap_takes_everything(self):
+        txs = [_signed(self.key, base_fee=b) for b in (5, 1)]
+        self.assertEqual(_drain_pending_transactions(_node(*txs)), txs)
+
+    def test_a_claim_transaction_reports_its_claim_count(self):
+        tx = _claim_tx(self.key, base_fee=1, claims=3)
+        self.assertEqual(_transaction_claim_count(_node(), _block(), tx), 3)
+
+    def test_a_transfer_reports_no_claims(self):
+        tx = _signed(self.key, base_fee=1)
+        self.assertEqual(_transaction_claim_count(_node(), _block(), tx), 0)
+
+    def test_the_claim_budget_skips_a_transaction_that_does_not_fit(self):
+        first = _claim_tx(self.key, base_fee=9, claims=3)
+        second = _claim_tx(self.key, base_fee=8, claims=3)
+        plain = _signed(self.key, base_fee=5)
+        node = _node(first, second, plain)
+        node.config.max_storage_proofs_per_block = 5
+        order = _drain_pending_transactions(node, _block())
+        self.assertEqual(order, [first, plain])
+        self.assertEqual(node._validation_transaction_queue.qsize(), 1)
+
+    def test_a_claim_transaction_over_the_whole_budget_is_dropped(self):
+        claim_tx = _claim_tx(self.key, base_fee=9, claims=4)
+        node = _node(claim_tx)
+        node.config.max_storage_proofs_per_block = 3
+        self.assertEqual(_drain_pending_transactions(node, _block()), [])
+        self.assertEqual(node._validation_transaction_queue.qsize(), 0)
 
 
 class TestApplyPendingTransactions(unittest.TestCase):

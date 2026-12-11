@@ -40,6 +40,13 @@ INT_KEYS = [
     ("max_auth_cost", 1, config_module.DEFAULT_MAX_AUTH_COST),
     ("max_auth_key_bytes", 1, config_module.DEFAULT_MAX_AUTH_KEY_BYTES),
     ("ed25519_verify_cost", 1, config_module.DEFAULT_ED25519_VERIFY_COST),
+    ("max_tx_per_block", 0, config_module.DEFAULT_MAX_TX_PER_BLOCK),
+    (
+        "max_storage_proofs_per_block",
+        0,
+        config_module.DEFAULT_MAX_STORAGE_PROOFS_PER_BLOCK,
+    ),
+    ("max_mempool_txs", 0, config_module.DEFAULT_MAX_MEMPOOL_TXS),
 ]
 
 # (key, allow_zero, default)

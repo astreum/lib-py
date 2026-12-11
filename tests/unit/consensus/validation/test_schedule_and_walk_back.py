@@ -120,6 +120,9 @@ class TestWorkerLoop(unittest.TestCase):
         node.config = SimpleNamespace(
             validation_address=self.ADDRESS,
             chain_id=0,
+            max_tx_per_block=0,
+            max_storage_proofs_per_block=0,
+            max_mempool_txs=0,
         )
         node._validation_stop_event = threading.Event()
         parent = SimpleNamespace(
@@ -196,6 +199,9 @@ class TestWorkerBatchFetch(unittest.TestCase):
         node.config = SimpleNamespace(
             validation_address=self.ADDRESS,
             chain_id=0,
+            max_tx_per_block=0,
+            max_storage_proofs_per_block=0,
+            max_mempool_txs=0,
         )
         node._validation_stop_event = threading.Event()
         node._validation_transaction_queue = mock.Mock()
@@ -331,6 +337,9 @@ class TestWorkerBuildTime(unittest.TestCase):
             validation_secret_key=mock.Mock(),
             chain_id=0,
             verification_max_stale_seconds=10,
+            max_tx_per_block=0,
+            max_storage_proofs_per_block=0,
+            max_mempool_txs=0,
         )
         node._validation_stop_event = threading.Event()
         node._validation_transaction_queue = mock.Mock()

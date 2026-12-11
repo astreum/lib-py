@@ -44,6 +44,19 @@ def _transaction_shape_ok(transaction) -> bool:
     return transaction.cost_limit >= 0
 
 
+def _mempool_full(node: "Node") -> bool:
+    """Return True when the queue holds the most peer transactions allowed.
+
+    Args:
+        node: The node that holds the queue and the limit.
+
+    Returns:
+        True when a new peer transaction must be refused.
+    """
+    limit = node.config.max_mempool_txs
+    return bool(limit) and node._validation_transaction_queue.qsize() >= limit
+
+
 def process_incoming_messages(node: "Node") -> None:
     """Process incoming messages (placeholder).
 
@@ -219,6 +232,12 @@ def process_incoming_messages(node: "Node") -> None:
 
                 case MessageTopic.TRANSACTION:
                     if node.config.validation_secret_key is None:
+                        continue
+                    if _mempool_full(node):
+                        node.logger.debug(
+                            "TRANSACTION dropped from %s: mempool full",
+                            peer.address,
+                        )
                         continue
                     from astreum.consensus.transaction.message import decode_transaction_message
                     transaction = decode_transaction_message(message.content)

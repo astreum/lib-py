@@ -93,6 +93,15 @@ DEFAULT_MAX_AUTH_KEY_BYTES = 64
 # The eval budget bound for the shipped Ed25519 verifier. One verification of
 # RFC 8032 vector 1 costs 46_928_301.
 DEFAULT_ED25519_VERIFY_COST = 50_000_000
+# The most transactions one block may carry. A slower validator sets a lower
+# value; the cap only shapes the blocks this node builds.
+DEFAULT_MAX_TX_PER_BLOCK = 1
+# The most storage claims one block may carry, across its transactions. The
+# claim worker caps a single transaction at 60_000 bytes, about 48 claims.
+DEFAULT_MAX_STORAGE_PROOFS_PER_BLOCK = 48
+# The most peer transactions the queue holds before this node refuses new
+# ones. 0 holds no limit.
+DEFAULT_MAX_MEMPOOL_TXS = 4096
 # The stored ref of the shipped verifier: the pre-genesis record at ZERO32
 # holds it. ``(block_id expr_id ref)``, block first.
 DEFAULT_STORAGE_KEY_ALGO = ref_expr(ZERO32, ED25519_AUTH_HASH)
@@ -168,6 +177,9 @@ class NodeConfig:
         max_auth_cost: int = DEFAULT_MAX_AUTH_COST,
         max_auth_key_bytes: int = DEFAULT_MAX_AUTH_KEY_BYTES,
         ed25519_verify_cost: int = DEFAULT_ED25519_VERIFY_COST,
+        max_tx_per_block: int = DEFAULT_MAX_TX_PER_BLOCK,
+        max_storage_proofs_per_block: int = DEFAULT_MAX_STORAGE_PROOFS_PER_BLOCK,
+        max_mempool_txs: int = DEFAULT_MAX_MEMPOOL_TXS,
         storage_key_algo: Expr = DEFAULT_STORAGE_KEY_ALGO,
         validation_key_algo: Expr = DEFAULT_VALIDATION_KEY_ALGO,
         relay_key_algo: Expr = DEFAULT_RELAY_KEY_ALGO,
@@ -254,6 +266,9 @@ class NodeConfig:
         self.max_auth_cost = max_auth_cost
         self.max_auth_key_bytes = max_auth_key_bytes
         self.ed25519_verify_cost = ed25519_verify_cost
+        self.max_tx_per_block = max_tx_per_block
+        self.max_storage_proofs_per_block = max_storage_proofs_per_block
+        self.max_mempool_txs = max_mempool_txs
         self.storage_key_algo = storage_key_algo
         self.validation_key_algo = validation_key_algo
         self.relay_key_algo = relay_key_algo
@@ -797,6 +812,27 @@ def _setup_auth(config: Dict) -> None:
     )
 
 
+def _setup_block_limits(config: Dict) -> None:
+    """Normalize the block and mempool limits."""
+    config["max_tx_per_block"] = _parse_int(
+        "max_tx_per_block",
+        config.get("max_tx_per_block", DEFAULT_MAX_TX_PER_BLOCK),
+        0,
+    )
+    config["max_storage_proofs_per_block"] = _parse_int(
+        "max_storage_proofs_per_block",
+        config.get(
+            "max_storage_proofs_per_block", DEFAULT_MAX_STORAGE_PROOFS_PER_BLOCK
+        ),
+        0,
+    )
+    config["max_mempool_txs"] = _parse_int(
+        "max_mempool_txs",
+        config.get("max_mempool_txs", DEFAULT_MAX_MEMPOOL_TXS),
+        0,
+    )
+
+
 def _key_algo_items(cell: Expr) -> list:
     """Return the items of a fully loaded list cell, head first.
 
@@ -1069,6 +1105,7 @@ def config_setup(config: Optional[Dict] = None) -> NodeConfig:
     _setup_storage_requests(values)
     _setup_verification(values)
     _setup_auth(values)
+    _setup_block_limits(values)
     _setup_key_algos(values)
     _setup_seeds(values)
     _setup_keys(values)

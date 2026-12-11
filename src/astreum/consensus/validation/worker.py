@@ -19,10 +19,16 @@ from astreum.consensus.block.encoding.decode import (
     get_block_from_storage,
     get_previous_block_hash_local,
 )
-from astreum.consensus.transaction import Transaction, apply_transaction_obj
+from astreum.consensus.transaction import (
+    Transaction,
+    TransactionCode,
+    apply_transaction_obj,
+)
 from astreum.consensus.transaction.deferred import TransactionDeferred
 from astreum.consensus.transaction.from_storage import get_block_transaction_senders
 from astreum.consensus.transaction.auth import verify_transaction
+from astreum.consensus.transaction.storage.initial import block_scope
+from astreum.consensus.transaction.storage.payment import _parse_header
 from astreum.consensus.account.model import ACCOUNT_SHAPE
 from astreum.consensus.block.verify.transactions import _fetch_new_nodes
 from astreum.consensus.transaction.storage.difficulty import next_storage_difficulty
@@ -127,13 +133,18 @@ def _next_signed_transaction(node: Any) -> Transaction:
         return transaction
 
 
-def _drain_pending_transactions(node: Any) -> list[Transaction]:
+def _drain_pending_transactions(
+    node: Any, block: Any = None
+) -> list[Transaction]:
     """Take every valid queued transaction, highest base fee first.
 
-    The sort is stable, so equal bids keep arrival order.
+    The sort is stable, so equal bids keep arrival order. A transaction that
+    does not fit the node's block caps goes back to the queue.
 
     Args:
         node: The node that holds the transaction queue.
+        block: The block being built, or None when there is none. It gives the
+            claim count a scope to read the payload.
 
     Returns:
         The valid transactions, highest base fee first.
@@ -145,7 +156,116 @@ def _drain_pending_transactions(node: Any) -> list[Transaction]:
         except Empty:
             break
     pending.sort(key=lambda tx: -tx.base_fee)
-    return pending
+    return _select_pending(node, block, pending)
+
+
+def _label(transaction: Any) -> str:
+    """Return a short transaction name for a log line.
+
+    Args:
+        transaction: The transaction to name.
+
+    Returns:
+        The hex hash, or ``unknown`` when the transaction has no hash yet.
+    """
+    tx_hash = getattr(transaction, "hash", None)
+    if isinstance(tx_hash, (bytes, bytearray)):
+        return tx_hash.hex()
+    return "unknown"
+
+
+def _transaction_claim_count(node: Any, block: Any, transaction: Transaction) -> int:
+    """Return how many storage claims a transaction carries.
+
+    Every other code carries no claims. A claims list this node cannot read
+    raises ``TransactionDeferred``, so the producer can hold the transaction
+    instead of paying for its auth run.
+
+    Args:
+        node: The node that resolves the payload cells.
+        block: The block being built, or None when there is none.
+        transaction: The transaction to inspect.
+
+    Returns:
+        The number of claim items in the payload.
+
+    Raises:
+        TransactionDeferred: A claim cell is not resolvable on this node.
+    """
+    if (
+        block is None
+        or transaction.code != TransactionCode.STORAGE_PAYMENT
+        or transaction.recipient != STORAGE_ADDRESS
+    ):
+        return 0
+    header = _parse_header(transaction.data, node, block)
+    if header is None:
+        return 0
+    _prepay_blocks, claims_head = header
+    claims, missed = resolve_list_exprs(
+        node,
+        claims_head,
+        contact=getattr(block, "contact", None),
+        block_hash=block_scope(block),
+    )
+    if missed:
+        raise TransactionDeferred(f"claim list has {len(missed)} unresolved cell(s)")
+    return len(claims)
+
+
+def _select_pending(
+    node: Any, block: Any, pending: list[Transaction]
+) -> list[Transaction]:
+    """Take the highest bids that fit the block's transaction and claim caps.
+
+    Transactions that do not fit go back to the queue in their sorted order,
+    except one whose claims exceed the whole block budget: it can never be
+    included, so it is dropped with a warning.
+
+    Args:
+        node: The node that holds the caps and the queue.
+        block: The block being built, or None when there is none.
+        pending: The drained transactions, highest base fee first.
+
+    Returns:
+        The transactions to apply.
+    """
+    tx_limit = node.config.max_tx_per_block
+    claim_limit = node.config.max_storage_proofs_per_block
+    if not tx_limit and not claim_limit:
+        return pending
+    chosen: list[Transaction] = []
+    held: list[Transaction] = []
+    claims_used = 0
+    for transaction in pending:
+        if tx_limit and len(chosen) >= tx_limit:
+            held.append(transaction)
+            continue
+        if not claim_limit:
+            chosen.append(transaction)
+            continue
+        try:
+            claims = _transaction_claim_count(node, block, transaction)
+        except TransactionDeferred as exc:
+            node.logger.info("Transaction %s deferred: %s", _label(transaction), exc)
+            held.append(transaction)
+            continue
+        if claims > claim_limit:
+            node.logger.warning(
+                "Dropped queued transaction %s: %d claim(s) exceed the block limit of %d",
+                _label(transaction),
+                claims,
+                claim_limit,
+            )
+            continue
+        if claims_used + claims > claim_limit:
+            held.append(transaction)
+            continue
+        chosen.append(transaction)
+        claims_used += claims
+    for transaction in held:
+        node._validation_transaction_queue.put(transaction)
+    return chosen
 
 
 def _apply_pending_transactions(
@@ -459,13 +579,6 @@ def make_validation_worker(
                 time.sleep(0.5)
                 continue
 
-            pending = _drain_pending_transactions(node)
-            queue_empty = not pending
-            if queue_empty:
-                node.logger.debug(
-                    "No pending validation transactions; generating empty block"
-                )
-
             initial_balance = compute_total_balance(accounts_snapshot, node)
             new_block = create_block(
                 chain_id=node.config.chain_id,
@@ -576,6 +689,12 @@ def make_validation_worker(
                 )
                 new_block.bloom_tree.set_leaf_start_hash(
                     previous_block.height % ERA_SIZE, previous_block.expr_id, node
+                )
+
+            pending = _drain_pending_transactions(node, new_block)
+            if not pending:
+                node.logger.debug(
+                    "No pending validation transactions; generating empty block"
                 )
 
             _apply_pending_transactions(node, new_block, pending)
