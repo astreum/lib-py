@@ -199,6 +199,7 @@ class BondBookTests(unittest.TestCase):
         target=50,
         rate=Fraction(1, 1000),
         height=100,
+        redeem_cost=0,
     ):
         return build_bond_book(
             bonds=[_bond()] if bonds is None else bonds,
@@ -206,6 +207,7 @@ class BondBookTests(unittest.TestCase):
             rate=rate,
             losses=losses,
             target_runway=target,
+            redeem_cost=redeem_cost,
         )
 
     def test_target_and_worst_runway(self):
@@ -264,6 +266,36 @@ class BondBookTests(unittest.TestCase):
         )
         self.assertIsNone(book["worst_runway"])
         self.assertEqual(book["rows"], [])
+
+    def test_the_message_cost_must_clear_the_net_gain(self):
+        # Life 1000, no runway, service 3, price 2000: the net gain is 1000.
+        bonds = [_bond(payment=2, insurance=1)]
+        row = self._book(
+            bonds=bonds, losses=(1, 1000), redeem_cost=999
+        )["rows"][0]
+        self.assertEqual(row["net_gain"], 1000)
+        self.assertTrue(row["redeem"])
+        row = self._book(
+            bonds=bonds, losses=(1, 1000), redeem_cost=1000
+        )["rows"][0]
+        self.assertEqual(row["redeem_cost"], 1000)
+        self.assertFalse(row["redeem"])
+
+    def test_the_runway_is_not_earning_time(self):
+        # Runway 500 of a 1000-block life leaves 500 blocks of service.
+        row = self._book(
+            bonds=[_bond(payment=1, paid_until=600)],
+            losses=(1, 1000),
+            redeem_cost=0,
+        )["rows"][0]
+        self.assertEqual(row["runway"], 500)
+        self.assertEqual(row["net_gain"], -500)
+        self.assertFalse(row["redeem"])
+
+    def test_an_unpriced_message_cost_keeps_the_bond(self):
+        row = self._book(losses=(1, 1000), redeem_cost=None)["rows"][0]
+        self.assertIsNone(row["redeem_cost"])
+        self.assertFalse(row["redeem"])
 
 
 class BlocksPerDayTests(unittest.TestCase):

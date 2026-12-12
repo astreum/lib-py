@@ -53,6 +53,7 @@ def build_bond_book(
     rate,
     losses: tuple[int, int],
     target_runway: int | None,
+    redeem_cost: int | None = None,
 ) -> dict:
     """Build the bond book from the measured state of this pass.
 
@@ -61,6 +62,11 @@ def build_bond_book(
     the account has lost a lane the lifetime is unknown, so no row reports a
     redemption.
 
+    A redemption pays one transaction, and that transaction carries the sender's
+    auth run. The saving is the service still due over the lane's expected life,
+    after the prepaid runway is spent. A redemption is marked only when that
+    saving exceeds the price and the message cost.
+
     Args:
         bonds: ``(bond_id, TreasuryBondRecord)`` pairs for the account.
         head: The latest block. Its height prices the runway.
@@ -68,6 +74,9 @@ def build_bond_book(
         losses: ``(lane_losses, lane_blocks_held)`` lifetime exposure.
         target_runway: The measured target depth, or None before the first
             claim gap is measured.
+        redeem_cost: What one redemption transaction costs to send, including
+            the auth run, or None when it cannot be priced. An unpriced cost
+            keeps every bond.
 
     Returns:
         A dictionary with ``target_runway``, ``worst_runway`` and the
@@ -95,6 +104,12 @@ def build_bond_book(
             if price is not None and service > 0
             else None
         )
+        net_gain = None
+        if expected_life is not None and price is not None:
+            # The prepaid runway buys no coupon, so only the blocks after it
+            # are saved by a redemption.
+            saved = max(0, expected_life - runway) * service
+            net_gain = saved - price
         rows.append(
             {
                 "bond_id": bond_id,
@@ -106,10 +121,12 @@ def build_bond_book(
                 "redemption_price": price,
                 "redemption_break_even": break_even,
                 "expected_life": expected_life,
+                "redeem_cost": redeem_cost,
+                "net_gain": net_gain,
                 "redeem": (
-                    break_even is not None
-                    and expected_life is not None
-                    and expected_life > break_even
+                    net_gain is not None
+                    and redeem_cost is not None
+                    and net_gain > redeem_cost
                 ),
             }
         )

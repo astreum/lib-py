@@ -8,6 +8,9 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, "src")
 
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
 from astreum.storage.workers import claim as claim_mod
 from astreum.storage.workers.claim_flow import InFlight
 from astreum.consensus.transaction.auth import validator_account_address
@@ -741,10 +744,15 @@ class TestClaimLoop(unittest.TestCase):
         )
         self.assertEqual([claim[5] for claim in build.call_args.args[1]], [1])
 
-    def _coupon_node(self, autopay=True, height=80):
+    def _coupon_node(
+        self, autopay=True, height=80, verify_cost=0, max_auth_cost=60_000_000
+    ):
         return SimpleNamespace(
             config=SimpleNamespace(
-                chain_id=1, storage_bond_autopay=autopay, ed25519_verify_cost=0
+                chain_id=1,
+                storage_bond_autopay=autopay,
+                ed25519_verify_cost=verify_cost,
+                max_auth_cost=max_auth_cost,
             ),
             storage_public_key_bytes=A,
             storage_secret_key=object(),
@@ -914,6 +922,53 @@ class TestClaimLoop(unittest.TestCase):
             )
         self.assertEqual(spent, 0)
         self.assertEqual(node.storage_outstanding_counters, [])
+
+    def _signing_node(self, **overrides):
+        node = self._coupon_node(**overrides)
+        key = Ed25519PrivateKey.generate()
+        node.storage_secret_key = key
+        node.storage_public_key_bytes = key.public_key().public_bytes(
+            Encoding.Raw, PublicFormat.Raw
+        )
+        return node
+
+    def test_a_coupon_tx_carries_the_auth_budget(self):
+        node = self._signing_node()
+        tx = claim_mod._coupon_tx(node, B, 10, 3)
+        self.assertEqual(tx.cost_limit, node.config.max_auth_cost)
+
+    def test_a_redeem_tx_carries_the_auth_budget(self):
+        node = self._signing_node()
+        tx = claim_mod._redeem_tx(node, B, 100, 3)
+        self.assertEqual(tx.cost_limit, node.config.max_auth_cost)
+
+    def test_a_coupon_tx_cost_includes_the_auth_run(self):
+        node = self._signing_node(verify_cost=50_000_000)
+        tx = claim_mod._coupon_tx(node, B, 10, 3)
+        self.assertGreaterEqual(
+            claim_mod._coupon_tx_cost(node, tx), 50_000_000
+        )
+
+    def test_a_redeem_tx_cost_includes_the_auth_run(self):
+        node = self._signing_node(verify_cost=50_000_000)
+        self.assertGreaterEqual(claim_mod._redeem_cost(node), 50_000_000)
+
+    def test_autopay_skips_a_coupon_that_cannot_cover_the_auth_run(self):
+        node = self._coupon_node(verify_cost=50_000_000)
+        book = {"target_runway": 50, "worst_runway": 0, "rows": []}
+        count, sent = self._send_coupons(
+            node, [_bond(B, paid_until=80)], 100_000_000, book
+        )
+        self.assertEqual(count, 0)
+        self.assertEqual(sent, [])
+
+    def test_redeem_is_skipped_when_the_balance_cannot_meet_the_auth_run(self):
+        node = self._coupon_node(verify_cost=50_000_000)
+        spent, sent = self._send_redeems(
+            node, 10_000_000, self._redeem_book()
+        )
+        self.assertEqual(spent, 0)
+        self.assertEqual(sent, [])
 
     def _record(self, *lanes, new_size=13_000):
         import types

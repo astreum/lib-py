@@ -725,6 +725,7 @@ def _coupon_tx(node: Node, bond_id: bytes, amount: int, counter: int):
         code=TransactionCode.TREASURY_COUPON,
         amount=amount,
         base_fee=node.storage_claim_bid,
+        cost_limit=node.config.max_auth_cost,
         bond_transaction_id=bond_id,
         secret_key=node.storage_secret_key,
     )
@@ -734,16 +735,17 @@ def _coupon_tx_cost(node: Node, tx) -> int:
     """Return what one coupon payment transaction costs to send.
 
     Args:
-        node: A Node instance carrying the bid.
+        node: A Node instance carrying the bid and the verify cost.
         tx: The signed coupon payment transaction.
 
     Returns:
-        The bid, the transaction storage fee and the receipt fee.
+        The bid, the transaction storage fee, the receipt fee and the auth run.
     """
     return (
         node.storage_claim_bid
         + storage_fee(_tree_bytes(tx.expr()))
         + storage_fee(_RECEIPT_OVERHEAD_BYTES)
+        + max(0, int(node.config.ed25519_verify_cost))
     )
 
 
@@ -878,6 +880,7 @@ def _redeem_tx(node: Node, bond_id: bytes, amount: int, counter: int):
         code=TransactionCode.TREASURY_REDEEM,
         amount=amount,
         base_fee=node.storage_claim_bid,
+        cost_limit=node.config.max_auth_cost,
         bond_transaction_id=bond_id,
         secret_key=node.storage_secret_key,
     )
@@ -887,17 +890,37 @@ def _redeem_tx_cost(node: Node, tx) -> int:
     """Return what one redemption transaction costs to send.
 
     Args:
-        node: A Node instance carrying the bid.
+        node: A Node instance carrying the bid and the verify cost.
         tx: The signed redemption transaction.
 
     Returns:
-        The bid, the transaction storage fee and the receipt fee.
+        The bid, the transaction storage fee, the receipt fee and the auth run.
     """
     return (
         node.storage_claim_bid
         + storage_fee(_tree_bytes(tx.expr()))
         + storage_fee(_RECEIPT_OVERHEAD_BYTES)
+        + max(0, int(node.config.ed25519_verify_cost))
     )
+
+
+def _redeem_cost(node: Node) -> int | None:
+    """Return what one redemption message costs to send.
+
+    The probe has the shape of every redemption: a 32-byte bond id and a small
+    amount. The fee is linear in the encoded size, so the bond id and the amount
+    shift it by a few bytes against an auth run measured in tens of millions.
+
+    Args:
+        node: A Node instance with the settings and signing key.
+
+    Returns:
+        The cost, or None when the probe cannot be built or priced.
+    """
+    try:
+        return _redeem_tx_cost(node, _redeem_tx(node, ZERO32, 1, 0))
+    except Exception:
+        return None
 
 
 def _send_redeems(node: Node, head, balance: int, book: dict) -> int:
@@ -1618,6 +1641,7 @@ def claim_storage(node: Node) -> None:
                     rate=rate,
                     losses=losses,
                     target_runway=_target_runway(node),
+                    redeem_cost=_redeem_cost(node),
                 )
                 node.storage_bond_book = book
                 publish_fair = fair_interval(head)
