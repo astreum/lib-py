@@ -102,6 +102,10 @@ DEFAULT_MAX_STORAGE_PROOFS_PER_BLOCK = 48
 # The most peer transactions the queue holds before this node refuses new
 # ones. 0 holds no limit.
 DEFAULT_MAX_MEMPOOL_TXS = 4096
+# When True, machine evaluation tries the compiled accelerator route for
+# each expression and falls back to the reference evaluator. A validator
+# sets it on its own; it changes no consensus observable.
+DEFAULT_MACHINE_AUTO_COMPILATION = False
 # The stored ref of the shipped verifier: the pre-genesis record at ZERO32
 # holds it. ``(block_id expr_id ref)``, block first.
 DEFAULT_STORAGE_KEY_ALGO = ref_expr(ZERO32, ED25519_AUTH_HASH)
@@ -177,6 +181,7 @@ class NodeConfig:
         max_auth_cost: int = DEFAULT_MAX_AUTH_COST,
         max_auth_key_bytes: int = DEFAULT_MAX_AUTH_KEY_BYTES,
         ed25519_verify_cost: int = DEFAULT_ED25519_VERIFY_COST,
+        machine_auto_compilation: bool = DEFAULT_MACHINE_AUTO_COMPILATION,
         max_tx_per_block: int = DEFAULT_MAX_TX_PER_BLOCK,
         max_storage_proofs_per_block: int = DEFAULT_MAX_STORAGE_PROOFS_PER_BLOCK,
         max_mempool_txs: int = DEFAULT_MAX_MEMPOOL_TXS,
@@ -266,6 +271,7 @@ class NodeConfig:
         self.max_auth_cost = max_auth_cost
         self.max_auth_key_bytes = max_auth_key_bytes
         self.ed25519_verify_cost = ed25519_verify_cost
+        self.machine_auto_compilation = machine_auto_compilation
         self.max_tx_per_block = max_tx_per_block
         self.max_storage_proofs_per_block = max_storage_proofs_per_block
         self.max_mempool_txs = max_mempool_txs
@@ -812,6 +818,16 @@ def _setup_auth(config: Dict) -> None:
     )
 
 
+def _setup_machine(config: Dict) -> None:
+    """Normalize the machine acceleration setting."""
+    config["machine_auto_compilation"] = _parse_bool(
+        "machine_auto_compilation",
+        config.get(
+            "machine_auto_compilation", DEFAULT_MACHINE_AUTO_COMPILATION
+        ),
+    )
+
+
 def _setup_block_limits(config: Dict) -> None:
     """Normalize the block and mempool limits."""
     config["max_tx_per_block"] = _parse_int(
@@ -1105,6 +1121,7 @@ def config_setup(config: Optional[Dict] = None) -> NodeConfig:
     _setup_storage_requests(values)
     _setup_verification(values)
     _setup_auth(values)
+    _setup_machine(values)
     _setup_block_limits(values)
     _setup_key_algos(values)
     _setup_seeds(values)

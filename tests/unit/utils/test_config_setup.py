@@ -275,7 +275,11 @@ class TestStorageProfitKeys(_ConfigCase):
 
 class TestBoolKeys(_ConfigCase):
     def test_bool_keys(self):
-        for key, default in (("is_storage_provider", False), ("logging_enabled", True)):
+        for key, default in (
+            ("is_storage_provider", False),
+            ("logging_enabled", True),
+            ("machine_auto_compilation", False),
+        ):
             with self.subTest(key=key):
                 self.assertEqual(getattr(self.build(), key), default)
                 for bad in ("yes", 1):

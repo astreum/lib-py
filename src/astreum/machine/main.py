@@ -8,13 +8,24 @@ from astreum.machine.meter import Meter, MeterExceededError
 from astreum.machine.evaluator import evaluation
 
 class Machine():
-    def __init__(self, node: "Node", *, meter_limit: int = None, mode: str = "dynamic"):
+    def __init__(
+        self,
+        node: "Node",
+        *,
+        meter_limit: int = None,
+        mode: str = "dynamic",
+        auto_compilation: bool = None,
+    ):
         """Initialize a machine instance.
 
         Args:
             node: The Astreum Node instance.
             meter_limit: Optional metering limit for resource tracking.
             mode: Execution mode - 'dynamic', 'deterministic', or 'auth'.
+            auto_compilation: When True, ``run`` tries the compiled route
+                for each expression and falls back to the reference
+                evaluator. When None, the node config setting
+                ``machine_auto_compilation`` decides (False without one).
 
         Returns: None
         """
@@ -26,6 +37,12 @@ class Machine():
         self.mailboxes: Dict[str, Queue] = {}
         self.lock = threading.Lock()
         self.mode = mode
+        if auto_compilation is None:
+            config = getattr(node, "config", None)
+            auto_compilation = bool(
+                getattr(config, "machine_auto_compilation", False)
+            )
+        self.auto_compilation = bool(auto_compilation)
         self.meter = Meter(limit=meter_limit)
         self.nested_call_depth: int = 0
         self.tx: Optional[object] = None
@@ -57,6 +74,11 @@ class Machine():
     def run(self, expr: "Expr", env: "Env" = None):
         """Run an expression in the machine.
 
+        When ``auto_compilation`` is set, the expression goes through the
+        acceleration gate. The gate falls back to the reference evaluator
+        for any expression it cannot prove faithful, and for any mode other
+        than ``auth`` or ``deterministic``.
+
         Args:
             expr: The expression to evaluate.
             env: The environment for evaluation.
@@ -66,6 +88,22 @@ class Machine():
         """
         if env is None:
             env = Env()
+        if self.auto_compilation:
+            from astreum.accel.api import run_eval
+
+            return run_eval(self, expr, env)
+        return self._run_reference(expr, env)
+
+    def _run_reference(self, expr: "Expr", env: "Env"):
+        """Run an expression through the reference evaluator.
+
+        Args:
+            expr: The expression to evaluate.
+            env: The environment for evaluation.
+
+        Returns:
+            The result expression from the stack.
+        """
         stack = []
         evaluation(self, expr, stack, env)
         return stack[-1] if stack else NIL
@@ -108,9 +146,8 @@ class Machine():
         Returns: None
         """
         env = Env(parent=parent_env)
-        stack = []
         try:
-            evaluation(self, body, stack, env)
+            self.run(body, env)
         except MeterExceededError:
             pass
         finally:
