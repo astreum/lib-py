@@ -1,7 +1,12 @@
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
+from typing import Any
+
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def _cleanup_temp(*paths: Path) -> None:
@@ -56,23 +61,33 @@ def _iter_index_entries(index_path: Path):
             yield expr_id, position, size
 
 
-def merge_exprs(store_dir: str | Path, level: int) -> bool:
+def merge_exprs(
+    store_dir: str | Path,
+    level: int,
+    logger: Any | None = None,
+) -> bool:
     """Merge all segments at ``level_N`` into a single ``level_{N+1}`` segment.
 
-    Reads the index of every ``*_index`` file in ``level_N``, coalescing
-    duplicate keys (later segments win) into a merged map, then writes the
-    sorted-by-key entries as one new segment in ``level_{N+1}``. Source
-    ``level_N`` files are deleted on success.
+    Reads the index of every ``*_index`` file in ``level_N`` in ascending
+    numeric file order, coalescing duplicate keys (the highest-numbered
+    segment wins, matching the cold read order) into a merged map, then
+    writes the sorted-by-key entries as one new segment in ``level_{N+1}``.
+    Source ``level_N`` files are deleted on success: each segment's index is
+    unlinked before its data, and individual unlink errors are logged and
+    left for the next compaction.
 
     Args:
         store_dir: The table directory holding the ``level_0``/``level_N``
             layout (e.g. ``<cold_storage_path>/exprs`` or
             ``<cold_storage_path>/records``).
         level: The level to merge into the next level up (>= 1).
+        logger: Optional logger for unlink warnings; falls back to this
+            module's logger.
 
     Returns:
-        ``True`` on success, ``False`` if the current level is empty/malformed
-        or an I/O error occurs (temp files are cleaned up).
+        ``True`` on success (including when source cleanup partially fails
+        after publish), ``False`` if the current level is empty/malformed
+        or an I/O error occurs before publish (temp files are cleaned up).
     """
     current_level_path = Path(store_dir) / f"level_{level}"
     next_level_path = Path(store_dir) / f"level_{level + 1}"
@@ -92,13 +107,18 @@ def merge_exprs(store_dir: str | Path, level: int) -> bool:
     except OSError:
         return False
 
-    merged_index: dict[bytes, tuple[int, int, int]] = {}
-
+    source_segments: list[tuple[int, Path]] = []
     for index_path in current_level_path.glob("*_index"):
         prefix = index_path.name.split("_", 1)[0]
         if not prefix.isdigit():
             return False
-        file_number = int(prefix)
+        source_segments.append((int(prefix), index_path))
+
+    # Build the dedup map in ascending numeric order so the highest-numbered
+    # segment wins, matching the read path's reverse file-number order.
+    source_segments.sort(key=lambda item: item[0])
+    merged_index: dict[bytes, tuple[int, int, int]] = {}
+    for file_number, index_path in source_segments:
         try:
             for expr_id, pos, size in _iter_index_entries(index_path):
                 merged_index[expr_id] = (file_number, pos, size)
@@ -168,13 +188,71 @@ def merge_exprs(store_dir: str | Path, level: int) -> bool:
         _cleanup_temp(index_tmp_path, data_tmp_path)
         invalidate_for_store(store_dir)
         return False
-    for entry in current_level_path.iterdir():
+
+    log = logger if logger is not None else _LOGGER
+    kept_segments: set[int] = set()
+    for file_number, source_index_path in source_segments:
+        # Unlink the index before its data so a racing reader sees either
+        # both files or neither, never an index without its data.
         try:
-            if entry.is_file():
-                entry.unlink()
+            source_index_path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            log.warning(
+                "Cold store merge could not unlink %s; leaving segment for the next compaction: %s",
+                source_index_path,
+                exc,
+            )
+            # Keep the data file too: deleting it would leave index-without-data
+            # in level_N, which makes reads miss keys present in level_{N+1}.
+            kept_segments.add(file_number)
+            continue
+
+        source_data_path = current_level_path / f"{file_number}_data"
+        try:
+            source_data_path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            log.warning(
+                "Cold store merge could not unlink %s; leaving file for the next compaction: %s",
+                source_data_path,
+                exc,
+            )
+
+    # Sweep any leftovers (failed data unlinks, orphan data, temp files) that
+    # are not part of a segment whose index unlink failed.
+    try:
+        leftover_entries = list(current_level_path.iterdir())
+    except OSError as exc:
+        log.warning(
+            "Cold store merge could not list %s for cleanup; leaving leftovers for the next compaction: %s",
+            current_level_path,
+            exc,
+        )
+        leftover_entries = []
+    for entry in leftover_entries:
+        try:
+            if not entry.is_file():
+                continue
         except OSError:
-            invalidate_for_store(store_dir)
-            return False
+            continue
+        name = entry.name
+        if name.endswith(("_index", "_data")):
+            prefix = name.split("_", 1)[0]
+            if prefix.isdigit() and int(prefix) in kept_segments:
+                continue
+        try:
+            entry.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            log.warning(
+                "Cold store merge could not unlink %s; leaving file for the next compaction: %s",
+                entry,
+                exc,
+            )
 
     invalidate_for_store(store_dir)
     return True

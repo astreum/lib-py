@@ -4,6 +4,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[3]
 SRC_DIR = ROOT / "src"
@@ -20,6 +21,8 @@ from astreum.storage.cold import (
     iter_exprs_in_cold_storage,
     put_expr_in_cold_storage,
 )
+from astreum.storage.cold import get as get_module
+from astreum.storage.cold.catalog import invalidate_for_store
 from astreum.storage.records import (
     get_records_from_cold_storage,
     iter_records_in_cold_storage,
@@ -91,6 +94,61 @@ class TestColdBatch(unittest.TestCase):
         result = get_exprs_from_cold_storage(self.node, self.ids[:10])
         self.assertEqual(len(result), 10)
         self.assertEqual(counter.acquires, 1)
+
+    def test_batch_get_keeps_key_after_transient_oserror(self) -> None:
+        level_0 = self.root / "exprs" / "level_0"
+        target = next(
+            expr_id
+            for expr_id in self.ids
+            if not (level_0 / f"{expr_id.hex().upper()}.bin").exists()
+        )
+        target_path = level_0 / f"{target.hex().upper()}.bin"
+        real_read_bytes = Path.read_bytes
+
+        def flaky_read_bytes(path_self, *args, **kwargs):
+            if path_self == target_path:
+                raise OSError("transient level_0 read failure")
+            return real_read_bytes(path_self, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_bytes", flaky_read_bytes):
+            result = get_exprs_from_cold_storage(self.node, [target])
+
+        expected = get_expr_from_cold_storage(self.node, target)
+        self.assertEqual(set(result), {target})
+        self.assertIsNotNone(expected)
+        self.assertEqual(result[target].value, expected.value)
+
+    def test_batch_get_keeps_key_after_transient_data_read_error(self) -> None:
+        level_0 = self.root / "exprs" / "level_0"
+        level_1 = self.root / "exprs" / "level_1"
+        level_2 = self.root / "exprs" / "level_2"
+        target = next(
+            expr_id
+            for expr_id in self.ids
+            if not (level_0 / f"{expr_id.hex().upper()}.bin").exists()
+        )
+        level_2.mkdir(parents=True, exist_ok=True)
+        for path in level_1.iterdir():
+            if path.is_file():
+                (level_2 / path.name).write_bytes(path.read_bytes())
+        invalidate_for_store(self.root / "exprs")
+
+        real_read_spans = get_module._read_data_spans
+        failed = {"done": False}
+
+        def flaky_read_spans(data_path, spans):
+            if data_path.parent == level_1 and not failed["done"]:
+                failed["done"] = True
+                raise OSError("transient data read failure")
+            return real_read_spans(data_path, spans)
+
+        with mock.patch.object(get_module, "_read_data_spans", flaky_read_spans):
+            result = get_exprs_from_cold_storage(self.node, [target])
+
+        expected = get_expr_from_cold_storage(self.node, target)
+        self.assertEqual(set(result), {target})
+        self.assertIsNotNone(expected)
+        self.assertEqual(result[target].value, expected.value)
 
     def test_batch_get_records(self) -> None:
         a, b = b"\x01" * 32, b"\x02" * 32

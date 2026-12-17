@@ -174,32 +174,49 @@ def put_expr_in_cold_storage(
             level = 1
             while True:
                 level_path = store_dir / f"level_{level}"
-                if catalog is not None:
-                    try:
-                        state = catalog.get_level(level)
-                    except OSError:
-                        catalog = None
-                        state = None
-                    if state is not None:
-                        if not state.exists:
-                            break
-                        level_bytes = state.total_bytes
+                try:
+                    if catalog is not None:
+                        try:
+                            state = catalog.get_level(level)
+                        except OSError:
+                            catalog = None
+                            state = None
+                        if state is not None:
+                            if not state.exists:
+                                break
+                            level_bytes = state.total_bytes
+                        else:
+                            if not level_path.exists() or not level_path.is_dir():
+                                break
+                            level_bytes = _level_size(level_path)
                     else:
                         if not level_path.exists() or not level_path.is_dir():
                             break
                         level_bytes = _level_size(level_path)
-                else:
-                    if not level_path.exists() or not level_path.is_dir():
-                        break
-                    level_bytes = _level_size(level_path)
+                except OSError as exc:
+                    node.logger.warning(
+                        "Cold store could not inspect level_%d after a successful write (%s); skipping threshold cascade",
+                        level,
+                        exc,
+                    )
+                    break
                 if level_bytes is None:
-                    return False
+                    node.logger.warning(
+                        "Cold store could not measure level_%d after a successful write; skipping threshold cascade",
+                        level,
+                    )
+                    break
                 try:
                     level_limit = _level_limit(node, level)
-                except ValueError:
-                    return False
+                except ValueError as exc:
+                    node.logger.warning(
+                        "Cold store has an invalid level_%d size limit after a successful write (%s); skipping threshold cascade",
+                        level,
+                        exc,
+                    )
+                    break
                 if level_bytes > level_limit:
-                    if not merge_exprs(store_dir, level):
+                    if not merge_exprs(store_dir, level, node.logger):
                         return False
 
                 level += 1

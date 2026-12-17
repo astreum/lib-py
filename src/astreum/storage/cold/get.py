@@ -235,7 +235,8 @@ def get_exprs_from_cold_storage(
                 except (FileNotFoundError, NotADirectoryError):
                     continue
                 except OSError:
-                    pending.discard(key)
+                    # Transient read error: keep the key pending so later
+                    # levels are still searched.
                     continue
                 pending.discard(key)
                 try:
@@ -254,7 +255,6 @@ def get_exprs_from_cold_storage(
                 hits = _find_batch(catalog, segment, index_path, pending)
                 if not hits:
                     continue
-                pending.difference_update(hits)
                 by_position = sorted(hits.items(), key=lambda item: item[1][0])
                 try:
                     blobs = _read_data_spans(
@@ -262,7 +262,10 @@ def get_exprs_from_cold_storage(
                         [span for _key, span in by_position],
                     )
                 except OSError:
+                    # Keep the keys pending so later segments/levels are
+                    # still searched after a transient data read failure.
                     continue
+                pending.difference_update(hits)
                 for (key, _span), data in zip(by_position, blobs):
                     if data is None:
                         continue

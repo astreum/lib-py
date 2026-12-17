@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[3]
 SRC_DIR = ROOT / "src"
@@ -19,6 +20,7 @@ from astreum.storage.cold import (
     get_expr_from_cold_storage,
     put_expr_in_cold_storage,
 )
+from astreum.storage.cold import insert as insert_module
 from astreum.storage.records import put_record_in_cold_storage
 from astreum.storage.setup import setup_storage
 from astreum.utils.config import config_setup
@@ -136,6 +138,24 @@ class TestColdAccounting(unittest.TestCase):
             stored = get_expr_from_cold_storage(node, expr.hash())
             self.assertIsNotNone(stored)
             self.assertEqual(stored.value, expr.value)
+
+    def test_level_stat_error_does_not_fail_the_put(self) -> None:
+        node = _make_node(
+            self.cold_path, scale="KB", max_level_0_files=1
+        )
+        first = bytes_(b"first")
+        self.assertTrue(put_expr_in_cold_storage(node, first))
+        second = bytes_(b"second")
+        with (
+            mock.patch.object(insert_module, "get_catalog", return_value=None),
+            mock.patch.object(insert_module, "_level_size", return_value=None),
+            mock.patch.object(node.logger, "warning") as log_warning,
+        ):
+            self.assertTrue(put_expr_in_cold_storage(node, second))
+        log_warning.assert_called()
+        stored = get_expr_from_cold_storage(node, second.hash())
+        self.assertIsNotNone(stored, "the written cell must remain readable")
+        self.assertEqual(stored.value, second.value)
 
     def test_startup_recomputes_file_count(self) -> None:
         node = _make_node(self.cold_path)

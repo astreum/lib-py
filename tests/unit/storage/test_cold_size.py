@@ -86,6 +86,64 @@ class TestColdStorageSize(unittest.TestCase):
         restarted = _make_node(self.cold_path)
         self.assertEqual(restarted.cold_storage_size, _disk_size(self.cold_path))
 
+    def test_startup_removes_orphan_tmp_files(self) -> None:
+        exprs = Path(self.cold_path) / "exprs"
+        records = Path(self.cold_path) / "records"
+        exprs_level_0 = exprs / "level_0"
+        exprs_level_2 = exprs / "level_2"
+        records_level_1 = records / "level_1"
+        for path in (exprs_level_0, exprs_level_2, records_level_1):
+            path.mkdir(parents=True, exist_ok=True)
+        tmp_files = [
+            exprs_level_0 / "AB.tmp",
+            exprs_level_2 / "3_index.tmp",
+            exprs_level_2 / "3_data.tmp",
+            records_level_1 / "1_data.tmp",
+        ]
+        for path in tmp_files:
+            path.write_bytes(b"tmp")
+        keep = exprs_level_2 / "2_index"
+        keep.write_bytes(b"keep")
+
+        _make_node(self.cold_path)
+
+        for path in tmp_files:
+            self.assertFalse(path.exists(), f"{path} should be removed at startup")
+        self.assertTrue(keep.exists(), "non-temp files must be kept")
+
+    def test_startup_reports_quarantined_cells_once(self) -> None:
+        quarantine = Path(self.cold_path) / "exprs" / "level_0" / "quarantine"
+        quarantine.mkdir(parents=True, exist_ok=True)
+        for name in ("AB" * 32, "CD" * 32):
+            (quarantine / f"{name}.bin").write_bytes(b"")
+        warnings = []
+
+        def warning(*args, **kwargs):
+            warnings.append(args)
+
+        config = config_setup(
+            {
+                "default_seed": None,
+                "cold_storage_path": self.cold_path,
+                "cold_storage_scale": "KB",
+            }
+        )
+        node = SimpleNamespace(
+            logger=SimpleNamespace(
+                info=lambda *a, **k: None,
+                error=lambda *a, **k: None,
+                warning=warning,
+                debug=lambda *a, **k: None,
+                exception=lambda *a, **k: None,
+            ),
+            config=config,
+        )
+        setup_storage(node, config)
+        quarantine_warnings = [
+            entry for entry in warnings if "quarantined" in str(entry[0])
+        ]
+        self.assertEqual(len(quarantine_warnings), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

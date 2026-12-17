@@ -56,6 +56,61 @@ def _level_0_file_count(table_dir: str | Path | None) -> int:
     return count
 
 
+def _cleanup_cold_startup(node: Any, cold_root: Path) -> None:
+    """Remove orphan temp files and report quarantined cells at startup.
+
+    Startup is the only time no compaction can be running, so any
+    ``*.tmp`` file left under a level directory is safe to delete.  Also
+    counts files left in ``level_0/quarantine`` and logs one summary line.
+
+    Args:
+        node: Node instance providing a logger.
+        cold_root: The cold storage root directory.
+
+    Returns: None
+    """
+    quarantined = 0
+    for table in ("exprs", "records"):
+        table_path = cold_root / table
+        try:
+            if not table_path.is_dir():
+                continue
+            level_paths = list(table_path.glob("level_*"))
+        except OSError:
+            continue
+        for level_path in level_paths:
+            try:
+                if not level_path.is_dir():
+                    continue
+                tmp_files = list(level_path.glob("*.tmp"))
+            except OSError:
+                continue
+            for tmp_path in tmp_files:
+                try:
+                    if tmp_path.is_file():
+                        tmp_path.unlink()
+                except OSError as exc:
+                    node.logger.warning(
+                        "Unable to remove orphan cold-storage temp file %s: %s",
+                        tmp_path,
+                        exc,
+                    )
+            quarantine_path = level_path / "quarantine"
+            try:
+                if not quarantine_path.is_dir():
+                    continue
+                for entry in quarantine_path.iterdir():
+                    if entry.is_file():
+                        quarantined += 1
+            except OSError:
+                continue
+    if quarantined:
+        node.logger.warning(
+            "Cold storage holds %d quarantined empty cell(s) in level_0/quarantine",
+            quarantined,
+        )
+
+
 def _cold_storage_size(cold_path: str | Path | None) -> int:
     """Sum the sizes of all files in every level of the cold store tables.
 
@@ -152,6 +207,9 @@ def setup_storage(node: Any, config: NodeConfig) -> None:
         except OSError:
             node.logger.warning("Disabling cold storage; unable to create tables in %s", cold_path)
             config.cold_storage_path = None
+
+    if config.cold_storage_path:
+        _cleanup_cold_startup(node, Path(config.cold_storage_path))
 
     node.cold_storage_level_0_size = _level_0_size(
         Path(config.cold_storage_path) / "exprs" if config.cold_storage_path else None

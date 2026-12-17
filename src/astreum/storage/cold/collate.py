@@ -95,8 +95,10 @@ def collate_exprs(
         logger: Optional logger that records each quarantined cell.
 
     Returns:
-        ``True`` on success (or when ``level_0`` is empty), ``False`` if the
-        input is malformed or an I/O error occurs (temp files are cleaned up).
+        ``True`` on success, or when ``level_0`` exists but has no entries
+        left to collate (including after quarantining only zero-byte cells).
+        ``False`` if ``level_0`` is missing, the input is malformed, or an
+        I/O error occurs (temp files are cleaned up).
     """
     level_0_path = Path(store_dir) / "level_0"
     level_1_path = Path(store_dir) / "level_1"
@@ -144,8 +146,10 @@ def collate_exprs(
             continue
         entries.append((expr_id, expr_path, expr_size))
 
+    # A present-but-empty level_0 is a no-op success so callers can reset
+    # their level_0 counters; a missing level_0 (checked above) is an error.
     if not entries:
-        return False
+        return True
 
     entries.sort(key=lambda item: item[0])
 
