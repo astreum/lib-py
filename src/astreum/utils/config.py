@@ -83,6 +83,8 @@ DEFAULT_STORAGE_CLAIM_FEE_SAMPLES = 64
 # Wanted account growth, percent per day. The default is the per-day
 # equivalent of 10% per year, the long-run return on capital.
 DEFAULT_STORAGE_TARGET_RETURN = (1.10 ** (1 / 365) - 1) * 100
+# Entries the claim worker's record scan reads per lock hold.
+DEFAULT_STORAGE_CLAIM_BAND = 1000
 DEFAULT_STORAGE_CLAIM_POLL_SECONDS = 2
 # The most eval budget one transaction may spend on authorizing itself.
 # Peers must agree: a different value is a consensus difference.
@@ -165,7 +167,7 @@ class NodeConfig:
         storage_request_flush_interval: float = DEFAULT_STORAGE_REQUEST_FLUSH_INTERVAL_SECONDS,
         storage_found_max_pages: int = DEFAULT_STORAGE_FOUND_MAX_PAGES,
         storage_found_max_bytes: int = DEFAULT_STORAGE_FOUND_MAX_BYTES,
-        storage_claim_band: Optional[int] = None,
+        storage_claim_band: Optional[int] = DEFAULT_STORAGE_CLAIM_BAND,
         storage_claim_hash_rate: Optional[float] = None,
         storage_claim_inclusion_delay: Optional[int] = None,
         storage_claim_fee_window: int = DEFAULT_STORAGE_CLAIM_FEE_WINDOW,
@@ -725,13 +727,15 @@ def _setup_storage_requests(config: Dict) -> None:
 def _setup_storage_claim(config: Dict) -> None:
     """Normalize the claim worker start values and the claim fee keys.
 
-    A start value of ``None`` or a missing key gives ``None``.
+    A missing band key gives ``DEFAULT_STORAGE_CLAIM_BAND``; an explicit
+    ``None`` start value gives ``None``.
     """
-    if config.get("storage_claim_band") is None:
+    band_raw = config.get("storage_claim_band", DEFAULT_STORAGE_CLAIM_BAND)
+    if band_raw is None:
         config["storage_claim_band"] = None
     else:
         config["storage_claim_band"] = _parse_int(
-            "storage_claim_band", config["storage_claim_band"], 1
+            "storage_claim_band", band_raw, 1
         )
     if config.get("storage_claim_hash_rate") is None:
         config["storage_claim_hash_rate"] = None

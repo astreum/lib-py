@@ -1,35 +1,49 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, BinaryIO, Iterator
 
-from astreum.storage.cold.merge import _iter_index_entries
+_INDEX_HEADER_BYTES = 64
+_INDEX_ENTRY_BYTES = 32 + 64 + 64
+_SCAN_CHUNK_ENTRIES = 4096
 
 
-def _read_index_ids(index_path: Path, start: int, limit: int) -> tuple[list[bytes], int]:
-    """Read up to ``limit`` entry ids from entry number ``start``.
-
-    Returns the ids and the total entry count from the header.
+def _read_index_header(index_file: BinaryIO) -> int:
+    """Read the entry count from an open index file.
 
     Raises:
-        OSError: If the file is gone or unreadable.
-        ValueError: If the file is malformed.
+        ValueError: If the file is too short for the header.
     """
-    entry_size = 32 + 64 + 64
-    with index_path.open("rb") as index_file:
-        count_bytes = index_file.read(64)
-        if len(count_bytes) != 64:
-            raise ValueError("Invalid index header")
-        count = int.from_bytes(count_bytes, "big", signed=False)
-        wanted = max(0, min(limit, count - start))
-        index_file.seek(64 + start * entry_size)
-        ids: list[bytes] = []
-        for _ in range(wanted):
-            entry = index_file.read(entry_size)
-            if len(entry) != entry_size:
-                raise ValueError("Invalid index entry")
-            ids.append(entry[:32])
-    return ids, count
+    count_bytes = index_file.read(_INDEX_HEADER_BYTES)
+    if len(count_bytes) != _INDEX_HEADER_BYTES:
+        raise ValueError("Invalid index header")
+    return int.from_bytes(count_bytes, "big", signed=False)
+
+
+def _read_index_batch(
+    index_file: BinaryIO, start: int, limit: int
+) -> list[bytes]:
+    """Read up to ``limit`` entry ids from an open index file.
+
+    The file must already have its header consumed (or be seekable); this
+    seeks to entry ``start`` and reads ``limit`` entries in one call.
+
+    Returns:
+        The 32-byte ids.
+
+    Raises:
+        OSError: If the file is unreadable.
+        ValueError: If an entry is truncated.
+    """
+    index_file.seek(_INDEX_HEADER_BYTES + start * _INDEX_ENTRY_BYTES)
+    expected = limit * _INDEX_ENTRY_BYTES
+    data = index_file.read(expected)
+    if len(data) != expected:
+        raise ValueError("Invalid index entry")
+    return [
+        data[offset : offset + 32]
+        for offset in range(0, expected, _INDEX_ENTRY_BYTES)
+    ]
 
 
 def iter_exprs_in_cold_storage(
@@ -45,6 +59,9 @@ def iter_exprs_in_cold_storage(
     delete source files) cannot race the listing while other cold reads are
     happening.
 
+    Each index file is opened once per scan and closed when the generator
+    finishes that segment, is closed, or is garbage collected.
+
     Args:
         node: A Node instance providing ``config`` and ``cold_storage_lock``.
         table: The cold-storage table to iterate (``"exprs"`` or
@@ -53,7 +70,8 @@ def iter_exprs_in_cold_storage(
             time from a saved offset, with the lock held only for each
             read. A file that is gone at the next read is skipped; a merge
             moved its entries to a higher level, which the scan reaches
-            later. When ``None``, a whole index file is read per lock hold.
+            later. When ``None``, entries are streamed in bounded chunks
+            (``_SCAN_CHUNK_ENTRIES``) per lock hold.
 
     Yields:
         The 32-byte content hash of each stored expression.
@@ -65,6 +83,7 @@ def iter_exprs_in_cold_storage(
         return
 
     root = Path(store_dir)
+    chunk_size = _SCAN_CHUNK_ENTRIES if batch is None else batch
 
     level_0_path = root / "level_0"
     if level_0_path.exists() and level_0_path.is_dir():
@@ -93,24 +112,38 @@ def iter_exprs_in_cold_storage(
                 key=lambda item: item[0],
             )
         for _file_number, index_path in index_paths:
-            if batch is not None:
+            index_file: BinaryIO | None = None
+            try:
+                with node.cold_storage_lock:
+                    try:
+                        index_file = index_path.open("rb")
+                        count = _read_index_header(index_file)
+                    except (OSError, ValueError, OverflowError):
+                        if index_file is not None:
+                            try:
+                                index_file.close()
+                            except OSError:
+                                pass
+                            index_file = None
+                        continue
+                if chunk_size <= 0:
+                    continue
                 offset = 0
-                while True:
+                while offset < count:
+                    limit = min(chunk_size, count - offset)
                     try:
                         with node.cold_storage_lock:
-                            ids, count = _read_index_ids(index_path, offset, batch)
+                            ids = _read_index_batch(index_file, offset, limit)
                     except (OSError, ValueError, OverflowError):
+                        break
+                    if not ids:
                         break
                     yield from ids
                     offset += len(ids)
-                    if not ids or offset >= count:
-                        break
-                continue
-            try:
-                with node.cold_storage_lock:
-                    entries = list(_iter_index_entries(index_path))
-            except (OSError, ValueError, OverflowError):
-                continue
-            for expr_id, _pos, _size in entries:
-                yield expr_id
+            finally:
+                if index_file is not None:
+                    try:
+                        index_file.close()
+                    except OSError:
+                        pass
         level += 1

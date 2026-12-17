@@ -173,10 +173,13 @@ class TestStorageClaimKeys(_ConfigCase):
         "storage_claim_inclusion_delay",
     )
 
-    def test_storage_claim_keys_default_none(self):
+    def test_storage_claim_keys_defaults(self):
         result = self.build()
-        for name in self.NAMES:
-            self.assertIsNone(getattr(result, name))
+        self.assertEqual(
+            result.storage_claim_band, config_module.DEFAULT_STORAGE_CLAIM_BAND
+        )
+        self.assertIsNone(result.storage_claim_hash_rate)
+        self.assertIsNone(result.storage_claim_inclusion_delay)
         result = self.build(**{name: None for name in self.NAMES})
         for name in self.NAMES:
             self.assertIsNone(getattr(result, name))

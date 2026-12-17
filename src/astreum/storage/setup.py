@@ -5,7 +5,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
-from astreum.utils.config import NodeConfig
+from astreum.utils.config import DEFAULT_STORAGE_CLAIM_BAND, NodeConfig
 
 
 def _level_0_size(table_dir: str | Path | None) -> int:
@@ -143,7 +143,7 @@ def setup_storage(node: Any, config: NodeConfig) -> None:
         node.is_storage_provider = False
     node.long_term_storage_interval = config.long_term_storage_interval
     node.long_term_cursor = 0
-    node.storage_claim_band = config.storage_claim_band or 1
+    node.storage_claim_band = config.storage_claim_band or DEFAULT_STORAGE_CLAIM_BAND
     node.storage_claim_bid = 1
     node.storage_claim_hash_rate = config.storage_claim_hash_rate
     node.storage_claim_inclusion_delay = config.storage_claim_inclusion_delay or 1
