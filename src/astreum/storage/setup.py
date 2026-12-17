@@ -135,6 +135,18 @@ def setup_storage(node: Any, config: NodeConfig) -> None:
     )
     node.cold_storage_size = _cold_storage_size(config.cold_storage_path)
 
+    if config.cold_storage_path:
+        try:
+            from astreum.storage.cold.catalog import attach_catalog
+
+            cold_root = Path(config.cold_storage_path)
+            for table in ("exprs", "records"):
+                catalog = attach_catalog(node, cold_root / table)
+                if catalog is not None:
+                    catalog.initialize()
+        except OSError:
+            pass
+
     node.is_storage_provider = bool(config.is_storage_provider)
     if node.is_storage_provider and not config.cold_storage_path:
         node.logger.error(

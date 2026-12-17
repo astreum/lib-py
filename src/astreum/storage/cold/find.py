@@ -4,7 +4,12 @@ from pathlib import Path
 from typing import Iterable, Optional
 
 
-def find_expr_in_index(index_filepath: str | Path, key: bytes) -> Optional[tuple[bytes, bytes]]:
+def find_expr_in_index(
+    index_filepath: str | Path,
+    key: bytes,
+    handle=None,
+    count: int | None = None,
+) -> Optional[tuple[bytes, bytes]]:
     """Binary-search an index file for a key and return its data location.
 
     Index files are sorted by key.  Each entry is 160 bytes: a 32-byte
@@ -14,6 +19,9 @@ def find_expr_in_index(index_filepath: str | Path, key: bytes) -> Optional[tuple
     Args:
         index_filepath: Path to a ``*_index`` file.
         key: The 32-byte content hash to look up.
+        handle: Optional already-open index file handle (from the cold
+            catalog).  When given it is reused and not closed here.
+        count: Optional cached entry count for ``handle``.
 
     Returns:
         A ``(position_bytes, size_bytes)`` tuple (each a 64-byte big-endian
@@ -22,6 +30,15 @@ def find_expr_in_index(index_filepath: str | Path, key: bytes) -> Optional[tuple
     """
     if len(key) != 32:
         return None
+
+    if handle is not None:
+        try:
+            if count is None:
+                handle.seek(0)
+                count = _read_index_count(handle)
+            return _search_open_index(handle, count, key)
+        except (OSError, ValueError):
+            return None
 
     index_path = Path(index_filepath)
     try:
@@ -36,6 +53,8 @@ def find_expr_in_index(index_filepath: str | Path, key: bytes) -> Optional[tuple
 def find_exprs_in_index(
     index_filepath: str | Path,
     keys: Iterable[bytes],
+    handle=None,
+    count: int | None = None,
 ) -> dict[bytes, tuple[int, int]]:
     """Binary-search an index file for many keys with a single open.
 
@@ -43,6 +62,9 @@ def find_exprs_in_index(
         index_filepath: Path to a ``*_index`` file.
         keys: The 32-byte content hashes to look up. They are sorted
             before the search; keys of another length are ignored.
+        handle: Optional already-open index file handle (from the cold
+            catalog).  When given it is reused and not closed here.
+        count: Optional cached entry count for ``handle``.
 
     Returns:
         A ``key -> (position, size)`` map holding only the keys that are
@@ -51,6 +73,21 @@ def find_exprs_in_index(
     sorted_keys = sorted({key for key in keys if len(key) == 32})
     hits: dict[bytes, tuple[int, int]] = {}
     if not sorted_keys:
+        return hits
+    if handle is not None:
+        try:
+            if count is None:
+                handle.seek(0)
+                count = _read_index_count(handle)
+            for key in sorted_keys:
+                hit = _search_open_index(handle, count, key)
+                if hit is not None:
+                    hits[key] = (
+                        int.from_bytes(hit[0], "big", signed=False),
+                        int.from_bytes(hit[1], "big", signed=False),
+                    )
+        except (OSError, ValueError):
+            pass
         return hits
     try:
         with Path(index_filepath).open("rb") as index_file:

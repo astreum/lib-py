@@ -60,6 +60,14 @@ def _next_collated_number(l1_path: Path) -> int:
     Returns:
         The next available file number.
     """
+    try:
+        from astreum.storage.cold.catalog import next_collated_number_for_level
+
+        cached_number = next_collated_number_for_level(l1_path)
+    except OSError:
+        cached_number = None
+    if cached_number is not None:
+        return cached_number
     max_number = -1
     for path in l1_path.glob("*_index"):
         prefix = path.name.split("_", 1)[0]
@@ -92,6 +100,13 @@ def collate_exprs(
     """
     level_0_path = Path(store_dir) / "level_0"
     level_1_path = Path(store_dir) / "level_1"
+
+    from astreum.storage.cold.catalog import (
+        close_handles_for_store,
+        invalidate_for_store,
+    )
+
+    close_handles_for_store(store_dir)
 
     if not level_0_path.exists() or not level_0_path.is_dir():
         return False
@@ -157,6 +172,7 @@ def collate_exprs(
             os.fsync(index_file.fileno())
     except (OSError, OverflowError):
         _cleanup_temp(index_tmp_path, data_tmp_path)
+        invalidate_for_store(store_dir)
         return False
 
     try:
@@ -167,6 +183,7 @@ def collate_exprs(
             os.fsync(data_file.fileno())
     except OSError:
         _cleanup_temp(index_tmp_path, data_tmp_path)
+        invalidate_for_store(store_dir)
         return False
 
     try:
@@ -175,12 +192,15 @@ def collate_exprs(
         _fsync_dir(level_1_path)
     except OSError:
         _cleanup_temp(index_tmp_path, data_tmp_path)
+        invalidate_for_store(store_dir)
         return False
 
     for _, _, _, expr_path in index_entries:
         try:
             expr_path.unlink()
         except OSError:
+            invalidate_for_store(store_dir)
             return False
 
+    invalidate_for_store(store_dir)
     return True

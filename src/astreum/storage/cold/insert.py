@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+from astreum.storage.cold.catalog import get_catalog
 from astreum.storage.cold.collate import collate_exprs
 from astreum.storage.cold.merge import merge_exprs
 from astreum.expression.encoding import encode_expr_to_bytes
@@ -119,6 +120,10 @@ def put_expr_in_cold_storage(
     level_0_path = store_dir / "level_0"
 
     with node.cold_storage_lock:
+        try:
+            catalog = get_catalog(node, table)
+        except OSError:
+            catalog = None
         expr_path = level_0_path / f"{expr_id.hex().upper()}.bin"
         tmp_path = expr_path.with_name(expr_path.name + ".tmp")
         try:
@@ -145,10 +150,24 @@ def put_expr_in_cold_storage(
             level = 1
             while True:
                 level_path = store_dir / f"level_{level}"
-                if not level_path.exists() or not level_path.is_dir():
-                    break
-
-                level_bytes = _level_size(level_path)
+                if catalog is not None:
+                    try:
+                        state = catalog.get_level(level)
+                    except OSError:
+                        catalog = None
+                        state = None
+                    if state is not None:
+                        if not state.exists:
+                            break
+                        level_bytes = state.total_bytes
+                    else:
+                        if not level_path.exists() or not level_path.is_dir():
+                            break
+                        level_bytes = _level_size(level_path)
+                else:
+                    if not level_path.exists() or not level_path.is_dir():
+                        break
+                    level_bytes = _level_size(level_path)
                 if level_bytes is None:
                     return False
                 try:

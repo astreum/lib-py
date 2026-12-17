@@ -77,6 +77,13 @@ def merge_exprs(store_dir: str | Path, level: int) -> bool:
     current_level_path = Path(store_dir) / f"level_{level}"
     next_level_path = Path(store_dir) / f"level_{level + 1}"
 
+    from astreum.storage.cold.catalog import (
+        close_handles_for_store,
+        invalidate_for_store,
+    )
+
+    close_handles_for_store(store_dir)
+
     if not current_level_path.exists() or not current_level_path.is_dir():
         return False
 
@@ -123,6 +130,7 @@ def merge_exprs(store_dir: str | Path, level: int) -> bool:
             os.fsync(index_file.fileno())
     except (OSError, OverflowError):
         _cleanup_temp(index_tmp_path, data_tmp_path)
+        invalidate_for_store(store_dir)
         return False
 
     source_files: dict[int, object] = {}
@@ -144,6 +152,7 @@ def merge_exprs(store_dir: str | Path, level: int) -> bool:
             os.fsync(data_file.fileno())
     except (OSError, ValueError):
         _cleanup_temp(index_tmp_path, data_tmp_path)
+        invalidate_for_store(store_dir)
         return False
     finally:
         for handle in source_files.values():
@@ -157,12 +166,15 @@ def merge_exprs(store_dir: str | Path, level: int) -> bool:
         _fsync_dir(next_level_path)
     except OSError:
         _cleanup_temp(index_tmp_path, data_tmp_path)
+        invalidate_for_store(store_dir)
         return False
     for entry in current_level_path.iterdir():
         try:
             if entry.is_file():
                 entry.unlink()
         except OSError:
+            invalidate_for_store(store_dir)
             return False
 
+    invalidate_for_store(store_dir)
     return True
