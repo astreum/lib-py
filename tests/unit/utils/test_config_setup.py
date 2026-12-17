@@ -21,6 +21,11 @@ from astreum.utils.config import config_setup
 INT_KEYS = [
     ("hot_storage_limit", None, config_module.DEFAULT_HOT_STORAGE_LIMIT),
     ("cold_storage_limit", None, config_module.DEFAULT_COLD_STORAGE_LIMIT),
+    (
+        "cold_storage_max_level_0_files",
+        1,
+        config_module.DEFAULT_COLD_STORAGE_MAX_LEVEL_0_FILES,
+    ),
     ("logging_retention_days", None, config_module.DEFAULT_LOGGING_RETENTION_DAYS),
     ("incoming_queue_size_limit", 0, config_module.DEFAULT_INCOMING_QUEUE_SIZE_LIMIT_BYTES),
     ("peer_timeout", 1, config_module.DEFAULT_PEER_TIMEOUT_SECONDS),

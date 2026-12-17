@@ -14,6 +14,7 @@ from astreum.machine.tokenizer import tokenize
 DEFAULT_HOT_STORAGE_LIMIT = 1 << 30  # 1 GiB
 DEFAULT_COLD_STORAGE_LIMIT = 10 << 30  # 10 GiB
 DEFAULT_COLD_STORAGE_SCALE = "MB"
+DEFAULT_COLD_STORAGE_MAX_LEVEL_0_FILES = 2500
 DEFAULT_PORT = 52780
 DEFAULT_LOGGING_ENABLED = True
 DEFAULT_LOGGING_RETENTION_DAYS = 7
@@ -132,6 +133,7 @@ class NodeConfig:
         cold_storage_limit: int = DEFAULT_COLD_STORAGE_LIMIT,
         cold_storage_scale: str = DEFAULT_COLD_STORAGE_SCALE,
         cold_storage_base_size: int = 1_000_000,
+        cold_storage_max_level_0_files: int = DEFAULT_COLD_STORAGE_MAX_LEVEL_0_FILES,
         cold_storage_path: Optional[str] = None,
         sent_transactions_path: Optional[str] = None,
         logging_retention_days: int = DEFAULT_LOGGING_RETENTION_DAYS,
@@ -222,6 +224,7 @@ class NodeConfig:
         self.cold_storage_limit = cold_storage_limit
         self.cold_storage_scale = cold_storage_scale
         self.cold_storage_base_size = cold_storage_base_size
+        self.cold_storage_max_level_0_files = cold_storage_max_level_0_files
         self.cold_storage_path = cold_storage_path
         self.sent_transactions_path = sent_transactions_path
         self.logging_retention_days = logging_retention_days
@@ -451,6 +454,14 @@ def _setup_storage_limits(config: Dict) -> None:
         raise ValueError("cold_storage_scale must be one of: KB, MB, GB")
     config["cold_storage_scale"] = cold_scale
     config["cold_storage_base_size"] = scale_bytes[cold_scale]
+    config["cold_storage_max_level_0_files"] = _parse_int(
+        "cold_storage_max_level_0_files",
+        config.get(
+            "cold_storage_max_level_0_files",
+            DEFAULT_COLD_STORAGE_MAX_LEVEL_0_FILES,
+        ),
+        1,
+    )
 
     cold_path_raw = config.get("cold_storage_path")
     if cold_path_raw:

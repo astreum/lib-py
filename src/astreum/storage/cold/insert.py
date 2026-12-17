@@ -62,10 +62,19 @@ def put_expr_in_cold_storage(
     """Write an Expr into cold storage with automatic collation and merging.
 
     Stores the expression bytes to the table's ``level_0`` under its content
-    hash. If ``level_0`` exceeds ``cold_storage_base_size``, triggers a
+    hash. If ``level_0`` exceeds ``cold_storage_base_size`` or holds more
+    than ``cold_storage_max_level_0_files`` ``*.bin`` files, triggers a
     collation step that packs entries into higher levels. Higher
     levels that exceed their size limit (``base_size × 10^level``)
     are merged recursively.
+
+    The ``cold_storage_size`` counter and the per-table ``size_attr`` and
+    level-0 file count approximate unique stored cells: an overwrite of an
+    existing ``level_0`` file does not increment them again. The counters are
+    in-memory only, so a crash between the rename and the counter update can
+    undercount by at most one cell. Per-event collation work is bounded by
+    ``cold_storage_max_level_0_files``; the cap does not bound total blocked
+    time across events.
 
     Store Link children before their parent to guarantee that
     all dependencies are on disk before the parent reference.
@@ -126,6 +135,9 @@ def put_expr_in_cold_storage(
             catalog = None
         expr_path = level_0_path / f"{expr_id.hex().upper()}.bin"
         tmp_path = expr_path.with_name(expr_path.name + ".tmp")
+        # The only writer of level_0 files is this lock-protected path, so an
+        # existing target means an overwrite of the same content-addressed cell.
+        is_new = not expr_path.exists()
         try:
             tmp_path.write_bytes(expr_bytes)
             os.replace(tmp_path, expr_path)
@@ -136,16 +148,28 @@ def put_expr_in_cold_storage(
                 pass
             return False
 
-        node.cold_storage_size += len(expr_bytes)
-
+        count_attr = (
+            "records_level_0_files"
+            if table == "records"
+            else "cold_storage_level_0_files"
+        )
         size = getattr(node, size_attr, 0)
-        size += len(expr_bytes)
-        setattr(node, size_attr, size)
+        level_0_files = getattr(node, count_attr, 0)
+        if is_new:
+            node.cold_storage_size += len(expr_bytes)
+            size += len(expr_bytes)
+            setattr(node, size_attr, size)
+            level_0_files += 1
+            setattr(node, count_attr, level_0_files)
 
-        if size > node.config.cold_storage_base_size:
+        if (
+            size > node.config.cold_storage_base_size
+            or level_0_files > node.config.cold_storage_max_level_0_files
+        ):
             if not collate_exprs(store_dir, node.logger):
                 return False
             setattr(node, size_attr, 0)
+            setattr(node, count_attr, 0)
 
             level = 1
             while True:
