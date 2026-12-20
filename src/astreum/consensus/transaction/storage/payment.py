@@ -15,8 +15,8 @@ from astreum.consensus.transaction.deferred import TransactionDeferred
 from astreum.consensus.transaction.storage.initial import block_scope, storage_walk_size
 from astreum.consensus.constants import PROVIDERS_PER_RECORD, TREASURY_ADDRESS
 from astreum.consensus.transaction.storage.difficulty import (
+    TAKEOVER_TARGET_BLOCKS,
     distance_delta,
-    fair_interval,
     parent_storage_difficulty,
     required_bits,
     takeover_position,
@@ -411,7 +411,7 @@ def handle_storage_payment_contract(
                     sender=transaction.sender, winner=previous_winner, storage_id=storage_id
                 )
                 block.storage_votes += takeover_vote(
-                    takeover_position(elapsed, delta), fair_interval(block.previous_block)
+                    takeover_position(elapsed, delta), TAKEOVER_TARGET_BLOCKS
                 )
 
         return minted, prepay_blocks, items

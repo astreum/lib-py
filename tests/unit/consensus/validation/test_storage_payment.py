@@ -1074,7 +1074,7 @@ class TestStoragePayment(unittest.TestCase):
         claim = self._valid_claim(record, slots, list_id)
         patches = [
             patch.object(payment, "required_bits", return_value=bits),
-            patch.object(payment, "fair_interval", return_value=interval),
+            patch.object(payment, "TAKEOVER_TARGET_BLOCKS", interval),
             *extra_patches,
         ]
         for p in patches:
@@ -1100,6 +1100,9 @@ class TestStoragePayment(unittest.TestCase):
         self.assertEqual(self._status(), STATUS_SUCCESS)
         self.assertEqual(self.block.storage_votes, -1)
         self.assertEqual(self.block.storage_claim_count, 1)
+
+    def test_takeover_uses_era_target(self):
+        self.assertEqual(payment.TAKEOVER_TARGET_BLOCKS, 1024)
 
     def _takeover_with_delta(self, elapsed, delta):
         self._takeover(

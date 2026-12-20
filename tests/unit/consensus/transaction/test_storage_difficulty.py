@@ -9,7 +9,9 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from astreum.expression import ZERO32  # noqa: E402
+from astreum.crypto.bloom_search import ERA_SIZE  # noqa: E402
 from astreum.consensus.transaction.storage.difficulty import (  # noqa: E402
+    TAKEOVER_TARGET_BLOCKS,
     distance_delta,
     fair_interval,
     next_storage_difficulty,
@@ -90,6 +92,17 @@ class StorageDifficultyTests(unittest.TestCase):
         self.assertEqual(next_storage_difficulty(3, -2), 2)
         self.assertEqual(next_storage_difficulty(0, -1), 0)
         self.assertEqual(next_storage_difficulty(3, 0), 3)
+
+    def test_takeover_target_is_one_era(self):
+        self.assertEqual(TAKEOVER_TARGET_BLOCKS, ERA_SIZE)
+
+    def test_next_difficulty_walks_both_ways_without_clamps(self):
+        self.assertEqual(next_storage_difficulty(24, 1), 25)
+        self.assertEqual(next_storage_difficulty(24, -1), 23)
+        self.assertEqual(next_storage_difficulty(24, 0), 24)
+        self.assertEqual(next_storage_difficulty(45, 1), 46)
+        self.assertEqual(next_storage_difficulty(1, -1), 0)
+        self.assertEqual(next_storage_difficulty(0, -1), 0)
 
     def test_parent_storage_difficulty(self):
         self.assertEqual(

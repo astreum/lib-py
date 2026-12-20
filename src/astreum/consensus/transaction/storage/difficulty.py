@@ -2,6 +2,9 @@ from __future__ import annotations
 
 from astreum.expression import ZERO32
 from astreum.consensus.constants import PROVIDERS_PER_RECORD
+from astreum.crypto.bloom_search.search import ERA_SIZE
+
+TAKEOVER_TARGET_BLOCKS = ERA_SIZE
 
 
 def shared_prefix_bits(a: bytes, b: bytes) -> int:
