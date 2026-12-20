@@ -63,6 +63,7 @@ from astreum.storage.workers.claim_flow import (
 )
 from astreum.storage.workers.claim_schedule import (
     _RECEIPT_OVERHEAD_BYTES,
+    CLAIM_PLAN_STALENESS_BLOCKS,
     DEFAULT_BLOCKS_PER_DAY,
     ClaimQueue,
     LaneChoice,
@@ -76,6 +77,7 @@ from astreum.storage.workers.claim_schedule import (
     queue_pop_due,
     queue_push,
     r_you_per_block,
+    seconds_per_block,
 )
 from astreum.storage.workers.profitability import (
     build_bond_book,
@@ -90,13 +92,69 @@ if TYPE_CHECKING:
 # A claim: (storage_id, slot_expr_bytes, proof, nonce, lane, mode).
 Claim = tuple[bytes, bytes, list[bytes], int, int, int]
 
-# A claim with its payout:
-# (storage_id, slot_expr_bytes, proof, nonce, lane, mode, payout).
-Entry = tuple[bytes, bytes, list[bytes], int, int, int, int]
+# A claim with its payout, the lane terms used to price it at send, and the
+# plan height: (storage_id, slot_expr_bytes, proof, nonce, lane, mode, payout,
+# new_size, base_height, plan_height).
+Entry = tuple[
+    bytes, bytes, list[bytes], int, int, int, int, int, int, int
+]
 
 # A claim tx is cut at about this many bytes, well under one STORAGE_FOUND page
 # (PAGE_ENTRY_BUDGET), so a peer can fetch it in one response.
 MAX_CLAIM_TX_BYTES = 60_000
+
+# A plan older than CLAIM_PLAN_STALENESS_BLOCKS blocks is stale: the lane
+# state may have changed while the proof was being built, so the batch is
+# dropped and re-planned instead of broadcast.
+
+# A transaction still pending after this many blocks is treated as lost, so
+# one unreadable receipt or scan cannot wedge the single in-flight slot.
+IN_FLIGHT_PENDING_BLOCKS = 128
+
+_EMA_WEIGHT = 0.2
+
+
+def _status(node) -> dict:
+    """Return this node's claim status dict, creating it when missing."""
+    status = getattr(node, "storage_claim_status", None)
+    if status is None:
+        status = {}
+        node.storage_claim_status = status
+    return status
+
+
+def _update_status(node, **fields) -> dict:
+    """Merge fields into the node's claim status and return it."""
+    status = _status(node)
+    status.update(fields)
+    return status
+
+
+def _update_ema(node, name: str, observed: float) -> None:
+    """Update an EMA attribute on the node with one observation."""
+    if observed is None or observed < 0:
+        return
+    current = getattr(node, name, None)
+    if current is None:
+        value = float(observed)
+    else:
+        value = (1 - _EMA_WEIGHT) * current + _EMA_WEIGHT * float(observed)
+    setattr(node, name, value)
+
+
+def _estimate_claim_seconds(node, bits: int) -> float:
+    """Return the expected time to build one claim with these work bits."""
+    overhead = (
+        (getattr(node, "storage_claim_record_ema", None) or 0.0)
+        + (getattr(node, "storage_claim_read_ema", None) or 0.0)
+        + (getattr(node, "storage_claim_proof_ema", None) or 0.0)
+    )
+    if bits <= 0:
+        return overhead
+    rate = getattr(node, "storage_claim_hash_rate", None) or 0.0
+    if rate <= 0:
+        return overhead
+    return (2 ** bits) / rate + overhead
 
 
 def measure_hash_rate() -> float:
@@ -126,6 +184,8 @@ def _find_nonce(
     bits: int,
     max_nonces: int,
     should_stop: Callable[[], bool],
+    start_nonce: int = 0,
+    on_progress: Callable[[int], None] | None = None,
 ) -> int | None:
     """Search for a PoW nonce in chunks, pausing between them.
 
@@ -141,12 +201,14 @@ def _find_nonce(
         bits: The leading zero bits the work hash needs.
         max_nonces: The most nonces to try.
         should_stop: Returns True to give up.
+        start_nonce: Resume the search at this nonce instead of zero.
+        on_progress: Called after each chunk with the next nonce to try.
 
     Returns:
         The nonce, or None if the budget ran out or the search was stopped.
     """
     lane_byte = bytes([lane])
-    nonce = 0
+    nonce = max(0, int(start_nonce))
     while nonce < max_nonces:
         chunk = max(1, int(node.storage_claim_hash_rate * sys.getswitchinterval()))
         end = min(nonce + chunk, max_nonces)
@@ -158,6 +220,8 @@ def _find_nonce(
                 return nonce
             nonce += 1
         node.storage_claim_hash_rate = tried / max(time.perf_counter() - start, 1e-9)
+        if on_progress is not None:
+            on_progress(nonce)
         if should_stop():
             return None
         time.sleep(0)
@@ -185,8 +249,23 @@ def _build_claims(
         should_stop: Returns True to stop the PoW.
 
     Returns:
-        ``(storage_id, slot_bytes, proof, nonce, lane, mode, payout)`` entries.
+        ``(storage_id, slot_bytes, proof, nonce, lane, mode, payout,
+        new_size, base_height, plan_height)`` entries. A claim that cannot be
+        built gives no entry.
     """
+    started = time.perf_counter()
+    status = _update_status(
+        node,
+        build_total=0,
+        build_done=0,
+        build_elapsed_s=0.0,
+        build_built=0,
+        build_no_slot=0,
+        build_stopped=0,
+        build_exhausted=0,
+        build_max_nonces=max_nonces,
+    )
+    read_started = started
     blobs = get_records_from_cold_storage(node, [plan[0] for plan in plans]) if plans else {}
 
     ready = []
@@ -217,26 +296,125 @@ def _build_claims(
             slots[slot_id] = expr
     if missing:
         slots.update(get_exprs_from_cold_storage(node, missing))
+    read_seconds = time.perf_counter() - read_started
+    if ready:
+        _update_ema(node, "storage_claim_read_ema", read_seconds / len(ready))
+    status["build_total"] = len(ready)
 
     me = validator_account_address(node.storage_public_key_bytes)
     entries: list[Entry] = []
-    for storage_id, record, choice, tree, index, slot_id in ready:
+    logger = getattr(node, "logger", None)
+    hash_rate = getattr(node, "storage_claim_hash_rate", None) or 0.0
+    cursors = getattr(node, "storage_claim_nonce_cursors", None)
+    if not isinstance(cursors, dict):
+        cursors = {}
+        node.storage_claim_nonce_cursors = cursors
+    for index_in_batch, (storage_id, record, choice, tree, index, slot_id) in enumerate(
+        ready, 1
+    ):
         data_expr = slots.get(slot_id)
         if data_expr is None:
+            status["build_no_slot"] += 1
+            status["build_done"] = index_in_batch
+            status["build_elapsed_s"] = time.perf_counter() - started
             continue
         slot_bytes = encode_expr_to_bytes(_single_cell(data_expr, node, None))
+        proof_started = time.perf_counter()
         proof = generate_merkle_tree_proof(tree, index)
+        proof_seconds = time.perf_counter() - proof_started
+        _update_ema(node, "storage_claim_proof_ema", proof_seconds)
+
         lane_state = record.lanes[choice.lane]
         prefix = lane_state.block_hash + me + storage_id + slot_id + slot_bytes
-        nonce = _find_nonce(node, prefix, choice.lane, choice.bits, max_nonces, should_stop)
+        cursor_key = (prefix, choice.lane)
+        if cursor_key not in cursors:
+            if len(cursors) >= 4096:
+                cursors.pop(next(iter(cursors)), None)
+            cursors[cursor_key] = 0
+        start_nonce = int(cursors.get(cursor_key, 0) or 0)
+
+        def _progress(next_nonce: int, key=cursor_key) -> None:
+            cursors[key] = next_nonce
+
+        pow_started = time.perf_counter()
+        nonce = _find_nonce(
+            node,
+            prefix,
+            choice.lane,
+            choice.bits,
+            max_nonces,
+            should_stop,
+            start_nonce=start_nonce,
+            on_progress=_progress,
+        )
+        pow_seconds = time.perf_counter() - pow_started
+        _update_ema(node, "storage_claim_pow_ema", pow_seconds)
+        if nonce is None:
+            if should_stop():
+                status["build_stopped"] += 1
+                reason = "deadline"
+            else:
+                status["build_exhausted"] += 1
+                reason = "nonce budget"
+                cursors.pop(cursor_key, None)
+            if logger is not None:
+                logger.debug(
+                    "Claim worker: claim %s PoW failed (%s) after %.1fs for %d bits "
+                    "(start_nonce=%d, max_nonces=%d, hash_rate=%.0f)",
+                    storage_id.hex(),
+                    reason,
+                    pow_seconds,
+                    choice.bits,
+                    start_nonce,
+                    max_nonces,
+                    hash_rate,
+                )
+        else:
+            cursors.pop(cursor_key, None)
+            if choice.bits > 0 and hash_rate > 0:
+                budget_seconds = max(1, max_nonces) / hash_rate
+                if pow_seconds > 2 * budget_seconds and logger is not None:
+                    logger.info(
+                        "Claim worker: claim %s PoW took %.1fs for %d bits",
+                        storage_id.hex(),
+                        pow_seconds,
+                        choice.bits,
+                    )
+        status["build_done"] = index_in_batch
+        status["build_elapsed_s"] = time.perf_counter() - started
         if nonce is not None:
             payout = record.new_size * (head.height - lane_state.height)
             # The mode is a batch decision: _send_batch pays cash when the
             # balance covers the fee and finances it when it does not.
             entries.append(
-                (storage_id, slot_bytes, proof, nonce, choice.lane, 1, payout)
+                (
+                    storage_id,
+                    slot_bytes,
+                    proof,
+                    nonce,
+                    choice.lane,
+                    1,
+                    payout,
+                    record.new_size,
+                    lane_state.height,
+                    head.height,
+                )
             )
         time.sleep(0)
+    status["build_elapsed_s"] = time.perf_counter() - started
+    status["build_built"] = len(entries)
+    if logger is not None:
+        logger.info(
+            "Claim worker: built %d/%d claim(s) in %.1fs "
+            "(stopped %d, exhausted %d, no slot %d, max nonces %d)",
+            len(entries),
+            len(ready),
+            status["build_elapsed_s"],
+            status["build_stopped"],
+            status["build_exhausted"],
+            status["build_no_slot"],
+            max_nonces,
+        )
     return entries
 
 
@@ -1129,7 +1307,42 @@ def _with_mode(entries: list[Entry], mode: int) -> list[Entry]:
     Returns:
         The same entries with the mode replaced.
     """
-    return [(*entry[:5], mode, entry[6]) for entry in entries]
+    return [(*entry[:5], mode, *entry[6:]) for entry in entries]
+
+
+def _with_payout(entries: list[Entry], height: int) -> list[Entry]:
+    """Return the entries with their payout measured at the send height.
+
+    Entries built by this worker carry ``new_size`` and ``base_height`` after
+    the payout, so a long proof build still prices the batch at the block
+    where it is sent. Older seven-item entries keep their stored payout.
+
+    Args:
+        entries: The claim entries with their payouts.
+        height: The block height at which the transaction is sent.
+
+    Returns:
+        The entries with their payout updated where the lane terms exist.
+    """
+    updated = []
+    for entry in entries:
+        if len(entry) >= 9:
+            payout = entry[7] * max(0, height - entry[8])
+            updated.append((*entry[:6], payout, *entry[7:]))
+        else:
+            updated.append(entry)
+    return updated
+
+
+def _send_bid(node: Node, sent) -> int:
+    """Return the base fee to bid, refreshed at the send height."""
+    factor = getattr(node, "storage_claim_bid_factor", 1) or 1
+    try:
+        bid = max(1, estimate_transaction_base_fee(node, sent) * factor)
+    except Exception:
+        bid = getattr(node, "storage_claim_bid", 1) or 1
+    node.storage_claim_bid = bid
+    return bid
 
 
 def _send_batch(
@@ -1175,6 +1388,15 @@ def _send_batch(
     tx_bytes = 0
     try:
         sent = node.latest_block or head
+        if sent.height - head.height > CLAIM_PLAN_STALENESS_BLOCKS:
+            _update_status(node, last_drop_reason="plan stale")
+            node.logger.info(
+                "Claim worker: plan stale by %d blocks; dropping %d claim(s)",
+                sent.height - head.height,
+                len(entries),
+            )
+            return None, tx_bytes
+        bid = _send_bid(node, sent)
         own = sent.accounts.get_account(
             validator_account_address(node.storage_public_key_bytes), node
         )
@@ -1201,7 +1423,7 @@ def _send_batch(
             [entry[:6] for entry in cash_entries],
             node.storage_secret_key,
             counter,
-            node.storage_claim_bid,
+            bid,
             prepay_blocks=0,
             sender_node=sender_node,
         )
@@ -1217,6 +1439,7 @@ def _send_batch(
             if prepay_blocks is None or prepay_blocks <= 0:
                 if balance < cash_share:
                     _release_counter(node, counter)
+                    _update_status(node, last_drop_reason="bond unpriced")
                     node.logger.info(
                         "Claim worker: cannot price the claim bond; "
                         "deferring %d claim(s)",
@@ -1231,18 +1454,19 @@ def _send_batch(
                     [entry[:6] for entry in entries],
                     node.storage_secret_key,
                     counter,
-                    node.storage_claim_bid,
+                    bid,
                     prepay_blocks=prepay_blocks,
                     sender_node=sender_node,
                 )
                 tx_bytes = _tree_bytes(tx.expr())
         if not financed:
             entries = cash_entries
+        entries = _with_payout(entries, sent.height)
         # The validator charges the auth run for this transaction, and the
         # payout must cover it. The fee is the configured verify cost.
         auth_cost = max(0, int(node.config.ed25519_verify_cost))
         cost = (
-            node.storage_claim_bid
+            bid
             + storage_fee(tx_bytes)
             + storage_fee(_RECEIPT_OVERHEAD_BYTES)
             + auth_cost
@@ -1250,6 +1474,7 @@ def _send_batch(
         total_payout = sum(entry[6] for entry in entries)
         if total_payout <= cost:
             _release_counter(node, counter)
+            _update_status(node, last_drop_reason="payout below cost")
             node.logger.info(
                 "Claim worker: batch payout %d does not exceed cost %d; "
                 "dropping %d claim(s)",
@@ -1261,6 +1486,7 @@ def _send_batch(
         from astreum.consensus.transaction.send import send_transaction
         tx_hash = tx.hash or tx.expr().hash()
         send_transaction(node, tx)
+        _update_status(node, last_drop_reason="")
         node.logger.info(
             "Claim worker: submitted %d claim(s) in tx %s (payout %d, cost %d, %s)",
             len(entries),
@@ -1323,7 +1549,7 @@ def _claim_step(
         queue: The claim queue.
         held: ``storage_id -> (new_size, shared prefix bits)`` for each held lane.
         bytes_per_claim: The bytes one claim adds to a transaction.
-        should_stop: Returns True to stop the PoW.
+        should_stop: Returns True to stop planning and the PoW.
 
     Returns:
         The claim entries built.
@@ -1341,7 +1567,23 @@ def _claim_step(
     service = claim_service(cost, rate)
     records: list[tuple[bytes, StorageRecord]] = []
     lost: set[bytes] = set()
-    for storage_id in ids:
+    build_budget_seconds = getattr(
+        node, "storage_claim_build_budget_seconds", None
+    )
+    planning_deadline = (
+        time.monotonic() + build_budget_seconds / 2
+        if build_budget_seconds
+        else None
+    )
+    for index, storage_id in enumerate(ids):
+        if should_stop() or (
+            planning_deadline is not None
+            and time.monotonic() > planning_deadline
+        ):
+            for remaining_id in ids[index:]:
+                queue_push(queue, remaining_id, head.height + 1)
+            break
+        read_started = time.perf_counter()
         record = None
         try:
             record_head, record_block = get_from_radix_tree_with_block(
@@ -1357,6 +1599,9 @@ def _claim_step(
                 storage_id.hex(),
                 exc,
             )
+        _update_ema(
+            node, "storage_claim_record_ema", time.perf_counter() - read_started
+        )
         if record is None:
             held.pop(storage_id, None)
             node.storage_profit_records.pop(storage_id, None)
@@ -1390,11 +1635,15 @@ def _claim_step(
         reverse=True,
     )
 
-    budget = pow_budget(node.storage_claim_hash_rate, interval, len(held))
-    affordable = affordable_bits(budget)
     blocks_per_day = (
         getattr(node, "storage_blocks_per_day", None) or DEFAULT_BLOCKS_PER_DAY
     )
+    budget = pow_budget(
+        node.storage_claim_hash_rate,
+        block_seconds=seconds_per_block(blocks_per_day),
+        window_blocks=CLAIM_PLAN_STALENESS_BLOCKS,
+    )
+    affordable = affordable_bits(budget)
     r_you = r_you_per_block(node.config.storage_target_return, blocks_per_day)
     margin = max(1, node.storage_claim_inclusion_delay)
     urgent = False
@@ -1409,6 +1658,7 @@ def _claim_step(
             interval,
             node.storage_claim_inclusion_delay,
             affordable,
+            payout_rate=r_you,
         )
         if interval is None:
             # Bootstrap: no claim rhythm on chain yet. Wait until the lane's
@@ -1449,11 +1699,28 @@ def _claim_step(
             if interval is not None:
                 urgent = urgent or due - head.height <= margin
 
+    build_budget_seconds = getattr(
+        node, "storage_claim_build_budget_seconds", None
+    )
+    if build_budget_seconds is not None and len(plans) > 1:
+        selected = []
+        used_seconds = 0.0
+        for plan in plans:
+            estimate = _estimate_claim_seconds(node, plan[2].bits)
+            if selected and used_seconds + estimate > build_budget_seconds:
+                queue_push(queue, plan[0], head.height + 1)
+                continue
+            selected.append(plan)
+            used_seconds += estimate
+        plans = selected
+
     if not plans:
         return []
+    node.storage_claim_bid_factor = 2 if urgent else 1
     try:
-        node.storage_claim_bid = estimate_transaction_base_fee(node, head) * (
-            2 if urgent else 1
+        node.storage_claim_bid = (
+            estimate_transaction_base_fee(node, head)
+            * node.storage_claim_bid_factor
         )
     except Exception:
         node.logger.debug(
@@ -1461,11 +1728,20 @@ def _claim_step(
             node.storage_claim_bid,
             exc_info=True,
         )
+    _update_status(
+        node,
+        build_total=len(plans),
+        build_done=0,
+        build_elapsed_s=0.0,
+    )
     entries = _build_claims(node, head, plans, budget, should_stop)
     built = {entry[0] for entry in entries}
     for storage_id, _, _ in plans:
         if storage_id not in built:
-            queue_push(queue, storage_id, retry)
+            # A build stopped by the deadline keeps its nonce cursor. Retry
+            # on the next pass so the search resumes, not after a fair
+            # interval that can be years long.
+            queue_push(queue, storage_id, head.height + 1)
     return entries
 
 
@@ -1497,6 +1773,7 @@ def claim_storage(node: Node) -> None:
     held: dict[bytes, tuple[int, int]] = {}
     in_flight: InFlight | None = None
     pending: list[Entry] = []
+    carry_entries: list[Entry] = []
     capacity = CapacityLog()
     scan = iter_records_in_cold_storage(node, batch=node.storage_claim_band)
     refresh: list[bytes] = []
@@ -1507,6 +1784,59 @@ def claim_storage(node: Node) -> None:
     balance = 0
     bonds: list = []
     last_head_time: float | None = None
+    in_flight_state: str | None = None
+    last_reported_action: str | None = None
+
+    def report(action: str, **fields) -> None:
+        nonlocal last_reported_action
+        if action != "idle":
+            fields["idle_reason"] = None
+        status = _update_status(node, last_action=action, **fields)
+        if action == last_reported_action:
+            return
+        last_reported_action = action
+        if action == "idle":
+            node.logger.info(
+                "Claim worker: idle until #%s "
+                "(reason %s; fair %s, held %s, queue %s, band %s; "
+                "built %s/%s in %.1fs, stopped %s, exhausted %s, no slot %s)",
+                status.get("queue_min_due"),
+                status.get("idle_reason") or status.get("stall") or "unspecified",
+                status.get("fair_interval"),
+                status.get("held"),
+                status.get("queue_len"),
+                status.get("band"),
+                status.get("build_built"),
+                status.get("build_total"),
+                status.get("build_elapsed_s") or 0.0,
+                status.get("build_stopped"),
+                status.get("build_exhausted"),
+                status.get("build_no_slot"),
+            )
+        elif action == "confirm":
+            flight = status.get("in_flight") or {}
+            node.logger.info(
+                "Claim worker: waiting on claim sent at #%s (%s, age %s blocks)",
+                flight.get("sent_height"),
+                flight.get("status"),
+                flight.get("age_blocks"),
+            )
+        elif action == "build":
+            node.logger.info(
+                "Claim worker: building %s claim(s) "
+                "(band %s, fair %s, affordable bits %s, queue %s)",
+                status.get("build_total"),
+                status.get("band"),
+                status.get("fair_interval"),
+                status.get("affordable_bits"),
+                status.get("queue_len"),
+            )
+        elif action == "send":
+            node.logger.info(
+                "Claim worker: sending claim batch (band %s, queue %s)",
+                status.get("band"),
+                status.get("queue_len"),
+            )
 
     while not stop.is_set():
         head = node.latest_block
@@ -1514,6 +1844,13 @@ def claim_storage(node: Node) -> None:
         fair = None
         try:
             if head is None:
+                _update_status(
+                    node,
+                    head_height=None,
+                    in_flight=None,
+                    idle_reason="no head block",
+                )
+                report("idle")
                 stop.wait(node.storage_claim_poll_seconds)
                 continue
             if head is not tree_head:
@@ -1533,7 +1870,9 @@ def claim_storage(node: Node) -> None:
                 last_head_time = now
                 account = head.accounts.get_account(STORAGE_ADDRESS, node)
                 try:
-                    node.storage_claim_bid = estimate_transaction_base_fee(node, head)
+                    node.storage_claim_bid = estimate_transaction_base_fee(
+                        node, head
+                    ) * (getattr(node, "storage_claim_bid_factor", 1) or 1)
                 except Exception:
                     node.logger.debug(
                         "Claim worker: base fee estimate failed; bidding 1",
@@ -1585,52 +1924,164 @@ def claim_storage(node: Node) -> None:
             fair = fair_interval(head)
             if fair is not None:
                 fair = max(1, fair)
+            block_seconds = seconds_per_block(
+                getattr(node, "storage_blocks_per_day", None)
+            )
+            held_count = len(held)
+            queue_min_due = queue.heap[0][0] if queue.heap else None
+            status_fields = dict(
+                head_height=head.height,
+                fair_interval=fair,
+                held=held_count,
+                queue_len=len(queue.heap),
+                queue_min_due=queue_min_due,
+                next_due_eta_blocks=(
+                    max(0, queue_min_due - head.height)
+                    if queue_min_due is not None
+                    else None
+                ),
+                band=band,
+                affordable_bits=affordable_bits(
+                    pow_budget(
+                        getattr(node, "storage_claim_hash_rate", 0) or 0,
+                        block_seconds=block_seconds,
+                        window_blocks=CLAIM_PLAN_STALENESS_BLOCKS,
+                    )
+                ),
+                pending_len=len(pending),
+                in_flight=(
+                    None
+                    if in_flight is None
+                    else {
+                        "status": in_flight_state,
+                        "sent_height": in_flight.sent_height,
+                        "age_blocks": max(0, head.height - in_flight.sent_height),
+                        "attempts": getattr(in_flight, "attempts", 0),
+                    }
+                ),
+            )
             if in_flight is not None:
                 status = in_flight_status(in_flight, _chain_counter(node), head.height)
+                in_flight_state = status
+                status_fields["in_flight"] = {
+                    "status": status,
+                    "sent_height": in_flight.sent_height,
+                    "age_blocks": max(0, head.height - in_flight.sent_height),
+                    "attempts": getattr(in_flight, "attempts", 0),
+                }
                 if status == "pending":
-                    stop.wait(node.storage_claim_poll_seconds)
-                    continue
-                verdict, included_height = confirm_inclusion(
-                    node, in_flight, head, counter_moved=(status == "included")
-                )
-                if verdict == "pending":
-                    stop.wait(node.storage_claim_poll_seconds)
-                    continue
-                if verdict == "included":
-                    delay = max(1, included_height - in_flight.sent_height)
-                    capacity_record(capacity, head.height, band / delay)
-                    band = band_after_inclusion(
-                        band, delay, node.storage_claim_inclusion_delay
+                    if head.height - in_flight.sent_height < IN_FLIGHT_PENDING_BLOCKS:
+                        report("confirm", **status_fields)
+                        stop.wait(node.storage_claim_poll_seconds)
+                        continue
+                    _release_counter(node, in_flight.counter)
+                    node.logger.info(
+                        "Claim worker: in-flight claim pending for %d blocks; "
+                        "requeuing %d claim(s)",
+                        head.height - in_flight.sent_height,
+                        len(in_flight.entries),
                     )
-                    node.storage_claim_inclusion_delay = delay
-                    node.storage_claim_band = band
-                    last_claim = getattr(node, "storage_last_claim_height", None)
-                    if last_claim is not None:
-                        gap = max(0, included_height - last_claim)
-                        count = getattr(node, "storage_claim_gap_count", 0) or 0
-                        mean = getattr(node, "storage_claim_gap", 0) or 0
-                        node.storage_claim_gap = (
-                            mean * count + gap
-                        ) // (count + 1)
-                        node.storage_claim_gap_count = count + 1
-                    node.storage_last_claim_height = included_height
                     for entry in in_flight.entries:
-                        refresh.append(entry[0])
+                        queue_push(queue, entry[0], head.height + 1)
                     in_flight = None
+                    in_flight_state = None
+                    status_fields["in_flight"] = None
                 else:
-                    band = band_after_loss(band)
-                    node.storage_claim_band = band
-                    lost = in_flight
-                    in_flight, tx_bytes = _send_batch(
-                        node, head, lost.entries, lost.counter, balance
+                    verdict, included_height = confirm_inclusion(
+                        node, in_flight, head, counter_moved=(status == "included")
                     )
-                    if tx_bytes:
-                        bytes_per_claim = tx_bytes // len(lost.entries)
-                        node.storage_claim_bytes_per_claim = bytes_per_claim
-                    if in_flight is None:
-                        for entry in lost.entries:
-                            queue_push(queue, entry[0], head.height + (fair or 1))
-                    continue
+                    if verdict == "pending":
+                        if head.height - in_flight.sent_height < IN_FLIGHT_PENDING_BLOCKS:
+                            report("confirm", **status_fields)
+                            stop.wait(node.storage_claim_poll_seconds)
+                            continue
+                        _release_counter(node, in_flight.counter)
+                        node.logger.info(
+                            "Claim worker: in-flight claim pending for %d blocks; "
+                            "requeuing %d claim(s)",
+                            head.height - in_flight.sent_height,
+                            len(in_flight.entries),
+                        )
+                        for entry in in_flight.entries:
+                            queue_push(queue, entry[0], head.height + 1)
+                        in_flight = None
+                        in_flight_state = None
+                        status_fields["in_flight"] = None
+                    elif verdict == "included":
+                        delay = max(1, included_height - in_flight.sent_height)
+                        capacity_record(capacity, head.height, band / delay)
+                        band = band_after_inclusion(
+                            band, delay, node.storage_claim_inclusion_delay
+                        )
+                        node.storage_claim_inclusion_delay = delay
+                        node.storage_claim_band = band
+                        last_claim = getattr(node, "storage_last_claim_height", None)
+                        if last_claim is not None:
+                            gap = max(0, included_height - last_claim)
+                            count = getattr(node, "storage_claim_gap_count", 0) or 0
+                            mean = getattr(node, "storage_claim_gap", 0) or 0
+                            node.storage_claim_gap = (
+                                mean * count + gap
+                            ) // (count + 1)
+                            node.storage_claim_gap_count = count + 1
+                        node.storage_last_claim_height = included_height
+                        for entry in in_flight.entries:
+                            refresh.append(entry[0])
+                        in_flight = None
+                        in_flight_state = None
+                        status_fields["in_flight"] = None
+                        status_fields["band"] = band
+                    else:
+                        band = band_after_loss(band)
+                        node.storage_claim_band = band
+                        status_fields["band"] = band
+                        lost = in_flight
+                        if getattr(lost, "attempts", 0) >= 1:
+                            node.logger.info(
+                                "Claim worker: claim lost twice; requeuing %d claim(s)",
+                                len(lost.entries),
+                            )
+                            for entry in lost.entries:
+                                queue_push(queue, entry[0], head.height + (fair or 1))
+                            in_flight = None
+                            in_flight_state = None
+                            status_fields["in_flight"] = None
+                            status_fields["idle_reason"] = "claim lost twice"
+                            report("idle", **status_fields)
+                            continue
+                        in_flight, tx_bytes = _send_batch(
+                            node, head, lost.entries, lost.counter, balance
+                        )
+                        if tx_bytes:
+                            bytes_per_claim = tx_bytes // len(lost.entries)
+                            node.storage_claim_bytes_per_claim = bytes_per_claim
+                        if in_flight is None:
+                            for entry in lost.entries:
+                                queue_push(queue, entry[0], head.height + (fair or 1))
+                            in_flight_state = None
+                            status_fields["in_flight"] = None
+                            status_fields["idle_reason"] = "lost claim resend failed"
+                            report("idle", **status_fields)
+                        else:
+                            in_flight.attempts = getattr(lost, "attempts", 0) + 1
+                            in_flight_state = "pending"
+                            status_fields["in_flight"] = {
+                                "status": in_flight_state,
+                                "sent_height": in_flight.sent_height,
+                                "age_blocks": max(
+                                    0, head.height - in_flight.sent_height
+                                ),
+                                "attempts": in_flight.attempts,
+                            }
+                            report("send", **status_fields)
+                        continue
+
+            if storage_tree is None:
+                status_fields["stall"] = "storage tree unavailable"
+                status_fields["idle_reason"] = "storage tree unavailable"
+                report("idle", **status_fields)
+                stop.wait(node.storage_claim_poll_seconds)
+                continue
 
             losses = (node.storage_lane_losses, node.storage_lane_blocks_held)
             try:
@@ -1670,7 +2121,9 @@ def claim_storage(node: Node) -> None:
                         node.storage_blocks_per_day or DEFAULT_BLOCKS_PER_DAY
                     ),
                     proofs_budget=pow_budget(
-                        node.storage_claim_hash_rate, publish_fair, max(1, len(held))
+                        node.storage_claim_hash_rate,
+                        block_seconds=block_seconds,
+                        window_blocks=CLAIM_PLAN_STALENESS_BLOCKS,
                     ),
                     bond_book=book,
                 )
@@ -1701,6 +2154,14 @@ def claim_storage(node: Node) -> None:
                     node.storage_profit_records.pop(storage_id, None)
 
             pending = [entry for entry in pending if entry[0] not in queue.released]
+            fresh_carry = []
+            for entry in carry_entries:
+                plan_height = entry[9] if len(entry) >= 10 else head.height
+                if head.height - plan_height > CLAIM_PLAN_STALENESS_BLOCKS:
+                    queue_push(queue, entry[0], head.height + 1)
+                else:
+                    fresh_carry.append(entry)
+            carry_entries = fresh_carry
             if not pending:
                 popped = queue_pop_due(queue, head.height, band)
                 if refresh:
@@ -1710,17 +2171,64 @@ def claim_storage(node: Node) -> None:
                         if storage_id not in queue.released
                     ] + popped
                     refresh = []
-            entries = pending or _claim_step(
-                node,
-                head,
-                storage_tree,
-                popped,
-                queue,
-                held,
-                bytes_per_claim,
-                stop.is_set,
+                budget_blocks = CLAIM_PLAN_STALENESS_BLOCKS
+                build_budget_seconds = budget_blocks * block_seconds
+                node.storage_claim_build_budget_seconds = build_budget_seconds
+                deadline = time.monotonic() + build_budget_seconds
+
+                def build_should_stop():
+                    return stop.is_set() or time.monotonic() > deadline
+
+                if popped:
+                    status_fields.update(
+                        build_total=len(popped),
+                        build_done=0,
+                        build_elapsed_s=0.0,
+                    )
+                    report("build", **status_fields)
+                new_entries = _claim_step(
+                    node,
+                    head,
+                    storage_tree,
+                    popped,
+                    queue,
+                    held,
+                    bytes_per_claim,
+                    build_should_stop,
+                )
+                if carry_entries and not new_entries:
+                    status_fields.update(
+                        stall=len(carry_entries),
+                        idle_reason="carry waiting; no new entries",
+                    )
+                    report("idle", **status_fields)
+                    stop.wait(node.storage_claim_poll_seconds)
+                    continue
+                entries = carry_entries + new_entries
+                carry_entries = []
+            else:
+                entries = pending
+            queue_min_due = queue.heap[0][0] if queue.heap else None
+            status_fields.update(
+                band=band,
+                held=len(held),
+                queue_len=len(queue.heap),
+                queue_min_due=queue_min_due,
+                next_due_eta_blocks=(
+                    max(0, queue_min_due - head.height)
+                    if queue_min_due is not None
+                    else None
+                ),
+                pending_len=len(pending),
             )
             if not entries:
+                if popped:
+                    status_fields["idle_reason"] = "build produced no entries"
+                elif pending:
+                    status_fields["idle_reason"] = "pending entries released"
+                else:
+                    status_fields["idle_reason"] = "nothing due"
+                report("idle", **status_fields)
                 stop.wait(node.storage_claim_poll_seconds)
                 continue
             groups = _split_claims(entries)
@@ -1732,8 +2240,30 @@ def claim_storage(node: Node) -> None:
                 bytes_per_claim = tx_bytes // len(groups[0])
                 node.storage_claim_bytes_per_claim = bytes_per_claim
             if in_flight is None:
-                for entry in groups[0]:
-                    queue_push(queue, entry[0], head.height + (fair or 1))
+                drop_reason = (getattr(node, "storage_claim_status", None) or {}).get(
+                    "last_drop_reason"
+                )
+                if drop_reason == "payout below cost" and all(
+                    len(entry) >= 10 for entry in groups[0]
+                ):
+                    carry_entries.extend(groups[0])
+                else:
+                    for entry in groups[0]:
+                        queue_push(queue, entry[0], head.height + (fair or 1))
+                status_fields["in_flight"] = None
+                status_fields["idle_reason"] = (
+                    f"batch not sent: {drop_reason or 'unknown'}"
+                )
+                report("idle", **status_fields)
+            else:
+                in_flight_state = "pending"
+                status_fields["in_flight"] = {
+                    "status": in_flight_state,
+                    "sent_height": in_flight.sent_height,
+                    "age_blocks": max(0, head.height - in_flight.sent_height),
+                    "attempts": getattr(in_flight, "attempts", 0),
+                }
+                report("send", **status_fields)
             time.sleep(0)
         except Exception as exc:
             node.logger.exception("Claim worker: pass failed: %s", exc)

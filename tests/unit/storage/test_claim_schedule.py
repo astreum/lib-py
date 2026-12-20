@@ -21,6 +21,7 @@ from astreum.storage.workers.claim_schedule import (
     queue_add,
     queue_pop_due,
     queue_push,
+    seconds_per_block,
     takeover_due,
 )
 
@@ -48,9 +49,25 @@ def _plan(record, head, difficulty, fair=None, delay=2, affordable=15):
 
 class TestScheduleMath(unittest.TestCase):
     def test_pow_budget(self):
-        self.assertEqual(pow_budget(1000.0, 64, 2), 64000)
-        self.assertEqual(pow_budget(1000.0, None, 2), 1)
+        self.assertEqual(pow_budget(1000.0, 64, 2), 440_000)
+        self.assertEqual(pow_budget(1000.0, None, 2), 440_000)
         self.assertEqual(pow_budget(0.0, 64, 1), 1)
+
+    def test_pow_budget_is_sized_to_the_build_window(self):
+        self.assertEqual(
+            pow_budget(1000.0, 64, 2, block_seconds=50), 400_000
+        )
+        self.assertEqual(
+            pow_budget(1000.0, 10, 99, block_seconds=50), 400_000
+        )
+        self.assertEqual(
+            pow_budget(1000.0, block_seconds=50, window_blocks=4), 200_000
+        )
+
+    def test_seconds_per_block_falls_back_to_the_default_cadence(self):
+        self.assertEqual(seconds_per_block(1728), 50.0)
+        self.assertEqual(seconds_per_block(None), 55.0)
+        self.assertEqual(seconds_per_block(0), 55.0)
 
     def test_affordable_bits(self):
         self.assertEqual(affordable_bits(64000), 15)
@@ -112,6 +129,19 @@ class TestPlanRecord(unittest.TestCase):
     def test_plan_holder_due_floors_at_the_earliest_legal_height(self):
         record = _record(ME, 100, ZERO32, 0)
         self.assertEqual(_plan(record, 300, 0, fair=50, delay=200), (LaneChoice(0, 0), 101))
+
+    def test_plan_holder_due_uses_per_record_payout_rate(self):
+        record = _record(ME, 100, ZERO32, 0)
+        due = payout_due(100, record.new_size, 0.01)
+        self.assertEqual(due, 101)
+        self.assertEqual(
+            plan_record(record, ME, ID, 100, 0, 50, 2, 15, payout_rate=0.01),
+            (None, due),
+        )
+        self.assertEqual(
+            plan_record(record, ME, ID, 101, 0, 50, 2, 15, payout_rate=0.01),
+            (LaneChoice(0, 0), due),
+        )
 
     def test_plan_holder_never_takes_other_lane(self):
         record = _record(ME, 100, FAR, 0)

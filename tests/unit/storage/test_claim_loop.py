@@ -186,6 +186,59 @@ class TestClaimLoop(unittest.TestCase):
         self.assertEqual(second.args[3], 0)
         self.assertEqual(self.node.storage_claim_band, 2)
 
+    def test_lost_resend_is_capped_and_records_are_requeued(self):
+        self.node.storage_claim_band = 4
+        self.step.return_value = [_entry()]
+        self._run([self._at(10), self._at(12), self._at(14)])
+        self.assertEqual(self.send.call_count, 2)
+        self.assertEqual(self.node.storage_claim_band, 1)
+        self.assertIsNone(self.node.storage_claim_status["in_flight"])
+        queue = self.step.call_args_list[0].args[4]
+        self.assertIn((15, A), queue.heap)
+
+    def test_status_reports_head_band_and_in_flight(self):
+        self._run([self._at(10)])
+        status = self.node.storage_claim_status
+        self.assertEqual(status["head_height"], 10)
+        self.assertEqual(status["band"], 1)
+        self.assertEqual(status["in_flight"]["status"], "pending")
+
+    def test_unprofitable_single_claim_is_carried_to_the_next_batch(self):
+        self.node.storage_claim_status = {}
+
+        def entry(storage_id, plan_height):
+            return (
+                storage_id,
+                b"slot",
+                [b"\x00" * 32],
+                1,
+                0,
+                1,
+                10,
+                100,
+                0,
+                plan_height,
+            )
+
+        first = entry(A, 10)
+        second = entry(B, 11)
+        self.step.side_effect = [[first], [second]]
+        calls = []
+
+        def send(node, head, entries, counter, balance):
+            calls.append(list(entries))
+            if len(calls) == 1:
+                node.storage_claim_status["last_drop_reason"] = (
+                    "payout below cost"
+                )
+                return None, 0
+            return InFlight(0, head.height, entries, tx_bytes=200), 200
+
+        self.send.side_effect = send
+        self._run([self._at(10), self._at(11)])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual([entry[0] for entry in calls[1]], [A, B])
+
     def test_new_record_ids_drained(self):
         self.node.new_record_ids.extend([A, B])
         self.records = []
@@ -237,6 +290,27 @@ class TestClaimLoop(unittest.TestCase):
         )
         self._run([self._at(10), self._at(11, counter=1), self._at(12)])
         self.assertEqual(self.send.call_count, 1)
+
+    def test_pending_watchdog_requeues_without_band_loss(self):
+        self.node.storage_claim_band = 4
+        self.step.side_effect = [[_entry()], [], []]
+        self.confirm = lambda node, in_flight, head, counter_moved=False: (
+            "pending",
+            None,
+        )
+        self._run(
+            [
+                self._at(10),
+                self._at(11, counter=1),
+                self._at(140, counter=1),
+            ]
+        )
+        self.assertEqual(self.send.call_count, 1)
+        self.assertEqual(self.node.storage_claim_band, 4)
+        self.assertEqual(self.step.call_count, 2)
+        self.assertIsNone(self.node.storage_claim_status["in_flight"])
+        queue = self.step.call_args_list[0].args[4]
+        self.assertIn((141, A), queue.heap)
 
     def test_included_height_sets_the_delay_not_the_head(self):
         self.confirm = lambda node, in_flight, head, counter_moved=False: (
@@ -1307,7 +1381,7 @@ class TestClaimLoop(unittest.TestCase):
             )
         plans = build.call_args.args[2]
         self.assertEqual([storage_id for storage_id, _, _ in plans], [B, A])
-        self.assertEqual(queue.heap, [(60, A)])
+        self.assertEqual(queue.heap, [(11, A)])
 
 
         entries = [_entry(A), _entry(B), _entry(C)]

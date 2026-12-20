@@ -15,7 +15,15 @@ from astreum.consensus.transaction.storage.model import StorageLane, StorageReco
 from astreum.expression import ZERO32
 from astreum.storage.workers import claim as claim_mod
 from astreum.storage.workers.claim_flow import InFlight
-from astreum.storage.workers.claim_schedule import ClaimQueue, LaneChoice, pow_budget
+from astreum.storage.workers.claim_schedule import (
+    ClaimQueue,
+    DEFAULT_BLOCKS_PER_DAY,
+    LaneChoice,
+    payout_due,
+    pow_budget,
+    r_you_per_block,
+    seconds_per_block,
+)
 from astreum.storage.workers.claim import (
     _build_multi_claim_tx,
     _chain_counter,
@@ -258,6 +266,30 @@ class TestSendBatch(unittest.TestCase):
         result, _ = self._send(entries)
         self.assertEqual(result.sent_height, 43)
 
+    def test_stale_plan_is_dropped_at_send(self):
+        self.node.latest_block.height = (
+            40 + claim_mod.CLAIM_PLAN_STALENESS_BLOCKS + 1
+        )
+        result, mock_send = self._send(self._entries(payout=1000))
+        self.assertIsNone(result)
+        mock_send.assert_not_called()
+        self.assertEqual(
+            claim_mod._status(self.node).get("last_drop_reason"), "plan stale"
+        )
+
+    def test_payout_is_recomputed_at_the_send_height(self):
+        entry = (*_claim(1, seed=1), 1, 100, 30)
+        with patch.object(claim_mod, "storage_fee", return_value=10), patch(
+            "astreum.consensus.transaction.send.send_transaction"
+        ) as mock_send:
+            result, _ = _send_batch(
+                self.node, self.head, [entry], 5, 10**9
+            )
+        self.assertIsInstance(result, InFlight)
+        self.assertEqual(result.entries[0][6], 1000)
+        self.assertEqual(result.entries[0][7:], (100, 30))
+        mock_send.assert_called_once()
+
     def test_send_batch_reads_the_counter_at_the_send_block(self):
         self.node.latest_block.accounts = _AccountsStub(account=SimpleNamespace(counter=7))
         with patch.object(claim_mod, "storage_fee", return_value=10), patch(
@@ -446,11 +478,29 @@ class TestComputeClaim(unittest.TestCase):
         record = self._record()
         entries = self._run(record)
         self.assertEqual(len(entries), 1)
-        storage_id, slot_bytes, proof, nonce, lane, mode, payout = entries[0]
+        (
+            storage_id,
+            slot_bytes,
+            proof,
+            nonce,
+            lane,
+            mode,
+            payout,
+            new_size,
+            base_height,
+            plan_height,
+        ) = entries[0]
         self.assertEqual(mode, 1)
         self.assertEqual(storage_id, self.storage_id)
         self.assertEqual(lane, 0)
         self.assertEqual(payout, 100 * 5)
+        self.assertEqual(new_size, 100)
+        self.assertEqual(base_height, 0)
+        self.assertEqual(plan_height, self.node.latest_block.height)
+        status = claim_mod._status(self.node)
+        self.assertEqual(status["build_done"], 1)
+        self.assertIsNotNone(self.node.storage_claim_proof_ema)
+        self.assertIsNotNone(self.node.storage_claim_pow_ema)
         index = challenge_index(record.lanes[0].block_hash, self.storage_id, record.new_count, 0)
         self.assertEqual(decode_expr_from_bytes(slot_bytes).hash(), self.ids[index])
         self.assertTrue(
@@ -465,7 +515,8 @@ class TestComputeClaim(unittest.TestCase):
         from blake3 import blake3
 
         record = self._record()
-        (storage_id, slot_bytes, _proof, nonce, lane, _mode, _payout), = self._run(record, bits=8)
+        entry = self._run(record, bits=8)[0]
+        storage_id, slot_bytes, _proof, nonce, lane = entry[:5]
         slot_id = self.ids[
             claim_mod._challenge_index(record.lanes[0].block_hash, storage_id, record.new_count, 0)
         ]
@@ -555,6 +606,61 @@ class TestComputeClaim(unittest.TestCase):
             claim_mod._find_nonce(self.node, b"p", 0, 256, 1 << 30, lambda: next(stops))
         self.assertEqual(sleep.call_count, 2)
 
+    def test_find_nonce_resumes_from_start_nonce(self):
+        self.node.storage_claim_hash_rate = 1.0
+        progress = []
+        with patch.object(claim_mod, "blake3") as hasher:
+            hasher.return_value.digest.return_value = b"\xff" * 32
+            result = claim_mod._find_nonce(
+                self.node,
+                b"p",
+                0,
+                256,
+                10,
+                lambda: False,
+                start_nonce=5,
+                on_progress=progress.append,
+            )
+        self.assertIsNone(result)
+        self.assertEqual(hasher.call_count, 5)
+        self.assertEqual(progress[0], 6)
+        self.assertEqual(progress[-1], 10)
+
+    def test_nonce_cursor_resumes_across_builds(self):
+        record = self._record()
+        starts = []
+
+        def fake_find(
+            node, prefix, lane, bits, max_nonces, should_stop,
+            start_nonce=0, on_progress=None,
+        ):
+            starts.append(start_nonce)
+            if on_progress is not None:
+                on_progress(start_nonce + 10)
+            return None
+
+        blob = b"".join(self.ids)
+        by_id = {s.hash(): s for s in self.slots}
+        with patch.object(
+            claim_mod, "get_records_from_cold_storage",
+            return_value={self.storage_id: blob},
+        ), patch.object(
+            claim_mod, "get_expr_from_hot_storage", return_value=None
+        ), patch.object(
+            claim_mod, "get_exprs_from_cold_storage",
+            side_effect=lambda n, ids: {i: by_id[i] for i in ids},
+        ), patch.object(claim_mod, "_find_nonce", side_effect=fake_find):
+            for _ in range(2):
+                entries = claim_mod._build_claims(
+                    self.node,
+                    self.node.latest_block,
+                    [(self.storage_id, record, LaneChoice(0, 0))],
+                    1000,
+                    lambda: True,
+                )
+                self.assertEqual(entries, [])
+        self.assertEqual(starts, [0, 10])
+
     def test_measure_hash_rate_positive(self):
         self.assertGreater(claim_mod.measure_hash_rate(), 0)
 
@@ -626,6 +732,12 @@ class TestClaimStep(unittest.TestCase):
         self.queue = ClaimQueue()
         self.held = {}
 
+    def _holder_due(self, lane_height, new_size):
+        rate = r_you_per_block(
+            self.node.config.storage_target_return, DEFAULT_BLOCKS_PER_DAY
+        )
+        return payout_due(lane_height, new_size, rate)
+
     def _record(self, winner0, winner1, height0=0, height1=0):
         return StorageRecord(
             new_size=100,
@@ -669,13 +781,18 @@ class TestClaimStep(unittest.TestCase):
 
     def test_step_holder_not_due_pushed(self):
         record = self._record(self.me, self.other_a, height0=30)
+        record.new_size = 200_000
         entries, build = self._step(record)
         self.assertEqual(entries, [])
-        self.assertEqual(self.queue.heap, [(79, self.storage_id)])
+        self.assertEqual(
+            self.queue.heap,
+            [(self._holder_due(30, record.new_size), self.storage_id)],
+        )
         build.assert_not_called()
 
     def test_step_builds_due_claim(self):
         record = self._record(self.me, self.other_a)
+        record.new_size = 200_000
         entry = (self.storage_id, b"s", [b"p"], 3, 0, 6000)
         entries, build = self._step(record, build=MagicMock(return_value=[entry]))
         self.assertEqual(entries, [entry])
@@ -686,10 +803,11 @@ class TestClaimStep(unittest.TestCase):
 
     def test_step_claims_a_due_lane_without_a_cash_floor(self):
         record = self._record(self.me, self.other_a)
+        record.new_size = 200_000
         entries, build = self._step(record)
         self.assertEqual(entries, [])
         build.assert_called_once()
-        self.assertEqual(self.queue.heap, [(110, self.storage_id)])
+        self.assertEqual(self.queue.heap, [(61, self.storage_id)])
 
     def test_step_drops_held_when_lane_lost(self):
         self.held[self.storage_id] = (100, 3)
@@ -717,6 +835,7 @@ class TestClaimStep(unittest.TestCase):
     def test_step_read_failure_pushed_back_and_others_handled(self):
         failing = b"\x0d" * 32
         record = self._record(self.me, self.other_a, height0=30)
+        record.new_size = 200_000
         self.held[failing] = (100, 3)
 
         def radix(tree, node, storage_id):
@@ -745,13 +864,20 @@ class TestClaimStep(unittest.TestCase):
                 lambda: False,
             )
         self.assertEqual(entries, [])
-        self.assertEqual(sorted(self.queue.heap), [(79, self.storage_id), (110, failing)])
+        self.assertEqual(
+            sorted(self.queue.heap),
+            sorted([
+                (110, failing),
+                (self._holder_due(30, record.new_size), self.storage_id),
+            ]),
+        )
         self.assertNotIn(failing, self.held)
         self.assertIn(self.storage_id, self.held)
 
     def test_step_one_budget_for_the_whole_step(self):
         other_id = b"\x0d" * 32
         record = self._record(self.me, self.other_a)
+        record.new_size = 200_000
         entry_a = (self.storage_id, b"s", [b"p"], 3, 0, 6000)
         entry_b = (other_id, b"s", [b"p"], 4, 0, 6000)
         build = MagicMock(return_value=[entry_a, entry_b])
@@ -777,16 +903,116 @@ class TestClaimStep(unittest.TestCase):
             )
         self.assertEqual(entries, [entry_a, entry_b])
         build.assert_called_once()
-        budget = pow_budget(self.node.storage_claim_hash_rate, 50, 2)
+        budget = pow_budget(
+            self.node.storage_claim_hash_rate,
+            50,
+            2,
+            block_seconds=seconds_per_block(
+                getattr(self.node, "storage_blocks_per_day", None)
+            ),
+        )
         self.assertEqual(build.call_args.args[3], budget)
         self.assertEqual(self.queue.heap, [])
 
     def test_step_unbuilt_claim_pushed_back(self):
         record = self._record(self.me, self.other_a)
+        record.new_size = 200_000
         entries, build = self._step(record)
         self.assertEqual(entries, [])
         build.assert_called_once()
-        self.assertEqual(self.queue.heap, [(110, self.storage_id)])
+        self.assertEqual(self.queue.heap, [(61, self.storage_id)])
+
+    def test_step_stops_planning_when_should_stop(self):
+        other_id = b"\x0d" * 32
+        record = self._record(self.me, self.other_a)
+        build = MagicMock(return_value=[])
+        calls = []
+
+        def stop():
+            calls.append(1)
+            return len(calls) > 1
+
+        with patch.object(
+            claim_mod,
+            "get_from_radix_tree_with_block",
+            lambda tree, node, storage_id: (
+                SimpleNamespace(hash=lambda sid=storage_id: sid),
+                None,
+            ),
+        ), patch.object(
+            claim_mod, "storage_record_from_storage", return_value=record
+        ), patch.object(claim_mod, "fair_interval", lambda h: 50), patch.object(
+            claim_mod, "calculate_rate_fraction", lambda h: Fraction(1, 1000)
+        ), patch.object(
+            claim_mod,
+            "plan_record",
+            MagicMock(return_value=(LaneChoice(0, 0), 10)),
+        ), patch.object(claim_mod, "_build_claims", build), patch(
+            "astreum.storage.workers.claim_schedule.storage_fee",
+            return_value=0,
+        ):
+            claim_mod._claim_step(
+                self.node,
+                self.head,
+                object(),
+                [self.storage_id, other_id],
+                self.queue,
+                self.held,
+                0,
+                stop,
+            )
+        plans = build.call_args.args[2]
+        self.assertEqual([plan[0] for plan in plans], [self.storage_id])
+        self.assertIn((self.head.height + 1, other_id), self.queue.heap)
+
+    def test_step_keeps_only_plans_that_fit_the_build_budget(self):
+        other_id = b"\x0d" * 32
+        records = {
+            self.storage_id: self._record(self.me, self.other_a),
+            other_id: self._record(self.me, self.other_a),
+        }
+        records[self.storage_id].new_size = 100
+        records[other_id].new_size = 300
+        self.node.storage_claim_hash_rate = 1000.0
+        self.node.storage_claim_build_budget_seconds = 1.0
+        build = MagicMock(return_value=[])
+        with patch.object(
+            claim_mod,
+            "get_from_radix_tree_with_block",
+            lambda tree, node, storage_id: (
+                SimpleNamespace(hash=lambda sid=storage_id: sid),
+                None,
+            ),
+        ), patch.object(
+            claim_mod,
+            "storage_record_from_storage",
+            lambda node, storage_id, **kwargs: records[storage_id],
+        ), patch.object(claim_mod, "fair_interval", lambda h: 50), patch.object(
+            claim_mod, "calculate_rate_fraction", lambda h: Fraction(1, 1000)
+        ), patch.object(
+            claim_mod,
+            "plan_record",
+            MagicMock(return_value=(LaneChoice(0, 10), 10)),
+        ), patch.object(claim_mod, "_build_claims", build):
+            claim_mod._claim_step(
+                self.node,
+                self.head,
+                object(),
+                [self.storage_id, other_id],
+                self.queue,
+                self.held,
+                0,
+                lambda: False,
+            )
+        plans = build.call_args.args[2]
+        self.assertEqual([plan[0] for plan in plans], [other_id])
+        self.assertEqual(
+            sorted(self.queue.heap),
+            sorted([
+                (self.head.height + 1, other_id),
+                (self.head.height + 1, self.storage_id),
+            ]),
+        )
 
 
 class TestClaimBid(unittest.TestCase):

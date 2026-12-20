@@ -247,9 +247,17 @@ def setup_storage(node: Any, config: NodeConfig) -> None:
     node.long_term_cursor = 0
     node.storage_claim_band = config.storage_claim_band or DEFAULT_STORAGE_CLAIM_BAND
     node.storage_claim_bid = 1
+    node.storage_claim_bid_factor = 1
     node.storage_claim_hash_rate = config.storage_claim_hash_rate
     node.storage_claim_inclusion_delay = config.storage_claim_inclusion_delay or 1
     node.storage_claim_poll_seconds = config.storage_claim_poll_seconds
+    node.storage_claim_status = {}
+    node.storage_claim_record_ema = None
+    node.storage_claim_read_ema = None
+    node.storage_claim_proof_ema = None
+    node.storage_claim_pow_ema = None
+    node.storage_claim_build_budget_seconds = None
+    node.storage_claim_nonce_cursors = {}
     node.storage_profit_records = {}
     node.storage_profitability = None
     node.storage_bond_book = None

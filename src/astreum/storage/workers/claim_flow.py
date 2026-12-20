@@ -12,6 +12,7 @@ class InFlight:
     entries: list[tuple]
     tx_bytes: int = 0
     tx_hash: bytes = b""
+    attempts: int = 0
 
 
 def confirm_inclusion(
