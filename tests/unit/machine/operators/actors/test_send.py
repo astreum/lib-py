@@ -1,7 +1,6 @@
 import sys
 import unittest
 from pathlib import Path
-from queue import Queue
 
 ROOT = Path(__file__).resolve().parents[5]
 SRC_DIR = ROOT / "src"
@@ -9,7 +8,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from astreum.machine import Expr, tokenize, parse
-from astreum.machine.main import Machine
+from astreum.machine.main import Actor, Machine
 from astreum.expression.helpers import get_expr_builtin_tag
 
 
@@ -41,13 +40,14 @@ class TestSendOperator(unittest.TestCase):
         self.assertIsNone(result.tail)
 
     def test_success_bare(self):
-        self.machine.mailboxes["target"] = Queue()
+        actor = Actor("target")
+        self.machine.actors["target"] = actor
         expr, _ = parse(tokenize("('target 'msg send)"))
         result = self.machine.run(expr=expr)
         self.assertEqual(get_expr_builtin_tag(result), "link")
         self.assertIsNone(result.head)
         self.assertIsNone(result.tail)
-        self.assertEqual(self.machine.mailboxes["target"].get().value, "msg")
+        self.assertEqual(actor.mailbox.get().value, "msg")
 
     def test_tagged_non_symbol_target(self):
         expr, _ = parse(tokenize("(42 'test send?)"))

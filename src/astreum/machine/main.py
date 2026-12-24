@@ -7,6 +7,44 @@ from astreum.expression import Expr, NIL
 from astreum.machine.meter import Meter, MeterExceededError
 from astreum.machine.evaluator import evaluation
 
+
+class Actor:
+    """Internal record for one machine actor endpoint."""
+
+    def __init__(
+        self,
+        name: str,
+        mailbox: Optional[Queue] = None,
+        thread: Optional[threading.Thread] = None,
+        closed: bool = False,
+        stop_event: Optional[threading.Event] = None,
+    ):
+        self.name = name
+        self.mailbox = mailbox if mailbox is not None else Queue()
+        self.thread = thread
+        self.closed = closed
+        self.stop_event = stop_event
+
+
+def _stdin_reader(mailbox: Queue, stop_event: threading.Event):
+    """Forward stdin lines to a console actor queue until stopped."""
+    import sys
+    from astreum.expression import str_
+
+    while not stop_event.is_set():
+        try:
+            line = sys.stdin.readline()
+        except EOFError:
+            break
+        if not line:
+            stop_event.set()
+            break
+        line = line.rstrip("\n")
+        if stop_event.is_set():
+            break
+        mailbox.put(str_(line))
+
+
 class Machine():
     def __init__(
         self,
@@ -34,7 +72,7 @@ class Machine():
                 f"Invalid mode: {mode!r}. Must be 'dynamic', 'deterministic', or 'auth'."
             )
         self.node = node
-        self.mailboxes: Dict[str, Queue] = {}
+        self.actors: Dict[str, Actor] = {}
         self.lock = threading.Lock()
         self.mode = mode
         if auto_compilation is None:
@@ -109,36 +147,47 @@ class Machine():
         return stack[-1] if stack else NIL
 
     def spawn_actor(self, body: "Expr", actor_name: str, parent_env: "Env"):
-        """Spawn a new actor with its own mailbox.
+        """Spawn a new actor with its own endpoint record.
 
         Args:
             body: The expression to execute as the actor's body.
-            actor_name: Unique name for the actor's mailbox.
+            actor_name: Unique name for the actor's endpoint.
             parent_env: The parent environment for the actor.
 
         Returns:
             True if the actor was spawned, False if name already exists.
         """
         with self.lock:
-            if actor_name in self.mailboxes:
+            if actor_name in self.actors:
                 return False
-        
-        q = Queue()
-        with self.lock:
-            self.mailboxes[actor_name] = q
-        
-        thread = threading.Thread(
-            target=self.run_actor,
-            args=(body, actor_name, parent_env),
-            daemon=True
-        )
-        thread.start()
+
+            actor = Actor(actor_name)
+            thread = threading.Thread(
+                target=self.run_actor,
+                args=(actor, body, actor_name, parent_env),
+                daemon=True,
+            )
+            actor.thread = thread
+            self.actors[actor_name] = actor
+            try:
+                thread.start()
+            except Exception:
+                if self.actors.get(actor_name) is actor:
+                    del self.actors[actor_name]
+                raise
         return True
 
-    def run_actor(self, body: "Expr", actor_name: str, parent_env: "Env"):
+    def run_actor(
+        self,
+        actor: Actor,
+        body: "Expr",
+        actor_name: str,
+        parent_env: "Env",
+    ):
         """Run an actor's body in a separate thread.
 
         Args:
+            actor: The actor endpoint record for this thread.
             body: The expression to evaluate.
             actor_name: The actor's identifier.
             parent_env: The parent environment for the actor.
@@ -152,33 +201,28 @@ class Machine():
             pass
         finally:
             with self.lock:
-                self.mailboxes.pop(actor_name, None)
+                stored = self.actors.get(actor_name)
+                if stored is actor and stored.mailbox is actor.mailbox:
+                    del self.actors[actor_name]
 
     def enable_console(self):
-        """Enable console input handling via the @pipe mailbox."""
-        self._stdin_stop = threading.Event()
-        q = Queue()
+        """Enable console input handling via the @pipe actor endpoint."""
         with self.lock:
-            self.mailboxes["@pipe"] = q
-        t = threading.Thread(target=self._stdin_reader, daemon=True)
-        t.start()
+            stop_event = threading.Event()
+            actor = Actor("@pipe", stop_event=stop_event)
+            thread = threading.Thread(
+                target=_stdin_reader,
+                args=(actor.mailbox, stop_event),
+                daemon=True,
+            )
+            actor.thread = thread
+            self.actors["@pipe"] = actor
+            thread.start()
 
     def disable_console(self):
         """Disable console input handling."""
-        self._stdin_stop.set()
-
-    def _stdin_reader(self):
-        import sys
-        from astreum.expression import str_
-        while not self._stdin_stop.is_set():
-            try:
-                line = sys.stdin.readline()
-            except EOFError:
-                break
-            if not line:
-                self._stdin_stop.set()
-                break
-            line = line.rstrip("\n")
-            mbox = self.mailboxes.get("@pipe")
-            if mbox is not None:
-                mbox.put(str_(line))
+        with self.lock:
+            actor = self.actors.get("@pipe")
+            stop_event = actor.stop_event if actor is not None else None
+        if stop_event is not None:
+            stop_event.set()

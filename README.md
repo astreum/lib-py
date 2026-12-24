@@ -736,13 +736,13 @@ Sequence ops dispatch the same two ways — via **spec** programs (`'(rule eval)
 
 ## Actor Model
 
-The machine supports concurrent actors communicating via named mailboxes.
+The machine supports concurrent actors communicating through named endpoints. `Machine.actors` maps each endpoint name to an internal `Actor` record holding a raw `queue.Queue` mailbox and its thread. The `@pipe` console endpoint is an actor in the same `Machine.actors` map.
 
 | Operator | Stack effect | Description |
 |----------|-------------|-------------|
 | `spawn` | `(body name -- name\|nil)` | Spawn a new actor thread running `body` in a child environment. `name` must be a Symbol. Raises OpError on non-symbol name or non-link body. Returns NIL if the name is already taken or threading is disabled. In deterministic mode pushes NIL. |
-| `send` | `(target msg -- )` | Send `msg` to the mailbox of actor `target`. `target` must be a Symbol. Raises OpError on non-symbol target or if the mailbox doesn't exist. Void: pushes nothing. In deterministic mode pushes NIL. |
-| `receive` | `(target -- msg\|nil)` | Block until a message arrives in the mailbox of actor `target`. Returns NIL if the mailbox doesn't exist. Raises OpError on non-symbol target. In deterministic mode pushes NIL. |
+| `send` | `(target msg -- )` | Send `msg` to the endpoint of actor `target`. `target` must be a Symbol. Raises OpError on non-symbol target or if the endpoint doesn't exist. Void: pushes nothing. In deterministic mode pushes NIL. |
+| `receive` | `(target -- msg\|nil)` | Block until a message arrives at the endpoint of actor `target`. Returns NIL if the endpoint doesn't exist. Raises OpError on non-symbol target. In deterministic mode pushes NIL. |
 
 Actors run on daemon threads with their own environment (parented to the spawner's environment). In deterministic mode `spawn`, `send`, `receive`, `ref`, `load`, `print`, and `println` push NIL — they require concurrency, external content lookup, or I/O, all of which are disabled there for reproducible evaluation. Pure operators (`closure`, `apply`, `eval`) work normally.
 
@@ -784,7 +784,7 @@ Runtime errors during evaluation raise `OpError` and are caught by the dispatch 
 
 ## Console Mode
 
-`machine.enable_console()` starts a stdin daemon thread that sends line-delimited input to the `@pipe` mailbox. A REPL actor can `('@pipe receive parse eval println) rec` to read, parse, evaluate, and print expressions interactively.
+`machine.enable_console()` starts a stdin daemon thread that sends line-delimited input to the `@pipe` console actor endpoint, registered in `machine.actors` like any other actor. A REPL actor can `('@pipe receive parse eval println) rec` to read, parse, evaluate, and print expressions interactively.
 
 ```python
 from astreum.machine.main import Machine
@@ -804,7 +804,7 @@ machine.spawn_actor(repl_expr, "@repl", env)
 # machine.disable_console()
 ```
 
-`disable_console()` signals the daemon to stop. The daemon thread exits on the next `readline()` call or when the process ends.
+`disable_console()` signals the `@pipe` actor's stop event. The daemon reader thread exits on the next `readline()` call or when the process ends.
 
 Lines are `\n`-delimited (LF), stripped by the daemon before sending as `str_` Exprs.
 

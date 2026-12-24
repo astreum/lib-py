@@ -1,7 +1,6 @@
 import sys
 import unittest
 from pathlib import Path
-from queue import Queue
 
 ROOT = Path(__file__).resolve().parents[5]
 SRC_DIR = ROOT / "src"
@@ -9,7 +8,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from astreum.machine import Expr, tokenize, parse
-from astreum.machine.main import Machine
+from astreum.machine.main import Actor, Machine
 from astreum.expression import NIL, int_, fp64_, bytes_, str_, symbol, link
 from astreum.expression.helpers import get_expr_builtin_tag
 
@@ -42,8 +41,9 @@ class TestReceiveOperator(unittest.TestCase):
         self.assertIsNone(result.tail)
 
     def test_success_bare(self):
-        self.machine.mailboxes["target"] = Queue()
-        self.machine.mailboxes["target"].put(int_(42))
+        actor = Actor("target")
+        self.machine.actors["target"] = actor
+        actor.mailbox.put(int_(42))
         expr, _ = parse(tokenize("('target receive)"))
         result = self.machine.run(expr=expr)
         self.assertEqual(get_expr_builtin_tag(result), "int")
@@ -65,8 +65,9 @@ class TestReceiveOperator(unittest.TestCase):
         self.assertIsNone(result.head.tail)
 
     def test_success_tagged(self):
-        self.machine.mailboxes["target"] = Queue()
-        self.machine.mailboxes["target"].put(int_(99))
+        actor = Actor("target")
+        self.machine.actors["target"] = actor
+        actor.mailbox.put(int_(99))
         expr, _ = parse(tokenize("('target receive?)"))
         result = self.machine.run(expr=expr)
         self.assertTrue(_is_tagged(result, "ok"))

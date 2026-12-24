@@ -1,7 +1,6 @@
 import sys
 import unittest
 from pathlib import Path
-from queue import Queue
 
 ROOT = Path(__file__).resolve().parents[5]
 SRC_DIR = ROOT / "src"
@@ -9,7 +8,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from astreum.machine import Expr, tokenize, parse
-from astreum.machine.main import Machine
+from astreum.machine.main import Actor, Machine
 from astreum.expression.helpers import get_expr_builtin_tag
 
 
@@ -41,7 +40,7 @@ class TestSpawnOperator(unittest.TestCase):
         self.assertIsNone(result.tail)
 
     def test_bare_spawn_failure(self):
-        self.machine.mailboxes["existing"] = Queue()
+        self.machine.actors["existing"] = Actor("existing")
         expr, _ = parse(tokenize("('() 'existing spawn)"))
         result = self.machine.run(expr=expr)
         self.assertEqual(get_expr_builtin_tag(result), "link")
@@ -63,7 +62,7 @@ class TestSpawnOperator(unittest.TestCase):
         self.assertEqual(result.head.value, "spawn body must be a link")
 
     def test_tagged_spawn_failure(self):
-        self.machine.mailboxes["existing"] = Queue()
+        self.machine.actors["existing"] = Actor("existing")
         expr, _ = parse(tokenize("('() 'existing spawn?)"))
         result = self.machine.run(expr=expr)
         self.assertTrue(_is_tagged(result, "err"))
