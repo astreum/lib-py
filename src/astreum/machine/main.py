@@ -61,6 +61,7 @@ class Machine():
         meter_limit: int = None,
         mode: str = "dynamic",
         auto_compilation: bool = None,
+        console_stream=None,
     ):
         """Initialize a machine instance.
 
@@ -72,6 +73,10 @@ class Machine():
                 for each expression and falls back to the reference
                 evaluator. When None, the node config setting
                 ``machine_auto_compilation`` decides (False without one).
+            console_stream: Optional stream with callable ``write(str)``
+                and ``flush()`` used by ``print`` and ``println``. When
+                None, the handlers write to the current ``sys.stdout`` at
+                write time.
 
         Returns: None
         """
@@ -96,6 +101,7 @@ class Machine():
         self.block: Optional[object] = None
         self.logs: list[Expr] = []
         self.library: Dict[bytes, Env] = {}
+        self.console_stream = console_stream
 
     def snapshot_env(self, env: Env) -> bytes:
         """Create a hash snapshot of an environment.

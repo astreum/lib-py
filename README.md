@@ -489,6 +489,37 @@ result = machine.run(expr)
 
 The `Machine` constructor accepts a `mode` parameter (`"dynamic"` or `"deterministic"`, default `"dynamic"`). In deterministic mode the operators `spawn`, `send`, `receive`, `ref`, `load`, `print`, and `println` push NIL instead of executing — this ensures reproducible evaluation for contexts such as block validation. Pure operators like `closure`, `apply`, and `eval` work normally.
 
+### Console stream
+
+By default `print` and `println` write to the current `sys.stdout` at write time.
+Pass an optional `console_stream` keyword to `Machine`, or assign
+`machine.console_stream` later, to route program console output elsewhere. A
+stream is any text object with callable `write(str)` and `flush()` methods, such
+as `io.StringIO`, an open text file, a host-owned capture/TUI stream, a discard
+stream, or `sys.stdout`.
+
+```python
+import io
+from astreum.machine.main import Machine
+
+machine = Machine(node=None)                    # console_stream is None -> current sys.stdout
+machine.console_stream = io.StringIO()          # capture console output
+machine.console_stream = open("out.txt", "w")   # write to a text file
+machine.console_stream = None                   # return to current sys.stdout
+captured = Machine(node=None, console_stream=io.StringIO())
+```
+
+With `console_stream` set to `None` (the default), `print` and `println` resolve
+the current `sys.stdout` on each write, so replacing `sys.stdout` after machine
+construction is respected. An explicit constructor or assignment stream stores
+that exact object until reassigned or cleared with `None`. Each machine has its
+own `console_stream`; machines do not affect each other. Actors on the same
+machine share that machine's current stream. Lib-py adds no console lock and
+does not otherwise serialize writes: caller-supplied streams own thread safety
+and line interleaving. Stream `write`/`flush` exceptions propagate like stdout
+failures, and actor cleanup still runs. Console input (`@pipe` via
+`enable_console`) and `tx.log`/`machine.logs` are separate and unchanged.
+
 ### Metering
 
 Every `Machine` carries a `Meter` that tracks computation cost:
@@ -728,10 +759,17 @@ Sequence ops dispatch the same two ways — via **spec** programs (`'(rule eval)
 
 ### Console I/O
 
+`print` and `println` write to `machine.console_stream` when set, otherwise to
+the current `sys.stdout` at write time (see [Console stream](#console-stream)).
+`print` writes `repr(value)` and `println` writes `repr(value) + "\n"`; each
+write is followed by `flush()`. `println` on an empty stack writes `"\n"`. In
+deterministic mode both push NIL without writing; in auth mode both are blocked
+and raise `RuntimeError`. Stream `write`/`flush` exceptions propagate.
+
 | Operator | Stack effect | Description |
 |----------|-------------|-------------|
-| `print` | `(text -- )` | Write text to stdout (no newline). Void: pushes nothing. In deterministic mode pushes NIL without writing. |
-| `println` | `(text -- )` | Write text + newline to stdout. Void: pushes nothing. In deterministic mode pushes NIL without writing. |
+| `print` | `(text -- )` | Write `repr(text)` to the console stream (no newline), then flush. Void: pushes nothing. In deterministic mode pushes NIL without writing. |
+| `println` | `(text -- )` | Write `repr(text)` plus a newline to the console stream, then flush; an empty stack writes a newline. Void: pushes nothing. In deterministic mode pushes NIL without writing. |
 
 
 ## Actor Model
@@ -745,6 +783,8 @@ The machine supports concurrent actors communicating through named endpoints. `M
 | `receive` | `(target -- msg\|nil)` | Block until a message arrives at the endpoint of actor `target`. Returns NIL if the endpoint doesn't exist. Raises OpError on non-symbol target. In deterministic mode pushes NIL. |
 
 Actors run on daemon threads with their own environment (parented to the spawner's environment). In deterministic mode `spawn`, `send`, `receive`, `ref`, `load`, `print`, and `println` push NIL — they require concurrency, external content lookup, or I/O, all of which are disabled there for reproducible evaluation. Pure operators (`closure`, `apply`, `eval`) work normally.
+
+`print` and `println` in any actor write to the machine's `console_stream` when set, otherwise to the current `sys.stdout` at write time (see [Console stream](#console-stream)).
 
 ### Stopping a machine
 

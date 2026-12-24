@@ -9,8 +9,9 @@ def handle_stack_print(machine, stack: List[Expr], env) -> None:
     if not stack:
         raise OpError("stack underflow")
     val = stack.pop()
-    sys.stdout.write(repr(val))
-    sys.stdout.flush()
+    stream = machine.console_stream if machine.console_stream is not None else sys.stdout
+    stream.write(repr(val))
+    stream.flush()
 
 
 def handle_stack_print_with_result(machine, stack, env):

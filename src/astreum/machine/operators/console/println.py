@@ -7,12 +7,14 @@ from astreum.machine import OpError
 
 def handle_stack_println(machine, stack: List[Expr], env) -> None:
     if not stack:
-        sys.stdout.write("\n")
-        sys.stdout.flush()
+        stream = machine.console_stream if machine.console_stream is not None else sys.stdout
+        stream.write("\n")
+        stream.flush()
         return
     val = stack.pop()
-    sys.stdout.write(repr(val) + "\n")
-    sys.stdout.flush()
+    stream = machine.console_stream if machine.console_stream is not None else sys.stdout
+    stream.write(repr(val) + "\n")
+    stream.flush()
 
 
 def handle_stack_println_with_result(machine, stack, env):
