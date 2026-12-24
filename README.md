@@ -746,6 +746,24 @@ The machine supports concurrent actors communicating through named endpoints. `M
 
 Actors run on daemon threads with their own environment (parented to the spawner's environment). In deterministic mode `spawn`, `send`, `receive`, `ref`, `load`, `print`, and `println` push NIL — they require concurrency, external content lookup, or I/O, all of which are disabled there for reproducible evaluation. Pure operators (`closure`, `apply`, `eval`) work normally.
 
+### Stopping a machine
+
+A host can permanently stop a machine and its actor threads with the module-level function `stop_machine`:
+
+```python
+from astreum.machine.main import stop_machine
+
+stopped = stop_machine(machine, timeout=2.0)  # -> bool
+```
+
+`stop_machine` marks the machine and every endpoint in `machine.actors` closed, wakes blocked `receive` calls, and signals the `@pipe` console stop event. It is idempotent and safe to call repeatedly before, during, or after a stop. `timeout` bounds only the wait for spawned actor threads to exit and is shared across them; `timeout=None` waits indefinitely. Signaling always completes before any wait.
+
+The return value is `True` when no spawned actor thread remains alive after the wait, and `False` when a spawned actor is still alive at the deadline. Only spawned actor threads count toward the result; a parked console reader does not. After a timeout, live actor records stay in `machine.actors` so a later `stop_machine` call can retry the join.
+
+Stopping is permanent: later `spawn_actor` calls return `False` (`spawn` pushes NIL and `spawn?` reports `spawn failed`), `send` follows its unknown-actor behavior, `enable_console` is a no-op, and repeated `stop_machine` calls remain allowed. Direct synchronous `machine.run(...)` evaluation is unchanged.
+
+A busy actor thread that never blocks in `receive` and never exhausts its meter cannot be forcibly killed; `stop_machine` returns `False` when the timeout expires and the daemon thread remains tracked on its actor record until it exits or a retry joins it. Use finite meter limits for long-running actor work.
+
 ## Quickstart Example
 
 ```python
@@ -805,6 +823,8 @@ machine.spawn_actor(repl_expr, "@repl", env)
 ```
 
 `disable_console()` signals the `@pipe` actor's stop event. The daemon reader thread exits on the next `readline()` call or when the process ends.
+
+`stop_machine` also marks `@pipe` closed and signals its stop event, but it never joins the console reader because `sys.stdin.readline()` cannot be woken portably. After a machine is stopped, `enable_console()` is a no-op. The `@pipe` record remains closed in `machine.actors`, and a daemon reader already blocked in `readline()` exits on the next line, EOF, or process exit; the return value of `stop_machine` ignores that parked reader.
 
 Lines are `\n`-delimited (LF), stripped by the daemon before sending as `str_` Exprs.
 

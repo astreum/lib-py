@@ -1,11 +1,19 @@
 from queue import Queue
 import threading
+import time
 from typing import Dict, Optional
 
 from astreum.machine.environment import Env, env_to_radix_tree
 from astreum.expression import Expr, NIL
 from astreum.machine.meter import Meter, MeterExceededError
 from astreum.machine.evaluator import evaluation
+
+
+_STOP_SENTINEL = object()
+
+
+class _MachineStopped(Exception):
+    """Internal unwind exception raised when an actor endpoint is stopped."""
 
 
 class Actor:
@@ -73,6 +81,7 @@ class Machine():
             )
         self.node = node
         self.actors: Dict[str, Actor] = {}
+        self._stopped = False
         self.lock = threading.Lock()
         self.mode = mode
         if auto_compilation is None:
@@ -155,10 +164,11 @@ class Machine():
             parent_env: The parent environment for the actor.
 
         Returns:
-            True if the actor was spawned, False if name already exists.
+            True if the actor was spawned, False if the machine is stopped or
+                the name already exists.
         """
         with self.lock:
-            if actor_name in self.actors:
+            if self._stopped or actor_name in self.actors:
                 return False
 
             actor = Actor(actor_name)
@@ -197,7 +207,7 @@ class Machine():
         env = Env(parent=parent_env)
         try:
             self.run(body, env)
-        except MeterExceededError:
+        except (MeterExceededError, _MachineStopped):
             pass
         finally:
             with self.lock:
@@ -208,6 +218,8 @@ class Machine():
     def enable_console(self):
         """Enable console input handling via the @pipe actor endpoint."""
         with self.lock:
+            if self._stopped:
+                return
             stop_event = threading.Event()
             actor = Actor("@pipe", stop_event=stop_event)
             thread = threading.Thread(
@@ -226,3 +238,57 @@ class Machine():
             stop_event = actor.stop_event if actor is not None else None
         if stop_event is not None:
             stop_event.set()
+
+
+def stop_machine(machine: "Machine", timeout: Optional[float] = 2.0) -> bool:
+    """Permanently stop a machine and its actor endpoints.
+
+    Signaling marks the machine and every actor endpoint closed, wakes each
+    actor mailbox with a private sentinel, and signals console stop events
+    before any join wait. Spawned actor threads are joined against one shared
+    timeout deadline; a timeout of None waits indefinitely. Console reader
+    threads are never joined.
+
+    Args:
+        machine: The machine to stop.
+        timeout: Total seconds to wait for spawned actor threads to exit, or
+            None to wait without a deadline.
+
+    Returns:
+        True when no spawned actor thread remains alive after the wait, False
+        when one or more are still alive at the deadline. Parked console
+        reader threads do not affect the result.
+    """
+    with machine.lock:
+        machine._stopped = True
+        actors = list(machine.actors.values())
+        console_events = []
+        for actor in actors:
+            actor.closed = True
+            actor.mailbox.put(_STOP_SENTINEL)
+            if actor.stop_event is not None:
+                console_events.append(actor.stop_event)
+
+    for stop_event in console_events:
+        stop_event.set()
+
+    current_thread = threading.current_thread()
+    deadline = None if timeout is None else time.monotonic() + timeout
+    spawned_actors = [actor for actor in actors if actor.stop_event is None]
+    for actor in spawned_actors:
+        thread = actor.thread
+        if thread is None or thread is current_thread:
+            continue
+        if deadline is None:
+            thread.join()
+        else:
+            remaining = deadline - time.monotonic()
+            if remaining < 0:
+                remaining = 0.0
+            thread.join(remaining)
+
+    for actor in spawned_actors:
+        thread = actor.thread
+        if thread is not None and thread.is_alive():
+            return False
+    return True
