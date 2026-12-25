@@ -487,7 +487,7 @@ result = machine.run(expr)
 
 `machine.run(expr, env=None)` walks the expression tree and returns the top value of the result stack (or NIL if the stack is empty). Each `run()` call without an explicit env creates a fresh top-level `Env()`, so `def` bindings from one call do not persist across subsequent calls. Pass an explicit env to share bindings. Symbols that match operators pop arguments and push results.
 
-The `Machine` constructor accepts a `mode` parameter (`"dynamic"` or `"deterministic"`, default `"dynamic"`). In deterministic mode the operators `spawn`, `send`, `receive`, `ref`, `load`, `print`, and `println` push NIL instead of executing — this ensures reproducible evaluation for contexts such as block validation. Pure operators like `closure`, `apply`, and `eval` work normally.
+The `Machine` constructor accepts a `mode` parameter (`"dynamic"` or `"deterministic"`, default `"dynamic"`). In deterministic mode the operators `spawn`, `send`, `receive`, `ref`, `load`, `print`, `println`, and the terminal operators `terminal.size`, `terminal.clear`, `terminal.write`, and `terminal.style` push NIL instead of executing — this ensures reproducible evaluation for contexts such as block validation. Pure operators like `closure`, `apply`, and `eval` work normally.
 
 ### Console stream
 
@@ -519,6 +519,79 @@ does not otherwise serialize writes: caller-supplied streams own thread safety
 and line interleaving. Stream `write`/`flush` exceptions propagate like stdout
 failures, and actor cleanup still runs. Console input (`@pipe` via
 `enable_console`) and `tx.log`/`machine.logs` are separate and unchanged.
+Terminal apps should set an explicit capture or discard stream here instead of
+relying on stdout; see [Terminal buffer](#terminal-buffer).
+
+### Terminal buffer
+
+`Machine.terminal` holds the currently attached `TerminalBuffer` or `None`.
+Hosts attach or detach a buffer with `machine.attach_terminal(buffer)` (which
+returns the supplied buffer or `None`; any other non-buffer value raises
+`TypeError`) and replace it with a fresh blank buffer with
+`machine.resize_terminal(rows, cols)` (which constructs, attaches, and returns
+the new `TerminalBuffer`). Both are plain attribute stores under the GIL and do
+not take `machine.lock`.
+
+`TerminalCell` and `TerminalBuffer` live in `src/astreum/machine/terminal.py`.
+A `TerminalCell` is an immutable `(char, fg, bg, bold)` value: `char` is one
+Unicode code point, `fg` and `bg` are `None` (host default style) or an
+`(r, g, b)` triple of integers in `0..255`, and `bold` is a `bool`. The blank
+cell is `TerminalCell(" ", None, None, False)`. lib-py stores only RGB triples
+and a boolean; it never stores ANSI codes or style names. For ANSI hosts, the
+renderer emits SGR bold `1` when `bold` is true and omits it when false, plus
+24-bit `38;2;r;g;b` / `48;2;r;g;b` with resets when returning to defaults.
+
+`TerminalBuffer(rows, cols)` requires positive integer dimensions (non-integer,
+zero, and negative values raise `ValueError`). It exposes readable `rows`,
+`cols`, and `grid` (rows of columns), read-only `mutation_count`, and the
+methods `write(text, row, col)`, `style(row, col, fg, bg, bold)`, `clear()`,
+and `snapshot()`. Character and style are separate per-cell fields: `write`
+changes only characters at an absolute position, clipping silently with no
+wrapping, and preserves each written cell's existing `fg`, `bg`, and `bold`;
+`style` changes only the style of one cell position and preserves its existing
+character. `style` accepts normalized values (`None` or an `(r, g, b)` tuple
+for colors, `bool` for bold), validates all three atomically before mutating,
+silently no-ops for out-of-bounds positions, and still counts the call. The
+buffer has no cached or current style state, so writes over default cells leave
+them default-styled, writes over styled cells keep their style, and nothing
+is retained for later calls. `clear()` only blanks the grid to default cells.
+A cell's style can be returned to default while preserving its character with
+`style(row, col, None, None, False)` (or the operator equivalent with `NIL`).
+
+The buffer is a single grid with no double buffering, `present` step, or frame
+barrier. The app actor is the only writer and the host is the only reader;
+terminal reads and writes take no lock. `snapshot()` returns a tuple of row
+tuples copying the current rows; because cells are immutable, every cell value
+is coherent, and a sample taken mid-frame is an acceptable partial frame. The
+host re-reads `machine.terminal` on each frame. Operations capture the attached
+buffer once at the start of the op, so a write racing `resize_terminal` finishes
+on the old buffer and vanishes from the host's view. The new buffer is blank
+with mutation count `0`; a previously captured old buffer stays intact. There
+is no buffer-level style state to reset on resize.
+
+`mutation_count` starts at `0` and increments by exactly `1` on each successful
+`write()`, `style()`, or `clear()` buffer call and each successful
+`terminal.write`, `terminal.style`, or `terminal.clear` operator call,
+including empty and fully clipped writes, out-of-bounds style calls, and clears
+of an already blank grid. Failed calls and no-buffer calls do not increment it.
+The counter is readable only from Python host code; no operator exposes the
+buffer or counter.
+
+Terminal apps use the existing machine console stream contract: set an explicit
+capture or discard stream on `machine.console_stream` (through the
+`console_stream=` constructor keyword or assignment) before running the app
+actor, so `print` and `println` never touch the TUI's `sys.stdout`. See
+[Console stream](#console-stream) for exact `print`/`println` payloads, the
+default dynamic stdout behavior, per-machine isolation, no-lock concurrency,
+and exception propagation. Terminal work adds no callback API, stream lock, or
+terminal-specific console API. Terminal hosts do not call `enable_console`;
+the `@pipe` console input remains the existing `Actor` in `machine.actors`.
+Hosts integrate with existing actor lifecycle pieces directly: enqueue tick,
+key, and resize messages by taking `machine.lock`, looking up
+`machine.actors.get(name)`, treating an absent or closed actor as not
+delivered, and putting the message on `Actor.mailbox` while holding the lock;
+liveness is presence in `machine.actors`; stop is the existing
+`stop_machine(machine, timeout=2.0)`. No new lifecycle APIs are added.
 
 ### Metering
 
@@ -771,6 +844,39 @@ and raise `RuntimeError`. Stream `write`/`flush` exceptions propagate.
 | `print` | `(text -- )` | Write `repr(text)` to the console stream (no newline), then flush. Void: pushes nothing. In deterministic mode pushes NIL without writing. |
 | `println` | `(text -- )` | Write `repr(text)` plus a newline to the console stream, then flush; an empty stack writes a newline. Void: pushes nothing. In deterministic mode pushes NIL without writing. |
 
+### Terminal
+
+Four terminal operators write the attached `TerminalBuffer` from the app
+actor. They reserve the dotted names `terminal.size`, `terminal.clear`,
+`terminal.write`, and `terminal.style`; there is no reset operator and no `?`
+variant. In dynamic mode a user `def` shadows any of these names like other
+operators; deterministic and auth modes pin operator dispatch regardless of
+bindings. In deterministic mode all four are blocked and push `NIL` without
+executing or popping operands; in auth mode all four raise `RuntimeError`
+(`auth: operator blocked: <name>`).
+
+| Operator | Stack effect | Description |
+|----------|-------------|-------------|
+| `terminal.size` | `( -- (rows . cols) )` | Push a link pair whose `head` is the attached buffer's `rows` (int) and `tail` is `cols` (int). Pushes `NIL` when no buffer is attached. |
+| `terminal.clear` | `( -- )` | Blank the whole grid to `TerminalCell(" ", None, None, False)`. Increments `mutation_count` once, even when already blank. Pushes `NIL` when no buffer is attached. |
+| `terminal.write` | `(row col text -- )` | Write `text` at absolute `(row, col)` changing only characters and preserving each written cell's existing `fg`, `bg`, and `bold`. Top of stack is `text`, below it `col`, below it `row` (source order `row col text terminal.write`). Clips silently with no wrapping; use `col = 0` for a full row. `text` is `str` or strict-UTF-8 `bytes`; invalid UTF-8 raises `OpError("terminal.write: bytes are not valid UTF-8")` and other tags raise `OpError("terminal.write: text must be str or bytes")`. `row` and `col` must be ints (reject symbols, strings, bytes, `NIL`, and bools). Validation happens before mutation and leaves the grid and `mutation_count` unchanged on failure. Control characters are ordinary cell code points. One code point occupies one cell (no wide-glyph measuring). Increments `mutation_count` once on success. Pushes `NIL` when no buffer is attached. |
+| `terminal.style` | `(row col fg bg bold -- )` | Change only the style of the cell at `(row, col)`, preserving its existing character. Top of stack is `bold`, below it `bg`, below it `fg`, below it `col`, below it `row` (source order `row col fg bg bold terminal.style`). `row` and `col` must be ints; out-of-bounds positions silently no-op and still increment `mutation_count` once. `fg` and `bg` are `NIL` (host default) or raw 3-byte RGB `bytes` in `[r, g, b]` order (no hex or text colors); invalid colors raise `OpError("terminal.style: invalid color")` before mutation and leave the cell, grid, and `mutation_count` unchanged. `bold` accepts any expression and is coerced with the existing `is_truthy` semantics; there is no invalid-bold error. `row col NIL NIL NIL terminal.style` restores that cell's style to default while preserving its character. Increments `mutation_count` once on success. Pushes `NIL` when no buffer is attached. |
+
+All four are void on success except `terminal.size`; invalid dynamic arguments
+raise `OpError` before mutation and therefore become `NIL` through normal
+evaluator error handling. Text is iterated by code point: newline, carriage
+return, tab, ESC, and other control characters are ordinary cell contents and
+never start a row or get escaped; one cell holds one code point. Combining
+marks and wide glyphs are not measured, so wide glyphs are unsupported and may
+misalign in a host terminal. The host renderer owns display safety. With no
+buffer attached, each operator still consumes its declared arguments (row, col,
+text for `terminal.write`; row, col, fg, bg, bold for `terminal.style`) and
+pushes `NIL`, checking the attachment before argument type validation;
+missing-buffer calls do not fail on argument contents. Terminal operators are
+unmetered: they never call `machine.meter.charge_bytes`, and an exhausted meter
+does not block or fail them; buffer mutation proceeds independent of meter,
+matching `print`/`println` being unmetered. `terminal.size` reads the current
+attachment, so after `resize_terminal` it reports the new dimensions.
 
 ## Actor Model
 

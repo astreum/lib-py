@@ -7,6 +7,7 @@ from astreum.machine.environment import Env, env_to_radix_tree
 from astreum.expression import Expr, NIL
 from astreum.machine.meter import Meter, MeterExceededError
 from astreum.machine.evaluator import evaluation
+from astreum.machine.terminal import TerminalBuffer
 
 
 _STOP_SENTINEL = object()
@@ -102,6 +103,7 @@ class Machine():
         self.logs: list[Expr] = []
         self.library: Dict[bytes, Env] = {}
         self.console_stream = console_stream
+        self.terminal: Optional[TerminalBuffer] = None
 
     def snapshot_env(self, env: Env) -> bytes:
         """Create a hash snapshot of an environment.
@@ -244,6 +246,36 @@ class Machine():
             stop_event = actor.stop_event if actor is not None else None
         if stop_event is not None:
             stop_event.set()
+
+    def attach_terminal(
+        self, buffer: Optional[TerminalBuffer]
+    ) -> Optional[TerminalBuffer]:
+        """Attach or detach the host-visible terminal buffer.
+
+        Args:
+            buffer: A TerminalBuffer to attach, or None to detach.
+
+        Returns:
+            The supplied buffer or None.
+        """
+        if buffer is not None and not isinstance(buffer, TerminalBuffer):
+            raise TypeError("terminal must be a TerminalBuffer or None")
+        self.terminal = buffer
+        return buffer
+
+    def resize_terminal(self, rows: int, cols: int) -> TerminalBuffer:
+        """Swap in a new blank terminal buffer with the given dimensions.
+
+        Args:
+            rows: Positive row count for the new buffer.
+            cols: Positive column count for the new buffer.
+
+        Returns:
+            The newly attached TerminalBuffer.
+        """
+        buffer = TerminalBuffer(rows, cols)
+        self.terminal = buffer
+        return buffer
 
 
 def stop_machine(machine: "Machine", timeout: Optional[float] = 2.0) -> bool:

@@ -29,6 +29,10 @@ from astreum.machine.operators.expression.parse import handle_stack_parse
 from astreum.machine.operators.clock import handle_stack_clock, handle_stack_time
 from astreum.machine.operators.console.print import handle_stack_print
 from astreum.machine.operators.console.println import handle_stack_println
+from astreum.machine.operators.terminal.clear import handle_stack_clear
+from astreum.machine.operators.terminal.size import handle_stack_size
+from astreum.machine.operators.terminal.style import handle_stack_style
+from astreum.machine.operators.terminal.write import handle_stack_write
 from astreum.machine.operators.comparison import (
     handle_stack_greater_than,
     handle_stack_greater_than_or_equal,
@@ -191,6 +195,12 @@ BLOCK_OPERATORS = _with_variants("block.bloom.insert") + ("block.chain_id", "blo
 
 TIME_OPERATORS = ("time", "clock")
 CONSOLE_OPERATORS = ("print", "println")
+TERMINAL_OPERATORS = (
+    "terminal.size",
+    "terminal.clear",
+    "terminal.write",
+    "terminal.style",
+)
 ACCOUNT_OPERATORS = ("acc.balance", "acc.get", "acc.put")
 TX_OPERATORS = ("tx.amount", "tx.recipient", "tx.sender", "tx.new", "tx.log")
 TAG_OPERATORS = ("ok", "err", "result", "match")
@@ -199,11 +209,13 @@ OPERATOR_LIST = frozenset(
     ARITHMETIC_OPERATORS + BITWISE_OPERATORS + SHIFT_OPERATORS +
     COMPARISON_OPERATORS + STACK_OPERATORS + EXPRESSION_OPERATORS +
     SEQUENCE_OPERATORS + CONVERSION_OPERATORS + FLOW_OPERATORS +
-    TIME_OPERATORS + CONSOLE_OPERATORS + ACCOUNT_OPERATORS +
+    TIME_OPERATORS + CONSOLE_OPERATORS + TERMINAL_OPERATORS + ACCOUNT_OPERATORS +
     BLOCK_OPERATORS + TX_OPERATORS + TAG_OPERATORS + ACTOR_OPERATORS
 )
 
-DETERMINISTIC_BLOCKED_OPERATORS = frozenset(ACTOR_OPERATORS + CONSOLE_OPERATORS + TIME_OPERATORS)
+DETERMINISTIC_BLOCKED_OPERATORS = frozenset(
+    ACTOR_OPERATORS + CONSOLE_OPERATORS + TIME_OPERATORS + TERMINAL_OPERATORS
+)
 
 # The operators a verifier may not run: they write state, spawn or message an
 # actor, read the console, read the wall clock, or write the bloom filter.
@@ -219,6 +231,10 @@ AUTH_BLOCKED_OPERATORS = frozenset(
         "println",
         "time",
         "clock",
+        "terminal.size",
+        "terminal.clear",
+        "terminal.write",
+        "terminal.style",
         "block.bloom.insert",
         "block.bloom.insert?",
         "spawn?",
@@ -232,7 +248,8 @@ def apply_operator(machine, symbol: Expr, stack: List[Expr], env) -> List[Expr]:
         raise RuntimeError(f"auth: operator blocked: {symbol.value}")
 
     if machine.mode == "deterministic" and symbol.value in DETERMINISTIC_BLOCKED_OPERATORS:
-        machine.meter.charge_bytes(1)
+        if symbol.value not in TERMINAL_OPERATORS:
+            machine.meter.charge_bytes(1)
         stack.append(NIL)
         return stack
 
@@ -406,6 +423,18 @@ def apply_operator(machine, symbol: Expr, stack: List[Expr], env) -> List[Expr]:
 
     elif symbol.value == "clock":
         handle_stack_clock(machine, stack, env)
+
+    elif symbol.value == "terminal.size":
+        return handle_stack_size(machine, stack, env)
+
+    elif symbol.value == "terminal.clear":
+        return handle_stack_clear(machine, stack, env)
+
+    elif symbol.value == "terminal.write":
+        return handle_stack_write(machine, stack, env)
+
+    elif symbol.value == "terminal.style":
+        return handle_stack_style(machine, stack, env)
 
     elif symbol.value == "concat":
         handle_stack_concat(machine, stack, env)
